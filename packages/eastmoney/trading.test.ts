@@ -1,6 +1,7 @@
 import { describe, it, expect, vi } from 'vitest'
 import { runRepo, runSubscribe, type Broker, type TradingOptions } from './trading.ts'
 import type { ConvertibleBond, NewStock, RevocableOrder } from './client.ts'
+import { cashHold } from './cash-plan.ts'
 
 /**
  * 这两条任务会动真钱，所以判路必须在没有网络、没有账户的情况下被完整测出来。
@@ -224,6 +225,50 @@ describe('runRepo', () => {
     expect(out.summary).toContain('撤单 2 笔')
     expect(out.summary).toContain('200 张')
     expect((out.detail as { repo?: { qty: number } }).repo?.qty).toBe(200)
+  })
+
+  describe('提现计划', () => {
+    const now = () => new Date('2026-11-30T14:55:00+08:00')
+
+    it('扣掉要留的钱，只拿剩下的做逆回购，回执写明为什么留', async () => {
+      const submit = vi.fn<Broker['submitReverseRepo']>(async () => ({ ok: true, orderId: 'R9', message: '' }))
+      const b = mkBroker({ newStocks: async () => ({ availableFunds: 36_578.88, stocks: [] }), submitReverseRepo: submit })
+      const hold = cashHold({ withdrawals: '2026-12-01 2万 房租' }, now())
+      const out = await runRepo(b, opts({ now, hold }))
+      // 36578.88 − 20000 = 16578.88 → 16 档 → 160 张。
+      expect(submit.mock.calls[0]![0]).toMatchObject({ qty: 160 })
+      expect(out.summary).toContain('保留 20,000（12-01 提现 20,000 房租）')
+      expect(out.detail).toMatchObject({ held: 20_000, usable: 16_578.88 })
+    })
+
+    it('留完不足一档 ⇒ 不下单，标 reserved（和账上没钱分开）', async () => {
+      const submit = vi.fn(async () => ({ ok: true, orderId: '', message: '' }))
+      const b = mkBroker({ newStocks: async () => ({ availableFunds: 36_000, stocks: [] }), submitReverseRepo: submit })
+      const hold = cashHold({ withdrawals: '2026-12-01 40000' }, now())
+      const out = await runRepo(b, opts({ now, hold }))
+      expect(submit).not.toHaveBeenCalled()
+      expect((out.detail as { skipped?: string }).skipped).toBe('reserved')
+      expect(out.summary).toContain('扣掉保留后不足')
+    })
+
+    it('计划已过期 ⇒ 全仓，和没写一样', async () => {
+      const submit = vi.fn<Broker['submitReverseRepo']>(async () => ({ ok: true, orderId: '', message: '' }))
+      const b = mkBroker({ newStocks: async () => ({ availableFunds: 36_000, stocks: [] }), submitReverseRepo: submit })
+      const hold = cashHold({ withdrawals: '2026-11-20 20000' }, now())
+      const out = await runRepo(b, opts({ now, hold }))
+      expect(submit.mock.calls[0]![0]).toMatchObject({ qty: 360 })
+      expect(out.summary).not.toContain('保留')
+      expect(out.detail).not.toHaveProperty('held')
+    })
+
+    it('空跑也按留下后的钱算', async () => {
+      const b = mkBroker({ newStocks: async () => ({ availableFunds: 36_000, stocks: [] }) })
+      const hold = cashHold({ withdrawals: '2026-12-01 20000', reserve: '1万' }, now())
+      const out = await runRepo(b, opts({ live: false, now, hold }))
+      expect(out.summary).toContain('空跑')
+      expect(out.summary).toContain('60 张')
+      expect(out.summary).toContain('保留 30,000')
+    })
   })
 
   it('逆回购被拒 ⇒ 抛（标红），消息里带券商说的原因', async () => {

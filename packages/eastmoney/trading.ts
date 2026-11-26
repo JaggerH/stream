@@ -12,6 +12,7 @@ import type { TaskOutcome } from '../../src/tasks/types.ts'
 import type {
   CancelTally, ConvertibleBond, Market, NewStockList, OrderResult, RevocableOrder,
 } from './client.ts'
+import { describeHold, type CashHold } from './cash-plan.ts'
 
 /** 这两条任务够得到的全部动作。**窄到只有它们真用的那几个**——多一个就是多一件测试要替身的东西。 */
 export interface Broker {
@@ -35,6 +36,11 @@ export interface TradingOptions {
   now: () => Date
   /** 撤单之后等资金释放。测试注入成立即返回。 */
   sleep: (ms: number) => Promise<void>
+  /**
+   * 今天要留在账上不做逆回购的钱（提现计划 + 常驻保留，见 `cash-plan.ts`）。缺 = 不留，
+   * 行为和加这一格之前完全一样。只有逆回购看它；申购不冻结现金，不受影响。
+   */
+  hold?: CashHold
 }
 
 /** 今天可以申的。待申（未来才开）、已结束、已申购都不是这个值。 */
@@ -168,7 +174,11 @@ export interface RepoDetail {
   cancelFailed: number
   repo?: { name: string; code: string; rate: number; qty: number; orderId?: string }
   /** 没做逆回购时说清是**哪一种**没做——三种的处置完全不同，混成一句"未执行"就没法分诊。 */
-  skipped?: 'past-cutoff' | 'low-funds' | 'no-quote'
+  skipped?: 'past-cutoff' | 'low-funds' | 'no-quote' | 'reserved'
+  /** 这次按提现计划 / 常驻保留扣掉的金额（没扣就不出现）。 */
+  held?: number
+  /** 扣完之后真正拿去算张数的钱。 */
+  usable?: number
 }
 
 /**
@@ -194,14 +204,28 @@ export async function runRepo(b: Broker, opts: TradingOptions): Promise<TaskOutc
 
   const funds = (await b.newStocks()).availableFunds
   const money = funds.toLocaleString('zh-CN', { maximumFractionDigits: 2 })
-  const head = `${opts.live ? '' : '空跑：'}撤单 ${opts.live ? tally.ok : orders.length} 笔`
+  const held = Math.max(0, opts.hold?.amount ?? 0)
+  // 到分为止：36578.88 − 20000 在浮点里是 16578.880000000005，回执里不该出现这种数。
+  const usable = Math.max(0, Math.round((funds - held) * 100) / 100)
+  const holdNote = opts.hold ? describeHold(opts.hold) : ''
+  const head = `${opts.live ? '' : '空跑：'}撤单 ${opts.live ? tally.ok : orders.length} 笔${holdNote ? `；${holdNote}` : ''}`
 
-  const base: RepoDetail = { live: opts.live, cancelled: opts.live ? tally.ok : orders.length, cancelFailed: tally.fail }
+  const base: RepoDetail = {
+    live: opts.live, cancelled: opts.live ? tally.ok : orders.length, cancelFailed: tally.fail,
+    ...(held > 0 ? { held, usable } : {}),
+  }
 
   if (funds < MIN_FUNDS) {
     return {
       summary: `${head}；可用资金 ${money} < ${MIN_FUNDS}，未做逆回购`,
       detail: { ...base, skipped: 'low-funds' } satisfies RepoDetail,
+    }
+  }
+  // 钱本身够一档，是被提现计划留下来了——和「账上没钱」分开报，处置不同（这个是预期内的）。
+  if (usable < MIN_FUNDS) {
+    return {
+      summary: `${head}；可用资金 ${money}，扣掉保留后不足 ${MIN_FUNDS}，未做逆回购`,
+      detail: { ...base, skipped: 'reserved' } satisfies RepoDetail,
     }
   }
 
@@ -216,7 +240,7 @@ export async function runRepo(b: Broker, opts: TradingOptions): Promise<TaskOutc
     ? { code: R001, market: 'SA' as Market, name: 'R-001', rate: r001! }
     : { code: GC001, market: 'HA' as Market, name: 'GC001', rate: gc! }
   // 一档 = 10 张 = 1000 元面值。向下取整到整档，余数留在账上。
-  const qty = Math.floor(funds / 1000) * 10
+  const qty = Math.floor(usable / 1000) * 10
   const yuan = (qty * 100).toLocaleString('zh-CN')
 
   if (!opts.live) {

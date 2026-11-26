@@ -15,6 +15,7 @@ import {
   getRevocableOrders, openSession, SessionExpired, submitReverseRepo, submitSubscribe,
 } from './client.ts'
 import { runRepo, runSubscribe, type Broker } from './trading.ts'
+import { cashHold } from './cash-plan.ts'
 
 const DOMAIN = 'eastmoneysec.com'
 
@@ -92,7 +93,16 @@ const clock = { now: () => new Date(), sleep: (ms: number) => new Promise<void>(
  * 才发现没登录"没有补救余地。所以它通常被排在申购那条之前几分钟。**它自己也会触发自动登录**
  * （走 `session()`），所以排在前面这件事现在既是探针也是预热。
  */
-async function calendar(ctx: PluginContext): Promise<TaskOutcome> {
+async function calendar(ctx: PluginContext, params: Record<string, unknown>): Promise<TaskOutcome> {
+  // 提现日当天早上提醒一句。计划写坏了不拦日历（它只读不下单）——下午的逆回购会因此标红。
+  let due = ''
+  try {
+    const h = cashHold(params, clock.now())
+    const sum = h.dueToday.reduce((n, e) => n + e.amount, 0)
+    if (sum > 0) due = `；今天计划提现 ${sum.toLocaleString('zh-CN', { maximumFractionDigits: 2 })}`
+  } catch (e) {
+    due = `；${(e as Error).message}`
+  }
   const s = await session(ctx)
   const [ipo, cbs] = await Promise.all([getNewStocks(s), getConvertibleBonds(s)])
   const stocks = ipo.stocks.filter((x) => x.status === CAN_SUBSCRIBE && x.youCanPurchaseShares > 0)
@@ -101,8 +111,8 @@ async function calendar(ctx: PluginContext): Promise<TaskOutcome> {
   const names = [...bonds.map((b) => b.name), ...stocks.map((x) => x.name)]
   return {
     summary: names.length
-      ? `今日可申 ${names.length} 笔：${names.join('、')}（可用资金 ${funds}）`
-      : `今日无可申标的（可用资金 ${funds}）`,
+      ? `今日可申 ${names.length} 笔：${names.join('、')}（可用资金 ${funds}）${due}`
+      : `今日无可申标的（可用资金 ${funds}）${due}`,
     detail: {
       availableFunds: ipo.availableFunds,
       stocks: stocks.map((x) => ({
@@ -119,8 +129,12 @@ async function calendar(ctx: PluginContext): Promise<TaskOutcome> {
 
 export const activate: ActivateFn = (ctx) => ({
   actions: {
-    calendar: () => calendar(ctx),
+    calendar: (params) => calendar(ctx, params ?? {}),
     subscribe: async (params) => await runSubscribe(await broker(ctx), { live: armed(params), ...clock }),
-    repo: async (params) => await runRepo(await broker(ctx), { live: armed(params), ...clock }),
+    // 提现计划先于登录解析：写坏了就在这里抛，不去敲券商的登录接口，也不下单（钱留在账上）。
+    repo: async (params) => {
+      const hold = cashHold(params, clock.now())
+      return await runRepo(await broker(ctx), { live: armed(params), ...clock, hold })
+    },
   },
 })
