@@ -65,6 +65,8 @@ export interface StandbyWiringDeps {
    *  哪天真的落到 null 的那一天。要测它们只能从这里换掉 planner;靠拧夹具去"假装"够到一个
    *  不可达状态,测的就不是真东西了。 */
   planServices?: typeof planStandbyServices
+  /** 开机后重试那一路传 true：够不着 Docker 的那行日志每 30 秒打一遍只是噪音，由重试器自己汇总。 */
+  quietUnreachable?: boolean
 }
 
 /**
@@ -104,8 +106,8 @@ export async function wireStandby(deps: StandbyWiringDeps): Promise<StandbyWirin
   // 但**降级不等于闭嘴**:这一档下所有带容器的插件都不再被唤醒,而它们的失败形状是
   // 「取址答空 → base 变空串 → 一句 Failed to parse URL」,没有任何一处会说出真正的原因。
   // 原因带出去交给调用方(serve.ts)喊人,见 StandbyInertReason 的头注。
-  if (!docker || !(await docker.ping())) {
-    log('[standby] docker API unreachable — standby disabled, containers stay resident')
+  if (!docker || !(await docker.ping().catch(() => false))) {
+    if (!deps.quietUnreachable) log('[standby] docker API unreachable — standby disabled, containers stay resident')
     return inert('docker-unreachable', plan.services.map((s) => s.service))
   }
 
@@ -161,5 +163,79 @@ export async function buildStandbyOrDegrade(
     // 「这个插件就是不好使」，唯一的线索在一行没人看的启动日志里。
     // 通知本身再炸也不许掀翻开机——这整个函数的存在理由就是这个。
     try { notify?.(detail) } catch { /* 同上 */ }
+  }
+}
+
+export interface StandbyRetryDeps {
+  /** 再接一次线（生产 = 同一份 deps 的 `wireStandby`，带 `quietUnreachable`）。 */
+  attempt: () => Promise<StandbyWiring>
+  /** 接上了：调用方把管理器挂到实例上、清掉 inert 原因、发一条「恢复了」。 */
+  onWired: (w: StandbyWiring) => void
+  /** 默认 30 秒。 */
+  intervalMs?: number
+  log?: (msg: string) => void
+  /** 注入点（测试用假时钟）。返回取消函数。 */
+  schedule?: (fn: () => void, ms: number) => () => void
+}
+
+/**
+ * 开机时够不着 Docker → **不放弃，定时再试**，接上为止。返回停止函数（交给内核 effect，
+ * dispose 时停）。
+ *
+ * 为什么要有它（2026-11-23 活体）：WSL 重启后后端比 Docker Desktop 先起来，开机那一次 ping
+ * 不通，standby 从此 inert——Docker 几十秒后就好了，可没人再去认它。按需唤醒的 ddddocr 再也
+ * 叫不醒，东方财富登录连续三天失败，申购和逆回购全部没做，直到有人手动重启后端。「把 Docker
+ * 起回来之后重启一次后端」写在通知里，但通知没人看——这一步本来就该自己做。
+ *
+ * 只在 `docker-unreachable` 时继续：另外两条 inert 是按设计如此，重试不会改变答案。接线本身
+ * 抛（重名 service 之类的配置错）也停——那不是等一等就会好的事，留给开机那条降级日志说清楚。
+ */
+export function retryStandbyWhileDockerUnreachable(deps: StandbyRetryDeps): () => void {
+  const log = deps.log ?? ((m: string) => console.log(m))
+  const interval = deps.intervalMs ?? 30_000
+  const schedule = deps.schedule ?? ((fn, ms) => {
+    const t = setTimeout(fn, ms)
+    t.unref?.()
+    return () => clearTimeout(t)
+  })
+  let cancel: (() => void) | null = null
+  let stopped = false
+  let attempts = 0
+  const startedAt = Date.now()
+
+  const tick = async (): Promise<void> => {
+    cancel = null
+    if (stopped) return
+    attempts++
+    let w: StandbyWiring
+    try {
+      w = await deps.attempt()
+    } catch (e) {
+      log(`[standby] 重试接线时出错，不再重试：${errText(e)}`)
+      return
+    }
+    if (stopped) {
+      // 停止发生在 attempt 途中：接上的管理器没人要了，别让它挂着。
+      return
+    }
+    if (w.manager) {
+      const secs = Math.round((Date.now() - startedAt) / 1000)
+      log(`[standby] docker 恢复可达（第 ${attempts} 次重试，约 ${secs}s）—— 重新接管插件容器`)
+      deps.onWired(w)
+      return
+    }
+    if (w.inertReason !== 'docker-unreachable') {
+      log(`[standby] 重试得到 ${w.inertReason ?? 'inert'}，不再重试`)
+      return
+    }
+    cancel = schedule(() => { void tick() }, interval)
+  }
+
+  log(`[standby] 开机时够不着 docker —— 每 ${Math.round(interval / 1000)}s 重试一次，接上为止`)
+  cancel = schedule(() => { void tick() }, interval)
+  return () => {
+    stopped = true
+    cancel?.()
+    cancel = null
   }
 }

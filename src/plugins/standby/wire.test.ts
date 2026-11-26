@@ -1,5 +1,5 @@
-import { describe, it, expect } from 'vitest'
-import { wireStandby, type StandbyWiringDeps } from './wire.ts'
+import { describe, it, expect, vi } from 'vitest'
+import { retryStandbyWhileDockerUnreachable, wireStandby, type StandbyWiringDeps } from './wire.ts'
 import type { PluginDescriptor } from '../types.ts'
 import type { DockerClient } from './docker-api.ts'
 import { makeStandbyManager, type StandbyManager } from './manager.ts'
@@ -219,5 +219,83 @@ describe('wireStandby 第三方包', () => {
       descriptors: new BackendDirectory([descriptor('acme-scraper', true)], [descriptor('acme-scraper', true)]).all(),
       makeManager: makeStandbyManager,   // 这一条要的就是真管理器的重名断言
     }))).rejects.toThrow(/duplicate service names/)
+  })
+})
+
+describe('retryStandbyWhileDockerUnreachable（开机够不着 Docker → 定时重试）', () => {
+  // 假时钟：schedule 只把回调攒起来，测试手动拨。
+  function fakeClock() {
+    const pending: Array<() => void> = []
+    return {
+      schedule: (fn: () => void) => { pending.push(fn); return () => { const i = pending.indexOf(fn); if (i >= 0) pending.splice(i, 1) } },
+      async fire() { const fn = pending.shift(); fn?.(); await new Promise((r) => setTimeout(r, 0)) },
+      get size() { return pending.length },
+    }
+  }
+  const unreachable = { manager: null, inertReason: 'docker-unreachable' as const, affected: ['ddddocr'] }
+  const wired = { manager: { tick: async () => {} } as never }
+
+  it('一直够不着就一直等下一轮；接上的那一轮交出管理器，然后停', async () => {
+    const clock = fakeClock()
+    const results = [unreachable, unreachable, wired]
+    const onWired = vi.fn()
+    const logs: string[] = []
+    retryStandbyWhileDockerUnreachable({
+      attempt: async () => results.shift()!, onWired, schedule: clock.schedule, log: (m) => logs.push(m),
+    })
+    expect(clock.size).toBe(1)
+    await clock.fire(); expect(onWired).not.toHaveBeenCalled(); expect(clock.size).toBe(1)
+    await clock.fire(); expect(onWired).not.toHaveBeenCalled(); expect(clock.size).toBe(1)
+    await clock.fire()
+    expect(onWired).toHaveBeenCalledWith(wired)
+    expect(clock.size).toBe(0)
+    expect(logs.some((l) => l.includes('恢复可达'))).toBe(true)
+  })
+
+  it('停止后不再重试，也不交出管理器', async () => {
+    const clock = fakeClock()
+    const onWired = vi.fn()
+    const stop = retryStandbyWhileDockerUnreachable({
+      attempt: async () => wired, onWired, schedule: clock.schedule, log: () => {},
+    })
+    stop()
+    expect(clock.size).toBe(0)
+    expect(onWired).not.toHaveBeenCalled()
+  })
+
+  it('重试得到 not-gated（按设计如此）→ 停，不再试', async () => {
+    const clock = fakeClock()
+    const onWired = vi.fn()
+    retryStandbyWhileDockerUnreachable({
+      attempt: async () => ({ manager: null, inertReason: 'not-gated' as const }), onWired, schedule: clock.schedule, log: () => {},
+    })
+    await clock.fire()
+    expect(onWired).not.toHaveBeenCalled()
+    expect(clock.size).toBe(0)
+  })
+
+  it('接线本身抛（配置错）→ 停，等一等不会好', async () => {
+    const clock = fakeClock()
+    const logs: string[] = []
+    retryStandbyWhileDockerUnreachable({
+      attempt: async () => { throw new Error('duplicate service ddddocr') }, onWired: vi.fn(),
+      schedule: clock.schedule, log: (m) => logs.push(m),
+    })
+    await clock.fire()
+    expect(clock.size).toBe(0)
+    expect(logs.some((l) => l.includes('duplicate service ddddocr'))).toBe(true)
+  })
+})
+
+describe('wireStandby quietUnreachable', () => {
+  it('重试那一路不重复打「docker API unreachable」', async () => {
+    const logs: string[] = []
+    const w = await wireStandby({
+      descriptors: [], mode: 'compose', isEnabled: () => true, log: (m) => logs.push(m),
+      planServices: () => ({ gated: true, services: [{ service: 'ddddocr' }], skipped: [] }) as never,
+      resolveEndpoint: () => null, quietUnreachable: true,
+    })
+    expect(w.inertReason).toBe('docker-unreachable')
+    expect(logs).toEqual([])
   })
 })

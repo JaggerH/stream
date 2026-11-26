@@ -23,7 +23,7 @@ import { TaskStore, type UserTaskRow } from '../tasks/task-store.ts'
 import { RunLedger } from '../tasks/run-history.ts'
 import { compileEnabled, compileUserTask } from '../tasks/user-tasks.ts'
 import { actionDirectory } from '../tasks/package-actions.ts'
-import { buildStandbyOrDegrade, wireStandby } from '../plugins/standby/wire.ts'
+import { buildStandbyOrDegrade, retryStandbyWhileDockerUnreachable, wireStandby, type StandbyWiring } from '../plugins/standby/wire.ts'
 import { resolveDockerEndpoint } from '../plugins/standby/docker-api.ts'
 import { standbyInertNotification } from '../plugins/standby/inert-notice.ts'
 import type { StandbyManager } from '../plugins/standby/manager.ts'
@@ -104,8 +104,12 @@ export async function startBackground(
   // 绑定，包成 effect 只会往树上挂一个什么都不做的 disposer。
   // 整块交给 buildStandbyOrDegrade：任何 throw 都降级成一行日志 + standby inert，绝不掀翻开机。
   // reaper 轮次由调度中心的 standby-reaper 任务驱动（src/tasks/builtin.ts），只管 tick()。
+  // 开机够不着 Docker 时由重试器接上（见 retryStandbyWhileDockerUnreachable 头注）。期间 reaper
+  // 任务照样登记、按调用时的 standby.current 转发——否则晚接上的管理器永远没人 tick，醒了的容器
+  // 再也不会闲置回收。
+  let standbyRetrying = false
   await buildStandbyOrDegrade(async () => {
-    const wiring = await wireStandby({
+    const standbyDeps: Parameters<typeof wireStandby>[0] = {
       // 合并名单（内置 + 第三方），不是 `pkgs.plugins`：container-policy 给第三方兜的
       // `standby: { idleMinutes: 30 }` 写在安装确认页上，名册漏了第三方那层，那句承诺就是空话。
       descriptors: pkgs.backendDirectory.all(),
@@ -119,20 +123,40 @@ export async function startBackground(
         m
           ? bindModuleHook(kernel, () => pkgs.standby.bind(m), () => pkgs.standby.bind(null))
           : pkgs.standby.bind(null),
-    })
-    standby.current = wiring.manager
-    // inert 的原因要活过这次接线：取址答空时才有人能分出「够不着 Docker」（事故，该喊）
-    // 和「按设计如此」（桌面档 / 没插件声明 standby）。随内核 dispose 复位——不复位的话，
-    // 同进程第二次 bootstrap 会读到上一次的残留，而残留和真事故长得一模一样。
-    bindModuleHook(
-      kernel,
-      () => pkgs.standby.setInertReason(wiring.inertReason ?? null),
-      () => pkgs.standby.setInertReason(null),
-    )
+    }
+    const apply = (wiring: StandbyWiring): void => {
+      standby.current = wiring.manager
+      // inert 的原因要活过这次接线：取址答空时才有人能分出「够不着 Docker」（事故，该喊）
+      // 和「按设计如此」（桌面档 / 没插件声明 standby）。随内核 dispose 复位——不复位的话，
+      // 同进程第二次 bootstrap 会读到上一次的残留，而残留和真事故长得一模一样。
+      bindModuleHook(
+        kernel,
+        () => pkgs.standby.setInertReason(wiring.inertReason ?? null),
+        () => pkgs.standby.setInertReason(null),
+      )
+    }
+    const wiring = await wireStandby(standbyDeps)
+    apply(wiring)
     // 降级不等于闭嘴：够不着 Docker 时所有带容器的插件一起失效，而它们的失败形状是
     // 「取址答空 → base 空串 → 一句 Failed to parse URL」，没有一处会说出真正的原因。
     const notice = standbyInertNotification(wiring)
     if (notice) kernel.streamEvents.emit(notice)
+    if (wiring.inertReason === 'docker-unreachable') {
+      standbyRetrying = true
+      kernel.effect(() => retryStandbyWhileDockerUnreachable({
+        attempt: () => wireStandby({ ...standbyDeps, quietUnreachable: true }),
+        onWired: (w) => {
+          apply(w)
+          kernel.streamEvents.emit({
+            type: 'plugin.container', severity: 'info',
+            title: 'Docker 恢复了，带容器的插件已重新接管',
+            body: '开机时连不上 Docker，后端一直在重试，现在已经接上：按需唤醒和闲置回收恢复正常，不需要重启后端。',
+            dedupeKey: 'standby:docker-recovered',
+          })
+        },
+        log,
+      }))
+    }
   }, () => {
     // 降级清理：hook 若已指向一个半成品管理器，后续 withAwake 会打到它上面。
     standby.current = null
@@ -228,7 +252,8 @@ export async function startBackground(
       cookieProvider: kernel.credentials.cookieProvider,
       // 接缝：这一格**直连内核的 conversions 域**，不经 HttpDeps。
       capabilityJobs: kernel.conversions.capabilityJobs ?? undefined,
-      standbyManager: standby.current ?? undefined,
+      standbyManager: standby.current
+        ?? (standbyRetrying ? { tick: async () => { await standby.current?.tick() } } : undefined),
       // 接缝：这四格**直连内核的 netdisk 域**，不经 HttpDeps。漏改不报错——netdisk-autosync
       // 每轮「成功」实为 deps undefined 早退，网盘几天不同步零报警。
       netdisk: kernel.netdisk.netdisk ?? undefined,
