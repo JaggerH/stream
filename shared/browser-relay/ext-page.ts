@@ -12,6 +12,7 @@
  * {@link RawPageOptions}）。往这里加一个 `if (isPlugin)` 之前先想清楚:那就是漂移的起点。
  */
 import type { PageDriver, ScrollGeometry } from './page-driver.ts'
+import type { TabMode } from './tab-mode.ts'
 import {
   clearAction,
   prepareClick,
@@ -31,7 +32,7 @@ export interface RawPageRelay {
 
 /** 开一张 driver 用的标签所需的中继面。 */
 export interface TabOpeningRelay extends RawPageRelay {
-  newTab(url: string, waitUntil?: string, background?: boolean): Promise<number>
+  newTab(url: string, waitUntil?: string, background?: boolean, mode?: TabMode): Promise<number>
 }
 
 /** 一张 ext-cdp 标签的底层句柄。 */
@@ -187,9 +188,9 @@ export interface ExtDriveOptions {
 export async function openDrivenTab(
   relay: TabOpeningRelay,
   url: string,
-  opts: { waitUntil?: string; background?: boolean } = {},
+  opts: { waitUntil?: string; background?: boolean, mode?: TabMode } = {},
 ): Promise<number> {
-  const tabId = await relay.newTab(url, opts.waitUntil, opts.background !== false)
+  const tabId = await relay.newTab(url, opts.waitUntil, opts.background !== false, opts.mode)
   await relay.sendCommand(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {})
   return tabId
 }

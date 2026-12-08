@@ -22,8 +22,12 @@ export interface ChromeSurfaceDeps {
   chromeInventory: (tabId: number) => Promise<unknown>
   chromeShot: (tabId: number) => Promise<string | null>
   chromeAct: (action: LaneAction, confirmed?: boolean) => Promise<ActResult>
-  /** find-or-open 一张标签（不 attach、不注入——所以 chrome://* 也开得了），回执带 title。 */
-  chromeOpen: (url: string) => Promise<{ tabId: number; title: string; url: string; created: boolean }>
+  /** find-or-open 一张标签（不 attach、不注入——所以 chrome://* 也开得了），回执带 title。
+   *  `foreground:true` 才把它切到用户眼前；默认后台（B1）。 */
+  chromeOpen: (
+    url: string,
+    opts?: { foreground?: boolean; },
+  ) => Promise<{ tabId: number; title: string; url: string; created: boolean; mode?: string; windowId?: number }>
   chromeTabs: () => Promise<Array<{ tabId: number; url: string; title: string; active?: boolean; openerTabId?: number }>>
   chromeCloseTab: (tabId: number) => Promise<void>
 }
@@ -92,7 +96,7 @@ export async function chromeShotVerb(
 
 export async function chromeActVerb(
   deps: ChromeSurfaceDeps,
-  a: { address?: string; confirmed?: boolean; spec: ActionSpec },
+  a: { address?: string; confirmed?: boolean; foreground?: boolean; spec: ActionSpec },
 ): Promise<ActResult> {
   const spec = a.spec
   // open 是 chrome 这一档里唯一**不要 tabId** 的动作：它的输入是一个 URL，输出才是 tabId
@@ -101,11 +105,16 @@ export async function chromeActVerb(
   // 它也**不过高危确认门**：门在 chromeAct 里，这条路绕开它是故意的。开一张新标签与
   // `cdp_look({target:'chrome', url})` 同级，而后者从来不设门；goto 的门管的是"把一个
   // 已有 tab 劫持到别的站"，开新标签不是那件事（见 interactive-gate 的 classifyAction）。
+  //
+  // `foreground` 只在这里消费：它是「这次 open 要不要给人看」的入口参数，不是动作语义，
+  // 所以住在 ActArgs、不进 ActionSpec（否则会顺着 recipe 与高危分类流下去）。
   if (spec.kind === 'open') {
     if (!spec.targetUrl) throw new Error(`chrome open needs targetUrl (the page to open)`)
     return {
       status: 'done',
-      result: await deps.chromeOpen(spec.targetUrl),
+      result: await (a.foreground === true
+        ? deps.chromeOpen(spec.targetUrl, { foreground: true })
+        : deps.chromeOpen(spec.targetUrl)),
     }
   }
   return deps.chromeAct({ ...spec, tabId: chromeTabId(a.address, 'act') }, a.confirmed)

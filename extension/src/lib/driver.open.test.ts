@@ -11,6 +11,7 @@ function makeChrome(state: { tabs: FakeTab[]; windows: number[]; nextId?: number
     updated: [] as number[],
     focused: [] as number[],
     created: [] as string[],
+    createdActive: [] as Array<unknown>,
     grouped: [] as Array<{ groupId?: number; tabIds: number[]; createProperties?: { windowId?: number } }>,
     windowUrls: [] as string[],
     windowOpts: [] as Array<Record<string, unknown>>,
@@ -50,10 +51,11 @@ function makeChrome(state: { tabs: FakeTab[]; windows: number[]; nextId?: number
           else if (state.titleAfter != null && getCount >= state.titleAfter) t.title = t.title || 'Extensions'
           return { ...t }
         }),
-        create: vi.fn(async ({ url }: { url: string }) => {
+        create: vi.fn(async (opts: { url: string; active?: boolean; }) => {
           const id = state.nextId ?? 99
-          calls.created.push(url)
-          const tab = { id, url, title: '', windowId: 1 }
+          calls.created.push(opts.url)
+          calls.createdActive.push(opts.active)
+          const tab = { id, url: opts.url, title: '', windowId: 1, active: opts.active === true }
           state.tabs.push(tab)
           return { ...tab }
         }),
@@ -121,7 +123,7 @@ async function load(state: { tabs: FakeTab[]; windows: number[]; nextId?: number
   return { dispatch: mod.dispatch, sameUrl: mod.sameUrl, ...m }
 }
 
-type Receipt = { tabId: number; title: string; url: string; created: boolean }
+type Receipt = { tabId: number; title: string; url: string; created: boolean; mode?: string; windowId?: number }
 
 describe('sameUrl', () => {
   it('ignores the trailing slash — chrome://extensions IS chrome://extensions/', async () => {
@@ -149,20 +151,40 @@ describe('sameUrl', () => {
 })
 
 describe('dispatch op:openTab', () => {
-  it('reuses an already-open tab (activates it, focuses its window) instead of piling up duplicates', async () => {
+  it('reuses an already-open tab WITHOUT stealing focus — the B1 default is background', async () => {
     const { dispatch, calls } = await load({
       tabs: [{ id: 5, url: 'chrome://extensions/', title: 'Extensions', windowId: 3 }],
       windows: [3],
     })
     const res = await dispatch({ id: 1, op: 'openTab', url: 'chrome://extensions' })
     expect(res.error).toBeUndefined()
-    expect(res.result as Receipt).toEqual({ tabId: 5, title: 'Extensions', url: 'chrome://extensions/', created: false })
-    expect(calls.updated).toEqual([5])
-    expect(calls.focused).toEqual([3])
+    expect(res.result).toMatchObject({
+      tabId: 5,
+      title: 'Extensions',
+      url: 'chrome://extensions/',
+      created: false,
+      mode: 'background-tab',
+      windowId: 3,
+    })
+    // 默认路径的硬门禁：零激活、零抬窗。
+    expect(calls.updated).toEqual([])
+    expect(calls.focused).toEqual([])
     expect(calls.created).toEqual([])
   })
 
-  it('creates the tab when nothing matches, and says created:true', async () => {
+  it('foreground:true restores the old "switch to it and raise its window" behaviour', async () => {
+    const { dispatch, calls } = await load({
+      tabs: [{ id: 5, url: 'chrome://extensions/', title: 'Extensions', windowId: 3 }],
+      windows: [3],
+    })
+    const res = await dispatch({ id: 1, op: 'openTab', url: 'chrome://extensions', foreground: true })
+    expect(res.error).toBeUndefined()
+    expect(res.result).toMatchObject({ tabId: 5, created: false, mode: 'foreground' })
+    expect(calls.updated).toEqual([5])
+    expect(calls.focused).toEqual([3])
+  })
+
+  it('creates the tab when nothing matches, in the background, and says created:true', async () => {
     const { dispatch, calls, chrome } = await load({
       tabs: [{ id: 5, url: 'https://other.test/', title: 'Other', windowId: 1 }],
       windows: [1],
@@ -173,10 +195,29 @@ describe('dispatch op:openTab', () => {
     const r = res.result as Receipt
     expect(r.tabId).toBe(7)
     expect(r.created).toBe(true)
+    expect(r.mode).toBe('background-tab')
     expect(calls.created).toEqual(['chrome://extensions'])
-    expect(calls.focused).toEqual([1])
+    expect(calls.createdActive).toEqual([false])
+    expect(calls.updated).toEqual([])
+    expect(calls.focused).toEqual([])
     // 这条命令的全部意义就在于此：chrome:// 页面开得了，因为压根没碰 debugger。
     expect(chrome.debugger.attach).not.toHaveBeenCalled()
+  })
+
+  it('foreground:true creates an active tab and raises its window', async () => {
+    const { dispatch, calls } = await load({ tabs: [], windows: [1], nextId: 7, titleAfter: 1 })
+    const res = await dispatch({ id: 2, op: 'openTab', url: 'https://a.test', foreground: true })
+    expect(res.error).toBeUndefined()
+    expect(res.result).toMatchObject({ tabId: 7, created: true, mode: 'foreground' })
+    expect(calls.createdActive).toEqual([true])
+    expect(calls.focused).toEqual([1])
+  })
+
+  it('receipt keeps every old field and only ADDS mode / windowId', async () => {
+    const { dispatch } = await load({ tabs: [], windows: [1], nextId: 9, titleAfter: 1 })
+    const r = (await dispatch({ id: 9, op: 'openTab', url: 'https://a.test' })).result as Record<string, unknown>
+    expect(r).toMatchObject({ tabId: 9, url: 'https://a.test', created: true, mode: 'background-tab' })
+    expect(Object.keys(r).sort()).toEqual(['created', 'mode', 'tabId', 'title', 'url', 'windowId'])
   })
 
   it('waits for a title to show up (the caller needs it to build app:chrome.exe/<title>)', async () => {
@@ -202,7 +243,7 @@ describe('dispatch op:openTab', () => {
     try {
       const { dispatch } = await load({ tabs: [], windows: [1], nextId: 9 })
       const r = (await dispatch({ id: 4, op: 'openTab', url: 'https://slow.test' })).result as Receipt
-      expect(r).toEqual({ tabId: 9, title: '', url: 'https://slow.test', created: true })
+      expect(r).toEqual({ tabId: 9, title: '', url: 'https://slow.test', created: true, mode: 'background-tab', windowId: 1 })
     } finally {
       vi.useRealTimers()
     }
@@ -216,6 +257,9 @@ describe('dispatch op:openTab', () => {
     // 谁也不认领、组外、没人回收的孤儿标签（用户看得见它，而它不在 Stream 组里）。
     expect(calls.windowUrls).toEqual(['https://a.test'])
     expect(chrome.tabs.create).not.toHaveBeenCalled()
+    // 造窗本身就是不聚焦的（focused:false），后台默认也不会再补一次抬窗。
+    expect(calls.windowOpts[0]?.focused).toBe(false)
+    expect(calls.focused).toEqual([])
     expect(r.tabId).toBe(10)
   })
 

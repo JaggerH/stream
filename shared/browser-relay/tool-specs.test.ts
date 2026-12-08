@@ -78,3 +78,20 @@ describe('cdpToolSpecs —— 描述按宿主真有的档位生成', () => {
     expect(() => cdpToolSpecs(['facility'])).toThrow(/chrome/)
   })
 })
+
+describe('cdp_act kind:open —— B1 默认后台，foreground 才前台', () => {
+  it('说明书说清默认后台、只有 foreground:true 才前台', () => {
+    const act = cdpToolSpecs(['chrome']).find((s) => s.name === 'cdp_act')!.description
+    expect(act).toMatch(/BACKGROUND by default/i)
+    expect(act).toContain('foreground:true')
+    // 回执新增的字段也要在说明书里（只增不改）。
+    expect(act).toContain('mode?')
+    expect(act).toContain('windowId?')
+  })
+
+  it('schema 接受 foreground', () => {
+    const act = cdpToolSpecs(['chrome']).find((s) => s.name === 'cdp_act')!
+    const p = act.parameters.find((x) => x.name === 'foreground')
+    expect(p).toMatchObject({ type: 'boolean', optional: true })
+  })
+})

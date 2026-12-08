@@ -3,10 +3,11 @@ import type { ResolvedFetch } from './interpret.ts'
 import { makeExtPageDriver, makeExtRawPage, type ExtDriveDeps, type ExtRawPage } from './browser-ext-drive.ts'
 import { openDrivenTab } from '../../shared/browser-relay/ext-page.ts'
 import type { GroupTab } from '../../shared/browser-relay/relay.ts'
+import type { TabMode } from '../../shared/browser-relay/tab-mode.ts'
 
 /** makeExtensionLauncher 只依赖中继的这三个方法（ExtRelay 满足之；假 relay 便于单测）。 */
 export interface ExtRelayLike {
-  newTab(url: string, waitUntil?: string, background?: boolean): Promise<number>
+  newTab(url: string, waitUntil?: string, background?: boolean, mode?: TabMode): Promise<number>
   closeTab(tabId: number): Promise<void>
   sendCommand(tabId: number, method: string, params: unknown): Promise<any>
   list(): Promise<GroupTab[]>

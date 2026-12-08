@@ -138,7 +138,7 @@ function actDescription(has: (t: CdpTier) => boolean, tiers: readonly CdpTier[])
     "LOG IN WITHOUT SEEING THE PASSWORD: kind:'login' with `secret` (a NAME the host gave you, never a value) and `usernameSelector` / `passwordSelector` / `totpSelector` (at least one), optional `submitSelector` (default: Enter in the last field). Never put a password in `text` — use this. In one call Stream checks the tab's real origin against the secret, types the values, submits, and waits for the page to navigate; if it does not navigate the fields are cleared. Returns {status:'logged-in'|'not-navigated', origin, filled, navigated, cleared} — no values, ever. While it runs, reads of that tab are refused with `secret-fill-in-progress`. It is always HIGH-RISK. After `not-navigated`, look at the page before retrying (wrong password, captcha, a page that logs in without navigating).",
     has('desktop') && ACT_NATIVE_BLOCK,
     join([
-      "OPEN A PAGE: kind:'open' with target:'chrome' (no tabId — that's what it returns) and `targetUrl`. Find-or-open: an already-open tab on the same URL (trailing slash / scheme+host case ignored) is activated and its window focused; otherwise a new tab is created. Returns {status:'done', result:{tabId,title,url,created}}. It attaches NO debugger and injects NOTHING, which is why `chrome://*` privileged pages open here and fail under cdp_look. A tab it CREATES joins the session tab group like everything else Stream opens (visible to the user, revocable by dragging out); a tab that was already open (`created:false`) is the user's own and is only activated.",
+      "OPEN A PAGE: kind:'open' with target:'chrome' (no tabId — that's what it returns) and `targetUrl`. Find-or-open: an already-open tab on the same URL is reused; otherwise a new tab is created. **It stays in the BACKGROUND by default (B1): no tab is activated and no window is focused.** Pass `foreground:true` ONLY when the user asked to see that page (manual login / takeover). Returns {status:'done', result:{tabId,title,url,created,mode?,windowId?}}. It attaches NO debugger and injects NOTHING, which is why `chrome://*` privileged pages open here and fail under cdp_look. A tab it CREATES joins the session tab group like everything else Stream opens (visible to the user, revocable by dragging out); a tab that was already open (`created:false`) is the user's own and is never pulled in.",
       // 「怎么绕过 chrome://* 不可驱动」的解法只有原生窗口那一档；没有它时只能停在"驱动不了"。
       has('desktop')
         ? 'Grouping does not make a `chrome://*` page drivable — the debugger still refuses it; to act on one, use the returned `title` to address the native window as `app:chrome.exe/<title>` (a Chrome window is titled "<tab title> - Google Chrome").'
@@ -192,6 +192,7 @@ const actParams = (has: (t: CdpTier) => boolean): CdpParamSpec[] => [
   },
   { name: 'domain', type: 'string' },
   { name: 'ref', type: 'number', optional: true },
+  { name: 'foreground', type: 'boolean', optional: true },
   { name: 'frame', type: 'string', optional: true },
   { name: 'selector', type: 'string', optional: true },
   { name: 'text', type: 'string', optional: true },
