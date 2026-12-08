@@ -487,3 +487,28 @@ describe('toolCatalog — 整理面试运行补的三处', () => {
     expect(z.object(tool.schema).safeParse({ path: '/quark/x' }).success).toBe(true)
   })
 })
+
+describe('cdp_act — durable ref 的 schema', () => {
+  it('数字编号与 @eN 字符串都能过 schema，并原样交给 router', async () => {
+    const seen: Array<Record<string, unknown>> = []
+    const extras = {
+      cdpLook: async () => ({ value: null }),
+      cdpShot: async () => ({ shot: null }),
+      cdpAct: async (a: import('./cdp-router.ts').ActArgs) => {
+        seen.push(a as unknown as Record<string, unknown>)
+        return { status: 'done' as const }
+      },
+      cdpPages: async () => ({ pages: [] }),
+    }
+    const act = catalog(extras).find((t) => t.name === 'cdp_act')!
+    await act.run({ target: 'chrome:1', kind: 'click', domain: 'x.test', ref: '@e12' })
+    await act.run({ target: 'chrome:1', kind: 'click', domain: 'x.test', ref: 12 })
+    expect(seen[0]).toMatchObject({ ref: '@e12' })
+    expect(seen[1]).toMatchObject({ ref: 12 })
+    // schema 本身也接受两种形状
+    const schema = act.schema as Record<string, import('zod').ZodTypeAny>
+    expect(schema.ref!.safeParse('@e12').success).toBe(true)
+    expect(schema.ref!.safeParse(12).success).toBe(true)
+    expect(schema.ref!.safeParse('12').success).toBe(true)
+  })
+})

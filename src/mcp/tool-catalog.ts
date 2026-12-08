@@ -33,7 +33,9 @@ const cdpParamToZod = (p: CdpParamSpec): z.ZodTypeAny => {
       ? z.string()
       : p.type === 'number'
         ? z.number()
-        : p.type === 'boolean'
+        : p.type === 'string|number'
+          ? z.union([z.string(), z.number()])
+          : p.type === 'boolean'
           ? z.boolean()
           : p.type === 'string[]'
             ? z.array(z.string())
@@ -1336,7 +1338,7 @@ export function toolCatalog(service: StreamServiceLike, extras: McpExtras): Tool
           target: target as string,
           kind: kind as ActionKind,
           domain: domain as string,
-          ref: ref as number | undefined,
+          ref: ref as number | string | undefined,
           frame: frame as string | undefined,
           selector: selector as string | undefined,
           text: text as string | undefined,

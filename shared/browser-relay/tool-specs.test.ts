@@ -105,3 +105,23 @@ describe('人工接管入口不暴露给模型', () => {
     expect(cdpToolSpecs(ALL_CDP_TIERS).map((s) => s.name)).toEqual(['cdp_look', 'cdp_shot', 'cdp_act', 'cdp_pages'])
   })
 })
+
+describe('durable @eN ref（B2-T3）', () => {
+  it('ref 参数 schema 同时接受 string 与 number（数字路径不变）', () => {
+    const ref = cdpToolSpecs(['chrome'])
+      .find((s) => s.name === 'cdp_act')!
+      .parameters.find((p) => p.name === 'ref')!
+    expect(ref).toMatchObject({ type: 'string|number', optional: true })
+  })
+
+  it('说明书讲清 @eN、ref-stale 与 inventory 的 documentToken', () => {
+    const all = cdpToolSpecs(ALL_CDP_TIERS)
+    const act = all.find((s) => s.name === 'cdp_act')!.description
+    expect(act).toContain('@eN')
+    expect(act).toContain("'ref-stale'")
+    expect(act).toContain('inventory:true')
+    const look = all.find((s) => s.name === 'cdp_look')!.description
+    expect(look).toContain('@eN')
+    expect(look).toContain('documentToken')
+  })
+})

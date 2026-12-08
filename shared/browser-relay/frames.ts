@@ -23,7 +23,7 @@
  */
 import type { ExtRawPage, RawPageOptions, RawPageRelay } from './ext-page.ts'
 import type { FrameSession } from './relay.ts'
-import { inventoryExpression, inventorySeqExpression, REF_ATTRIBUTE } from './page-inventory.ts'
+import { documentTokenExpression, inventoryExpression, inventorySeqExpression, REF_ATTRIBUTE } from './page-inventory.ts'
 
 export interface FrameRelay extends RawPageRelay {
   frameSessions(tabId: number): Promise<FrameSession[]>
@@ -286,12 +286,19 @@ export async function inventoryAcrossFrames(relay: FrameRelay, tabId: number, ma
       entry.error = e instanceof Error ? e.message : String(e)
     }
   }
+  // 顶层文档的 durable ref token（B2-T3）。iframe 里的 `@eN` 各用**它自己那份文档**的 token
+  // （解析时在它所在的 frame 里现算），这里给的是调用方手里这份清单对应的顶层文档。
+  const topFrame = frames.find((f) => !f.parentId) ?? frames[0]
+  const documentToken = topFrame
+    ? await evalIn(relay, tabId, topFrame, documentTokenExpression()).catch(() => '')
+    : ''
   return {
     url: top.url ?? frames[0]?.url,
     title: top.title,
     count: items.length,
     truncated,
     items,
+    ...(typeof documentToken === 'string' && documentToken ? { documentToken } : {}),
     // 只有一个 frame 时不带这一格——那是绝大多数页面，多出来的字段只会让清单更难读。
     ...(listed.length > 1 ? { frames: listed } : {}),
   }

@@ -104,9 +104,13 @@ export interface ActionSpec {
   waitMs?: number
 }
 
-/** ext-cdp 的动作 = 动作 + tab 地址（用户自己 Chrome 里的 tabId）。 */
+/** ext-cdp 的动作 = 动作 + tab 地址（用户自己 Chrome 里的 tabId）。
+ *
+ *  `refToken` 是 durable `@eN` 的入口：它**不进 `ActionSpec`**（与 `ref` 同一个理由——寻址糖，
+ *  解析成一个 selector 就没了），由交互 lane 在发输入前解析。数字 `ref` 不走这里。 */
 export interface LaneAction extends ActionSpec {
   tabId: number
+  refToken?: string
 }
 
 export type LaneMode = 'act-without-asking' | 'ask-before-acting'
@@ -130,7 +134,7 @@ export interface ActResult {
    * `detached` / `outside-viewport` / `not-editable` / `value-mismatch` 是动作前的可操作性
    * 检查给出的失败——它们意味着**页面没有收到该动作的任何输入事件**。
    */
-  status: 'confirmed' | 'acted-unconfirmed' | 'done' | 'needs-confirmation' | ActionFailureCode
+  status: 'confirmed' | 'acted-unconfirmed' | 'done' | 'needs-confirmation' | 'ref-stale' | ActionFailureCode
   /** needs-confirmation 时说清为什么停下来问；可操作性失败时是同一句人话原因（可含遮挡元素简述）。 */
   reason?: string
   /**
@@ -147,6 +151,11 @@ export interface ActResult {
   processCode?: 'occluded' | 'hidden' | 'outside_viewport' | 'disabled'
   /** 页内说遮挡、进程侧说落点没问题——已放行。留作排查标记。 */
   pageOverride?: boolean
+  /**
+   * `@eN` 在轻度 DOM 抖动后按 fingerprint 唯一重绑，动作接着做了。**不是失败**；
+   * 看到它说明页面刚换过节点，重新要一份 inventory 会更稳。
+   */
+  rebound?: boolean
   result?: unknown
   /**
    * 这一下**开出了新标签**（`window.open` / `target=_blank`）——页面多半是在新标签里继续的，

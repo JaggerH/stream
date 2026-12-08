@@ -153,6 +153,23 @@ describe('makeCdpRouter', () => {
     // ref 是寻址糖，不该作为动作语义漏进下游
     expect(d.chromeAct.mock.calls[0]![0]).not.toHaveProperty('ref')
   })
+  it('act: durable ref 字符串 → 原样交给 lane（refToken），不展开成选择器', async () => {
+    const d = deps(); const r = makeCdpRouter(d)
+    await r.act({ target: 'chrome:9', kind: 'click', domain: 'x.com', ref: '@e12' })
+    expect(d.chromeAct).toHaveBeenCalledWith(
+      expect.objectContaining({ tabId: 9, kind: 'click', refToken: '@e12' }),
+      undefined,
+    )
+    const passed = d.chromeAct.mock.calls[0]![0] as Record<string, unknown>
+    expect(passed).not.toHaveProperty('ref')
+    expect(passed).not.toHaveProperty('selector')
+  })
+  it('act: e12 与 @e12 同一个 token；纯数字字符串不是 durable ref', async () => {
+    const d = deps(); const r = makeCdpRouter(d)
+    await r.act({ target: 'chrome:9', kind: 'click', domain: 'x.com', ref: 'e12' })
+    expect(d.chromeAct).toHaveBeenCalledWith(expect.objectContaining({ refToken: '@e12' }), undefined)
+    await expect(r.act({ target: 'chrome:9', kind: 'click', domain: 'x.com', ref: '12' })).rejects.toThrow(/数字编号|@e12/)
+  })
   it('act: ref 与 selector 同给是错', async () => {
     const r = makeCdpRouter(deps())
     await expect(r.act({ target: 'chrome:9', kind: 'click', domain: 'x', ref: 3, selector: '#a' })).rejects.toThrow(/二选一/)

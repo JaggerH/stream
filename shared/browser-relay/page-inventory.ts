@@ -37,12 +37,54 @@ export function refFromSelector(selector: string | undefined): number | null {
   return m ? Number(m[1]) : null
 }
 
+/**
+ * durable `@eN` 绑定打在页面上的属性名（B2-T3）。
+ *
+ * 与 `data-stream-el` 分开：编号是**清单脚手架**（每次 snapshot 复用/发号），durable 绑定是
+ * 「这个 token 此刻落到哪个节点」的临时锚点。载荷是去掉 `@` 的 token（`e12`），选择器因此是
+ * 一个合法的 CSS 属性选择器。
+ */
+export const REF_TOKEN_ATTRIBUTE = 'data-stream-ref'
+
+/** `n` → `@eN`（清单条目上的对外形状）。 */
+export function refToken(n: number): string {
+  return `@e${n}`
+}
+
+/** `'@e12'` / `'e12'` → 同一个 token；数字与别的字符串都不是 durable ref。 */
+export function parseRefToken(input: string | null | undefined): { token: string; n: number } | null {
+  const m = /^\s*@?e(\d+)\s*$/.exec(input ?? '')
+  if (!m) return null
+  const n = Number(m[1])
+  if (!Number.isSafeInteger(n) || n <= 0) return null
+  return { token: `@e${n}`, n }
+}
+
+/** durable token → 绑定时打的那个临时属性选择器。 */
+export function durableRefSelector(token: string): string {
+  const m = /^\s*@?e(\d+)\s*$/.exec(token)
+  const payload = m ? `e${m[1]}` : token.replace(/^@/, '')
+  return `[${REF_TOKEN_ATTRIBUTE}="${payload}"]`
+}
+
+/**
+ * 一份文档的标识——导航 / 整页重建就变，轻度 DOM 抖动不变。
+ *
+ * 设计稿希望它由 frameId + loaderId + url 派生。这里用 `performance.timeOrigin + href`：
+ * 页内拿不到 loaderId，而 timeOrigin 是**每份文档一次**的时钟原点——SPA 内部换 URL 不变、
+ * 导航（含同 URL 重载）一定变，恰好是 `ref-stale` 想要的粒度。frameId 由绑定单独记，
+ * 不需要混进 token。
+ */
+export function documentTokenExpression(): string {
+  return `(() => { try { return String(performance.timeOrigin) + '|' + location.href } catch (e) { return '' } })()`
+}
+
 /** 一份文档当前发到几号（主世界的老计数器与 `<html>` 上的新属性取大）。 */
 export function inventorySeqExpression(): string {
   return `(() => { try { var d = document.documentElement; var a = d ? Number(d.getAttribute(${JSON.stringify(SEQ_ATTRIBUTE)})) || 0 : 0; var w = typeof window.__streamInvSeq === 'number' ? window.__streamInvSeq : 0; return Math.max(a, w); } catch (e) { return 0 } })()`
 }
 
-const INTERACTIVE_SELECTOR = [
+export const INTERACTIVE_SELECTOR = [
   'a[href]',
   'button',
   'input:not([type="hidden"])',
@@ -112,6 +154,8 @@ export function inventoryExpression(opts: { floor?: number; maxItems?: number } 
       var text = tag === 'input' ? '' : (el.innerText || el.textContent || '');
       var item = {
         n: Number(n),
+        // B2-T3: durable handle for the same number (n stays; ref is an added field).
+        ref: '@e' + n,
         tag: tag,
         name: clean(el.getAttribute('aria-label') || text || el.getAttribute('placeholder') || el.getAttribute('title') || ''),
         rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }

@@ -1,5 +1,16 @@
 import { describe, it, expect } from 'vitest'
-import { inventoryExpression, inventorySeqExpression, refFromSelector, REF_ATTRIBUTE, SEQ_ATTRIBUTE } from './page-inventory.ts'
+import {
+  REF_ATTRIBUTE,
+  REF_TOKEN_ATTRIBUTE,
+  SEQ_ATTRIBUTE,
+  documentTokenExpression,
+  durableRefSelector,
+  inventoryExpression,
+  inventorySeqExpression,
+  parseRefToken,
+  refFromSelector,
+  refToken,
+} from './page-inventory.ts'
 
 describe('inventoryExpression', () => {
   it('是一个语法有效的表达式（不是语句序列）', () => {
@@ -41,5 +52,28 @@ describe('inventoryExpression', () => {
     expect(refFromSelector('#go')).toBeNull()
     expect(refFromSelector('div [data-stream-el="12"]')).toBeNull()
     expect(refFromSelector(undefined)).toBeNull()
+  })
+})
+
+describe('durable @eN（B2-T3）', () => {
+  it('清单每项同时有 n 与 ref；重复快照仍用同一个号', () => {
+    const expr = inventoryExpression()
+    expect(expr).toContain("ref: '@e' + n")
+    expect(expr).toContain('n: Number(n)')
+  })
+
+  it('documentToken 表达式是自包含的立即执行函数，导航换 timeOrigin 即变', () => {
+    const expr = documentTokenExpression()
+    expect(() => new Function(`return (${expr})`)).not.toThrow()
+    expect(expr).toContain('performance.timeOrigin')
+  })
+
+  it('@e12 / e12 同一个 token；数字不是 durable ref；selector 载荷去掉 @', () => {
+    expect(parseRefToken('@e12')).toEqual({ token: '@e12', n: 12 })
+    expect(parseRefToken('e12')).toEqual({ token: '@e12', n: 12 })
+    expect(parseRefToken('12')).toBeNull()
+    expect(refToken(12)).toBe('@e12')
+    expect(durableRefSelector('@e12')).toBe('[data-stream-ref="e12"]')
+    expect(REF_TOKEN_ATTRIBUTE).not.toBe(REF_ATTRIBUTE)
   })
 })

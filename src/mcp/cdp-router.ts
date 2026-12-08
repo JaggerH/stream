@@ -5,6 +5,7 @@ import { HostSessionQueueTimeout, HostAbortedByUser, INTERACTIVE_SESSION_WAIT_MS
 import { desktopAct, desktopLook, desktopMatch, desktopOpen, desktopPages, desktopShot } from './desktop-surface.ts'
 import { parseCdpTarget, parseDeviceChrome } from './cdp-target.ts'
 import { ReadLocks, SecretFillRefused, type LoginResult } from '../../shared/browser-relay/secret-fill.ts'
+import { parseRefToken } from '../../shared/browser-relay/page-inventory.ts'
 import type { LaneAction } from '../replay/interactive-gate.ts'
 import {
   type ChromeSurfaceDeps,
@@ -48,7 +49,9 @@ export type LookArgs = { target: string; js?: string; url?: string; interactive?
  *  不是一种动作语义——进了 ActionSpec 就会流到高危分类、recipe 回放这些不该认识它的地方。
  *  同理 `foreground` 只对 `kind:'open'` 有意义：它是「这次开标签要不要让人看见」的入口参数
  *  （B1 默认后台；显式 true 才前台），不是动作语义。 */
-export type ActArgs = { target: string; confirmed?: boolean; ref?: number; foreground?: boolean; } & ActionSpec
+/** `ref` 既接受数字编号（旧路径，展开成 `[data-stream-el="n"]`），也接受 durable token
+ *  `'@e12'` / `'e12'`（B2-T3，解析成当前绑定后再动作）。数字的展开仍由共享层负责。 */
+export type ActArgs = { target: string; confirmed?: boolean; ref?: number | string; foreground?: boolean; } & ActionSpec
 
 export interface CdpRouter {
   look(a: LookArgs): Promise<unknown>
@@ -287,6 +290,7 @@ export function makeCdpRouter(deps: CdpRouterDeps): CdpRouter {
       }
       locks.assertFree(lockKey(scheme, address))
       if (spec.frame && scheme !== 'chrome' && scheme !== 'device') throw new Error(`cdp_act: frame 只在 chrome / device chrome 档有效`)
+      let laneSpec: ActionSpec & { refToken?: string } = spec
       if (ref !== undefined) {
         // 「ref 只在 chrome 档有效」是一条**跨档**的规矩，所以守在路由这一层；展开本身
         // （编号 → `[data-stream-el=...]`）是 chrome 档的语义，交给共享库。device chrome
@@ -295,16 +299,23 @@ export function makeCdpRouter(deps: CdpRouterDeps): CdpRouter {
           if (spec.selector) throw new Error(`cdp_act: ref 与 selector 二选一（ref 展开后就是一个 selector）`)
           throw new Error(`cdp_act: ref 编号只在 chrome / device chrome 档有效——facility 采集页不开放按编号动作`)
         }
-        spec = expandRef(spec, ref)
+        if (typeof ref === 'number') {
+          laneSpec = expandRef(laneSpec, ref)
+        } else {
+          const parsed = parseRefToken(ref)
+          if (!parsed) throw new Error(`cdp_act: ref 只接受数字编号（如 12）或 durable token（如 '@e12'），拿到 '${ref}'`)
+          if (spec.selector) throw new Error(`cdp_act: ref 与 selector 二选一（ref 展开后就是一个 selector）`)
+          laneSpec = { ...laneSpec, refToken: parsed.token }
+        }
       }
-      if (scheme === 'chrome') return chromeActVerb(deps, { address, confirmed, ...(foreground === true ? { foreground } : {}), spec })
+      if (scheme === 'chrome') return chromeActVerb(deps, { address, confirmed, ...(foreground === true ? { foreground } : {}), spec: laneSpec })
       if (scheme === 'device') {
         const { chrome, surf } = deviceOf(address)
         const tabId = deviceTabId(chrome)
-        return chromeActVerb(surf, { ...(tabId ? { address: tabId } : {}), confirmed, ...(foreground === true ? { foreground } : {}), spec })
+        return chromeActVerb(surf, { ...(tabId ? { address: tabId } : {}), confirmed, ...(foreground === true ? { foreground } : {}), spec: laneSpec })
       }
       if (scheme === 'facility') {
-        const r = await deps.facilityAct({ ...spec, facility: address! }, confirmed)
+        const r = await deps.facilityAct({ ...laneSpec, facility: address! }, confirmed)
         return r ?? { live: false }
       }
       if (isDesktop(scheme)) {

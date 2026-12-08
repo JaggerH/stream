@@ -487,3 +487,129 @@ describe('InteractiveLane.login（openspec secret-fill）', () => {
     expect(JSON.stringify(clears)).not.toContain(CANARY)
   })
 })
+
+describe('InteractiveLane — durable @eN（B2-T3）', () => {
+  /** 一张只会回答「ref 解析 + 可操作性」所需表达式的假页面。 */
+  function refRelay() {
+    let doc = 'doc-one'
+    let present = true
+    const calls: Array<{ method: string; params: any; sessionId?: string }> = []
+    const relay = {
+      list: vi.fn(async () => [{ tabId: 42, url: 'https://a.example/x', title: 'A' }]),
+      closeTab: vi.fn(async () => {}),
+      sendCommand: vi.fn(async (_t: number, method: string, params: any) => {
+        calls.push({ method, params })
+        if (method === 'DOM.requestNode') return { nodeId: 1 }
+        if (method === 'DOM.describeNode') return { node: { backendNodeId: 1 } }
+        if (method !== 'Runtime.evaluate') return {}
+        const e = String(params?.expression ?? '')
+        if (params?.returnByValue === false) return { result: present ? { objectId: 'o1' } : {} }
+        if (e.includes('performance.timeOrigin')) return { result: { value: doc } }
+        if (e.includes('__streamInvSeq'))
+          return {
+            result: {
+              value: {
+                url: 'https://a.example/x',
+                title: 'A',
+                count: 1,
+                truncated: false,
+                items: [{ n: 12, ref: '@e12', tag: 'button', name: 'Go', rect: { x: 1, y: 2, w: 3, h: 4 } }],
+                seq: 12,
+              },
+            },
+          }
+        if (e.includes('stream-ref scan')) return { result: { value: { count: present ? 1 : 0 } } }
+        if (e.includes('stream-ref fp'))
+          return { result: { value: present ? { tag: 'button', role: 'button', name: 'Go' } : null } }
+        if (e.includes('stream-ref stamp')) return { result: { value: present } }
+        if (e.startsWith('document.querySelectorAll(') && e.endsWith('.length')) return { result: { value: present ? 1 : 0 } }
+        if (e.includes('checkVisibility')) {
+          return {
+            result: {
+              value: {
+                found: present,
+                tag: 'button',
+                desc: '<button#go>',
+                visible: present,
+                hiddenBy: null,
+                zeroSize: false,
+                disabled: false,
+                disabledBy: null,
+                editable: true,
+                rect: { left: 60, top: 180, width: 80, height: 40 },
+                viewport: { w: 1280, h: 720 },
+              },
+            },
+          }
+        }
+        if (e.includes('scrollIntoView'))
+          return {
+            result: {
+              value: {
+                found: present,
+                stable: true,
+                rect: { left: 60, top: 180, width: 80, height: 40 },
+                viewport: { w: 1280, h: 720 },
+                visibleRect: present ? { left: 60, top: 180, width: 80, height: 40 } : null,
+              },
+            },
+          }
+        if (e.includes('elementFromPoint')) return { result: { value: { ok: true } } }
+        if (e.includes('window.__streamActionTap || null')) return { result: { value: { trusted: true } } }
+        if (e.includes('__streamActionTapOff')) return { result: { value: true } }
+        if (e.includes('__streamActionTarget') && e.includes('el.focus()')) return { result: { value: { ok: true } } }
+        if (e.includes('isContentEditable')) return { result: { value: { ok: true } } }
+        return { result: { value: null } }
+      }),
+    }
+    const inputs = () => calls.filter((c) => c.method.startsWith('Input.'))
+    return { relay, calls, inputs, navigate: () => (doc = 'doc-two'), remove: () => (present = false) }
+  }
+
+  it('inventory 同时给 n / ref 与 documentToken', async () => {
+    const { relay } = refRelay()
+    const lane = new InteractiveLane('s', null, relay as never)
+    const inv = (await lane.inventory(42)) as { items: Array<{ n: number; ref: string }>; documentToken: string }
+    expect(inv.items[0]).toMatchObject({ n: 12, ref: '@e12' })
+    expect(inv.documentToken).toBe('doc-one')
+  })
+
+  it('@e12 解析后照常点击；同文档第二次仍可用', async () => {
+    const { relay, inputs } = refRelay()
+    const lane = new InteractiveLane('s', null, relay as never)
+    const first = await lane.act({ kind: 'click', tabId: 42, domain: 'a.example', refToken: '@e12' })
+    expect(first.status).toBe('done')
+    expect(inputs().length).toBeGreaterThan(0)
+    const second = await lane.act({ kind: 'click', tabId: 42, domain: 'a.example', refToken: 'e12' })
+    expect(second.status).toBe('done')
+  })
+
+  it('导航后 → ref-stale，且零输入', async () => {
+    const { relay, inputs, navigate } = refRelay()
+    const lane = new InteractiveLane('s', null, relay as never)
+    await lane.act({ kind: 'click', tabId: 42, domain: 'a.example', refToken: '@e12' })
+    const before = inputs().length
+    navigate()
+    const r = await lane.act({ kind: 'click', tabId: 42, domain: 'a.example', refToken: '@e12' })
+    expect(r.status).toBe('ref-stale')
+    expect(r.reason).toContain('inventory')
+    expect(inputs().length).toBe(before) // 一条输入都没多发
+  })
+
+  it('元素与编号都没了 → ref-stale', async () => {
+    const { relay, inputs, remove } = refRelay()
+    const lane = new InteractiveLane('s', null, relay as never)
+    remove()
+    const r = await lane.act({ kind: 'click', tabId: 42, domain: 'a.example', refToken: '@e12' })
+    expect(r.status).toBe('ref-stale')
+    expect(inputs()).toHaveLength(0)
+  })
+
+  it('回滚开关 refs.durable=false → 字符串 ref 直接拒，数字 ref 仍可用', async () => {
+    const { relay } = refRelay()
+    const lane = new InteractiveLane('s', null, relay as never, 'act-without-asking', { refsDurable: false })
+    await expect(lane.act({ kind: 'click', tabId: 42, domain: 'a.example', refToken: '@e12' })).rejects.toThrow(/refs.durable/)
+    const numeric = await lane.act({ kind: 'click', tabId: 42, domain: 'a.example', selector: '[data-stream-el="12"]' })
+    expect(numeric.status).toBe('done')
+  })
+})
