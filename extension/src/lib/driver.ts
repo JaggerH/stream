@@ -47,6 +47,9 @@ export type Inbound =
   // 在哪，跑完 `activateTab` 切回。还回去带一道礼貌闸门——见下面 dispatch 里的说明。
   | { id: number; op: 'activeTab' }
   | { id: number; op: 'activateTab'; tabId: number }
+  // 人工接管：把组内标签切到用户眼前（`tabs.update{active:true}` **且** `windows.update{focused:true}`）。
+  // **只给人发起的动作**（「带我去看登录页」/登录扫码），不进模型工具说明——Agent 不主动抢焦点。
+  | { id: number; op: 'promoteTab'; tabId: number }
   // 被 Stream 静默唤起的 profile（browser-identity D8）：执行期间按住它（关最后一张标签不关窗——关了窗
   // Chrome 就卸载这个 profile，执行还没完），执行完放掉（关自己的标签与窗，换来卸载）。见 releaseProfile。
   | { id: number; op: 'holdProfile' }
@@ -240,6 +243,8 @@ interface DebuggerEntry {
 const debuggerStates = new Map<number, DebuggerEntry>()
 /** 我们自己发起的 detach：onDetach 不该把它误判成用户取消。 */
 const quietDetach = new Set<number>()
+/** 已经在这张标签上开过焦点仿真的标签（attach/重连后要重开，所以 detach 时清掉）。 */
+const focusEmuSent = new Set<number>()
 
 function debuggerEntry(tabId: number): DebuggerEntry {
   let e = debuggerStates.get(tabId)
@@ -300,6 +305,7 @@ async function softDetach(tabId: number): Promise<void> {
   }
   autoAttached.delete(tabId)
   childSessions.delete(tabId)
+  focusEmuSent.delete(tabId)
   // onDetach 是同步派发的；等一拍再撤掉标记，避免把这次 detach 误判成用户取消。
   setTimeout(() => quietDetach.delete(tabId), 0)
 }
@@ -314,6 +320,7 @@ async function detachQuietly(tabId: number): Promise<void> {
   setTimeout(() => quietDetach.delete(tabId), 0)
   autoAttached.delete(tabId)
   childSessions.delete(tabId)
+  focusEmuSent.delete(tabId)
 }
 
 /** 重新 attach 后把订阅过的域重新 enable（逻辑上仍订阅，只是浏览器侧被 SoftDetach 关了）。 */
@@ -323,6 +330,24 @@ async function reenableSubscriptions(tabId: number): Promise<void> {
     for (const sub of rt.subscriptions.values()) if (sub.tabId === tabId) for (const d of sub.domains) domains.add(d)
   }
   for (const domain of domains) await chrome.debugger.sendCommand({ tabId }, `${domain}.enable`).catch(() => {})
+}
+
+/**
+ * 焦点仿真（B1-T4 的收口）：可信输入在后台标签上要等帧（实测 39.8–41.6s），这条命令把它压到
+ * 165ms 左右。它的家从「只有 launcher 发」变成「每张会被驱动的标签在需要时确保开启」：
+ *  - 自建（created/probe）→ attach 时发；
+ *  - 用户拖入（adopted）→ **第一次 `Input.*` 前**才发（纯读取不改变页面观感）；
+ *  - 幂等；失败吞掉（旧扩展/旧 Chromium 不支持时只是慢，见 ext-page.ts 的既有决策）。
+ * `focus_emulation=false` 时一次都不发（回滚开关）。
+ */
+async function ensureFocusEmulation(tabId: number): Promise<void> {
+  if (focusEmuSent.has(tabId)) return
+  if (!(await focusEmulationEnabled())) return
+  // 先记账再发：同一张标签上的并发命令不该各发一遍。
+  focusEmuSent.add(tabId)
+  await chrome.debugger
+    .sendCommand({ tabId }, 'Emulation.setFocusEmulationEnabled', { enabled: true })
+    .catch(() => {})
 }
 
 function beginCommandLease(tabId: number): void {
@@ -400,6 +425,9 @@ chrome.debugger.onDetach?.addListener?.((source, reason) => {
     quietDetach.delete(tabId)
     return
   }
+  // 状态已经是 soft/detached = 这次 detach 本来就是我们发起的那一次（标记可能已被下一拍清掉），
+  // 别把浏览器回报的 reason 误读成用户取消。
+  if (e.phase === 'soft' || e.phase === 'detached') return
   // 用户点了「取消」：此后不再自动重连（绝不为了一条后台命令和用户的取消按钮对抗）。
   e.phase = reason === 'canceled_by_user' ? 'blocked' : 'detached'
 })
@@ -1631,6 +1659,10 @@ async function ensureAttached(tabId: number, rt: BindingRuntime = runtime()): Pr
     )
   if (e.phase === 'attached') {
     await ensureAutoAttach(tabId)
+    // 自建标签在 attach 时开过；adopted 的标签到这里仍然不发（纯读取不改观感），
+    // 由第一次 Input.* 触发（见 sendCdpCommand）。
+    const origin = (await hydrateGroup(rt)).members.get(tabId)
+    if (origin !== 'adopted') await ensureFocusEmulation(tabId)
     return
   }
   e.phase = 'attaching'
@@ -1649,6 +1681,9 @@ async function ensureAttached(tabId: number, rt: BindingRuntime = runtime()): Pr
   await mitigateThrottle(tabId)
   await ensureAutoAttach(tabId)
   await reenableSubscriptions(tabId)
+  const origin = (await hydrateGroup(rt)).members.get(tabId)
+  // adopted（用户拖入）在第一次要发输入前才开焦点仿真；纯读取不改变页面观感。
+  if (origin !== 'adopted') await ensureFocusEmulation(tabId)
 }
 
 /**
@@ -2040,10 +2075,13 @@ async function sendCdpCommand(
   method: string,
   params?: { [key: string]: unknown },
   sessionId?: string,
+  rt: BindingRuntime = runtime(),
 ): Promise<unknown> {
   // 子会话只接受这张标签自己挂上来的那几条——别让一个任意 sessionId 替后端去碰别的东西。
   if (sessionId && !childSessions.get(tabId)?.has(sessionId))
     throw new Error(`session ${sessionId} is not an iframe session of tab ${tabId}（iframe 可能已被移除/导航走——重新列 frame）`)
+  // adopted 标签：第一次要发输入时才开焦点仿真（自建的在 attach 时已经开过，这里是幂等空操作）。
+  if (method.startsWith('Input.')) await ensureFocusEmulation(tabId)
   const target: chrome.debugger.DebuggerSession = sessionId ? { tabId, sessionId } : { tabId }
   if (FIRE_AND_FORGET.has(method)) {
     // 空 catch 是必须的：没人接的拒绝会变成 unhandled rejection，把 SW 控制台刷成噪音。
@@ -2379,6 +2417,18 @@ async function dispatchInner(msg: Inbound, marks: HopMarks = {}, rt: BindingRunt
             return { id: msg.id, result: { restored: false } }
           }
         }
+        case 'promoteTab': {
+          // 人工接管的显式入口。**与 activateTab 分开**：activateTab 只切标签、不抬窗口，
+          // 是「抢完还回去」的补救；promoteTab 是用户发起（登录/扫码/接管），前台是正当的。
+          // 只对组内标签生效——组外即未授权，一个字都不动。
+          const origin = await tabOrigin(msg.tabId, rt)
+          if (!origin) throw new Error(`refuse to promote tab ${msg.tabId}: not in the session tab group`)
+          const tab = await chrome.tabs.get(msg.tabId).catch(() => undefined)
+          if (!tab) throw new Error(`refuse to promote tab ${msg.tabId}: no such tab`)
+          await chrome.tabs.update(msg.tabId, { active: true })
+          if (tab.windowId != null) await chrome.windows.update(tab.windowId, { focused: true }).catch(() => undefined)
+          return { id: msg.id, result: { promoted: true } }
+        }
         case 'cookieNames': {
           // **只回名字。** 不是因为值不能过中继（`cookiePull` 就在下面，同一条通道同一把
           // token），而是最小权限：登录探测只需要"会话 cookie 在不在"，那就只给这一点。
@@ -2467,7 +2517,7 @@ async function dispatchInner(msg: Inbound, marks: HopMarks = {}, rt: BindingRunt
     // 此前完全是黑的。盖在它们**之后**，`preCdpMs` 就直接回答了"是不是 attach 挂了"。
     marks.cdpSentAt = Date.now()
     try {
-      const result = await sendCdpCommand(msg.tabId, msg.method, msg.params as { [key: string]: unknown } | undefined, msg.sessionId)
+      const result = await sendCdpCommand(msg.tabId, msg.method, msg.params as { [key: string]: unknown } | undefined, msg.sessionId, rt)
       return { id: msg.id, result }
     } finally {
       // finally 而不是成功分支：挂满 30s 那次多半是以失败收场的，正是要量的那一次。

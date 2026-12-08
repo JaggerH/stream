@@ -52,6 +52,7 @@ export type CdpBindingInbound =
   | { id: number; op: 'cookiePull'; domains: string[] }
   | { id: number; op: 'activeTab' }
   | { id: number; op: 'activateTab'; tabId: number }
+  | { id: number; op: 'promoteTab'; tabId: number }
   | { id: number; op: 'holdProfile' }
   | { id: number; op: 'releaseProfile' }
 
@@ -94,6 +95,8 @@ export interface CdpRelayOpsOptions {
   softDetach?: boolean
   /** 空闲多久后 `Target.detachFromTarget`。缺省 60s（扩展侧是 60–75s 随机）。 */
   idleMs?: number
+  /** 焦点仿真（B1-T4）。`false` = 不发 `Emulation.setFocusEmulationEnabled`（旧行为）。默认开。 */
+  focusEmulation?: boolean;
 }
 
 export class CdpRelayOps {
@@ -114,6 +117,7 @@ export class CdpRelayOps {
   private idleTimers = new Map<number, ReturnType<typeof setTimeout>>()
   private softDetachEnabled: boolean;
   private idleMs: number
+  private focusEmulationEnabled: boolean;
   private readonly outbound = new Set<(msg: unknown) => void>()
   private readonly offEvent: () => void
   private readonly sleep: (ms: number) => Promise<void>
@@ -127,6 +131,7 @@ export class CdpRelayOps {
     this.log = opts.log ?? (() => {})
     this.softDetachEnabled = opts.softDetach !== false
     this.idleMs = opts.idleMs ?? 60_000
+    this.focusEmulationEnabled = opts.focusEmulation !== false
     this.offEvent = cdp.onEvent((e) => this.onCdpEvent(e))
     // 浏览器级目标事件：认领标签自己开出来的标签、以及用户/脚本关掉的标签。
     void cdp.send('Target.setDiscoverTargets', { discover: true }).catch(() => {})
@@ -140,6 +145,8 @@ export class CdpRelayOps {
 
   dispose(): void {
     this.offEvent()
+    for (const t of this.idleTimers.values()) clearTimeout(t)
+    this.idleTimers.clear()
     this.outbound.clear()
     this.claimed.clear()
     this.subscriptions.clear()
@@ -281,6 +288,16 @@ export class CdpRelayOps {
             return { restored: false }
           }
         }
+        case 'promoteTab': {
+          // 人工接管：只对认领内的标签生效（与扩展同一条边界）。CDP 没有「窗口」概念，
+          // `Target.activateTarget` 就是这里的全部语义。
+          if (!this.claimed.has(msg.tabId)) throw new Error(`refuse to promote tab ${msg.tabId}: not in the session tab group`)
+          const targetId = this.targetByTab.get(msg.tabId)
+          if (!targetId) throw new Error(`refuse to promote tab ${msg.tabId}: target is gone`)
+          await this.cdp.send('Target.activateTarget', { targetId })
+          this.active = msg.tabId
+          return { promoted: true }
+        }
         case 'cookieNames': {
           const all = await this.cookies()
           return { names: all.filter((c) => domainMatches(c.domain, msg.domain)).map((c) => c.name) }
@@ -394,6 +411,9 @@ export class CdpRelayOps {
     this.tabBySession.set(r.sessionId, tabId)
     // 尽力缓解后台节流（同扩展的 mitigateThrottle）；失败不挡主流程。
     void this.cdp.send('Page.setWebLifecycleState', { state: 'active' }, r.sessionId).catch(() => {})
+    // 焦点仿真收口到 attach（B1-T4）：可信输入在隐藏标签上要等帧，这个开关把它压回百毫秒级。
+    if (this.focusEmulationEnabled)
+      void this.cdp.send('Emulation.setFocusEmulationEnabled', { enabled: true }, r.sessionId).catch(() => {})
     await this.ensureAutoAttach(tabId, r.sessionId)
     // SoftDetach 重连：订阅表还在，浏览器侧的域被关了——重新 enable（与扩展同一语义）。
     const domains = new Set<string>()

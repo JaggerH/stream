@@ -499,12 +499,16 @@ export class RecipeSessionManager {
    */
   async focusFacilityTab(facility: string, laneKey: string = DEFAULT_LANE): Promise<boolean> {
     const entry = this.persistent.get(this.key(facility, laneKey))
-    if (!entry?.transport.bringToFront) return false
+    if (!entry) return false
     try {
-      await entry.transport.bringToFront(entry.rawPage)
+      // 新路径优先：扩展的 promoteTab（标签 active + 窗口 focused）。旧宿主/旧扩展没有它时
+      // 退回 `Page.bringToFront`（行为相同，只是走 CDP 而不是显式的接管 op）。
+      if (entry.transport.promoteTab) await entry.transport.promoteTab(entry.rawPage)
+      else if (entry.transport.bringToFront) await entry.transport.bringToFront(entry.rawPage)
+      else return false
       return true
     } catch {
-      return false // 标签没了/中继抽风 —— 是"没做到"，不是错误
+      return false // 标签没了/中继抽风/不在组内 —— 是"没做到"，不是错误
     }
   }
 

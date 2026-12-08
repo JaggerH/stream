@@ -51,6 +51,12 @@ export interface Transport {
    * ——"逼帧"整条已摘，见 browser-ext-drive.ts 的 sleep。要真帧的只剩 settle 与 cdp_shot。
    */
   bringToFront(rawPage: unknown): Promise<void>
+  /**
+   * 人工接管（B1-T4）：把标签切到用户眼前，**显式、只给用户发起的动作**。
+   * 与 `bringToFront` 的区别是它走扩展的 `promoteTab`（标签 active + 窗口 focused），
+   * 而 `bringToFront` 是旧路径（`Page.bringToFront`），留给不认识新 op 的宿主。
+   */
+  promoteTab?(rawPage: unknown): Promise<void>
 }
 
 export interface TransportDeps {
@@ -115,6 +121,14 @@ export function resolveTransport(deps: TransportDeps): Transport {
     // 也就是用户点「带我去看登录页」的那一下：抢屏只在他显式要求时发生。
     bringToFront: async (rawPage) => {
       await (rawPage as ExtRawPage).cdp('Page.bringToFront')
+    },
+    // 新路径优先：`focusFacilityTab` 由用户点击触发，显式前台是正当的。扩展的 promoteTab
+    // 同时切标签与抬窗口；宿主没有这个 op 时调用方会退回 bringToFront。
+    promoteTab: async (rawPage) => {
+      const tabId = (rawPage as ExtRawPage).tabId
+      const promoted = await deps.extRelay.promoteTab?.(tabId)
+      if (promoted === false) throw new Error(`promoteTab: tab ${tabId} 不在会话组内`)
+      if (promoted == null) throw new Error('promoteTab: 这个中继不支持显式接管')
     },
   }
 }

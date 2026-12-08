@@ -542,6 +542,22 @@ describe('CDP 绑定：空闲软断开与透明重连', () => {
     expect(methods).toContain('Runtime.evaluate')
   })
 
+  it('attach 时开焦点仿真；focusEmulation=false 时一次都不发', async () => {
+    const a = load()
+    await openTab(a)
+    expect(a.sent.some((c) => c.method === 'Emulation.setFocusEmulationEnabled')).toBe(true)
+
+    const b = (() => {
+      const f = fakeCdp()
+      const ops = new CdpRelayOps(f.cdp as never, { sleep: async () => {}, focusEmulation: false })
+      let id = 0
+      const send = (msg: Record<string, unknown>) => ops.dispatch({ id: ++id, ...msg }) as Promise<{ result?: any; error?: string }>
+      return { ops, ...f, send }
+    })()
+    await openTab(b)
+    expect(b.sent.some((c) => c.method === 'Emulation.setFocusEmulationEnabled')).toBe(false)
+  })
+
   it('softDetach=false → 永不自动断开（旧行为）', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true })
     try {

@@ -9,6 +9,8 @@ export interface ObserverRelay {
   unsubscribe(subscriptionId: number): Promise<void>
   onEvent(listener: (event: ExtCdpEvent) => void): () => void
   sendCommand(tabId: number, method: string, params: unknown): Promise<any>
+  /** 人工接管：把组内标签切到用户眼前（扩展的 promoteTab）。缺席 = 不支持。 */
+  promoteTab?(tabId: number): Promise<boolean>
 }
 
 interface NetworkEventParams {

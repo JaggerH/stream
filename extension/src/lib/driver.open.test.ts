@@ -281,6 +281,27 @@ describe('dispatch op:openTab', () => {
     expect(chrome.debugger.attach).not.toHaveBeenCalled()
   })
 
+  it('回滚开关 background.open_tab=false → openTab 恢复前台（旧行为）', async () => {
+    const { dispatch, chrome, calls } = await load({ tabs: [], windows: [1], nextId: 7, titleAfter: 1 })
+    await chrome.storage.local.set({ config: { background: { open_tab: false } } })
+    const res = await dispatch({ id: 1, op: 'openTab', url: 'https://a.test' })
+    expect(res.error).toBeUndefined()
+    expect((res.result as Receipt).mode).toBe('foreground')
+    expect(calls.createdActive).toEqual([true])
+    expect(calls.focused).toEqual([1])
+  })
+
+  it('回滚开关 background.agent_window=off → openTab 退回后台标签，不建 Agent 窗口', async () => {
+    const { dispatch, chrome, calls } = await load({ tabs: [], windows: [1], nextId: 7, titleAfter: 1 })
+    await chrome.storage.local.set({ config: { background: { agent_window: 'off' } } })
+    const res = await dispatch({ id: 1, op: 'openTab', url: 'https://a.test' })
+    expect(res.error).toBeUndefined()
+    expect((res.result as Receipt).mode).toBe('background-tab')
+    expect(chrome.windows.create).not.toHaveBeenCalled()
+    expect(calls.createdActive).toEqual([false])
+    expect(calls.focused).toEqual([])
+  })
+
   it('groups the tab it created in the window it had to create', async () => {
     const { dispatch, calls } = await load({ tabs: [], windows: [], nextId: 12, titleAfter: 1 })
     await dispatch({ id: 7, op: 'openTab', url: 'https://a.test' })
