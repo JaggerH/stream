@@ -545,3 +545,57 @@ describe('makeCdpRouter — device:<id>/chrome 档（openspec embeddable-device-
     await expect(r.look({ target: 'device:linux:A/chrome:7', js: 'x' })).resolves.toBeDefined()
   })
 })
+
+describe('输入硬隔离：chrome lane 失败绝不回落到桌面物理输入', () => {
+  const desktop = () =>
+    ({
+      windows: vi.fn(async () => [{ id: 'w1', process: 'chrome.exe', title: 't', foreground: true }]),
+      scopeWindow: vi.fn(async () => ({ id: 'w1', process: 'chrome.exe', title: 't', foreground: true })),
+      focusApp: vi.fn(async () => true),
+      // 桌面输入动词（enigo / SetForegroundWindow / AXRaise 的那一侧）
+      click: vi.fn(async () => {}),
+      type: vi.fn(async () => {}),
+      scroll: vi.fn(async () => {}),
+      withSession: undefined,
+    }) as never
+
+  it('look / act / pages 的 chrome 错误原样上抛，desktop 一次都不被触碰', async () => {
+    const d = {
+      ...deps(),
+      chromeLook: vi.fn(async () => {
+        throw new Error('chrome boom')
+      }),
+      chromeAct: vi.fn(async () => {
+        throw new Error('chrome boom')
+      }),
+      chromeTabs: vi.fn(async () => {
+        throw new Error('chrome boom')
+      }),
+      desktop: vi.fn(desktop),
+    }
+    const r = makeCdpRouter(d)
+    await expect(r.look({ target: 'chrome:42', js: '1' })).rejects.toThrow('chrome boom')
+    await expect(r.act({ target: 'chrome:42', kind: 'click', domain: 'x', selector: '#a' })).rejects.toThrow('chrome boom')
+    await expect(r.pages({ target: 'chrome' })).rejects.toThrow('chrome boom')
+    expect(d.desktop).not.toHaveBeenCalled()
+  })
+
+  it('shot 只允许回落到只读窗口截图；非「没帧」错误不碰 desktop', async () => {
+    const d = {
+      ...deps(),
+      chromeShot: vi.fn(async () => {
+        throw new Error('something else broke')
+      }),
+      desktop: vi.fn(desktop),
+    }
+    const r = makeCdpRouter(d)
+    await expect(r.shot({ target: 'chrome:1' })).rejects.toThrow('something else broke')
+    expect(d.desktop).not.toHaveBeenCalled()
+  })
+
+  it('只有 desktop / app: / window: 目标才进入桌面档（没连时报 agent-disconnected）', async () => {
+    const r = makeCdpRouter(deps())
+    await expect(r.look({ target: 'desktop', js: '{}' })).rejects.toThrow(/agent-disconnected/)
+    await expect(r.act({ target: 'app:Telegram.exe', kind: 'click', domain: 'desktop' })).rejects.toThrow(/agent-disconnected/)
+  })
+})

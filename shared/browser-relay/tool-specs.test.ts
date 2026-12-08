@@ -95,3 +95,13 @@ describe('cdp_act kind:open —— B1 默认后台，foreground 才前台', () =
     expect(p).toMatchObject({ type: 'boolean', optional: true })
   })
 })
+
+describe('人工接管入口不暴露给模型', () => {
+  it('说明书里没有 promoteTab（它是人的动作，不是 Agent 的）', () => {
+    for (const spec of cdpToolSpecs(ALL_CDP_TIERS)) {
+      expect(spec.description).not.toContain('promoteTab')
+      expect(spec.parameters.map((p) => p.name)).not.toContain('promoteTab')
+    }
+    expect(cdpToolSpecs(ALL_CDP_TIERS).map((s) => s.name)).toEqual(['cdp_look', 'cdp_shot', 'cdp_act', 'cdp_pages'])
+  })
+})

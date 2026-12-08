@@ -101,3 +101,24 @@ describe('shared/browser-relay 的运行时闭包', () => {
     expect(failures).toEqual([])
   })
 })
+
+/**
+ * 输入硬隔离（B1-T4）：共享库是 chrome/facility 档的实现，**绝不能**把桌面物理输入
+ * （`enigo` / `SetForegroundWindow` / `AXRaise` 那一侧）拖进依赖闭包。上面那条「零 src 边」
+ * 已经覆盖了路径，这条把**语义**也钉住：即使将来某个模块以别名/动态 import 绕进来，名字也会露馅。
+ */
+describe('shared/browser-relay 与桌面物理输入隔离', () => {
+  it('运行时 import/export 的模块名里不含 desktop-* / host-agent / enigo / 抬窗动词', () => {
+    const forbidden = /(src\/replay\/desktop-|app\/host-agent|enigo|SetForegroundWindow|AXRaise)/
+    const offenders: string[] = []
+    for (const entry of libraryEntries()) {
+      const src = readFileSync(entry, 'utf8')
+      const re = /(?:import|export)[\s\S]*?from\s+['"]([^'"]+)['"]/g
+      let m: RegExpExecArray | null
+      while ((m = re.exec(src))) {
+        if (forbidden.test(m[1]!)) offenders.push(`${entry.replace(REPO_ROOT + '/', '')} → ${m[1]}`)
+      }
+    }
+    expect(offenders).toEqual([])
+  })
+})

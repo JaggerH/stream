@@ -551,6 +551,17 @@ export class ExtRelay {
   }
 
   /**
+   * 把组内标签**切到用户眼前**（activation + window focus）。显式的人工接管入口：
+   * 「带我去看登录页」、扫码/验证码这类用户发起的动作。**不进模型工具说明**——Agent 的默认
+   * 落点是非聚焦 Agent Window，不该主动抢焦点。组外/不存在的标签会被扩展拒绝。
+   */
+  promoteTab(tabId: number): Promise<boolean> {
+    return this.send('promoteTab', { op: 'promoteTab', tabId }).then(
+      (r) => (r as { promoted: boolean; }).promoted,
+    )
+  }
+
+  /**
    * 按住这个 profile（browser-identity D8）：Stream 唤起它来执行，执行中途关最后一张标签时扩展不关窗——关了窗
    * Chrome 就卸载 profile，执行后半程无处可跑。老扩展不认这个 op 会抛，调用方当 best-effort。
    */
