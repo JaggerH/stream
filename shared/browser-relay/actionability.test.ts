@@ -203,6 +203,8 @@ function driverRaw(answers: {
   hit?: unknown
   tap?: unknown
   read?: unknown
+  process?: ReturnType<typeof fakeProcess>
+  processHitTest?: boolean
 }) {
   const cdp: Array<{ method: string; params: unknown }> = []
   const raw: ExtRawPage = {
@@ -224,8 +226,63 @@ function driverRaw(answers: {
       cdp.push({ method, params })
       return {}
     },
+    ...(answers.process ? { processCdp: answers.process.processCdp } : {}),
   }
-  return { raw, cdp, driver: makeExtPageDriver(raw, { humanCursor: false }) }
+  const driver = makeExtPageDriver(raw, {
+    humanCursor: false,
+    ...(answers.processHitTest === undefined ? {} : { processHitTest: answers.processHitTest }),
+  })
+  return { raw, cdp, driver }
+}
+
+/**
+ * 假进程侧 CDP：只够跑完 `hitTest` 的那几条命令。`hit` 决定浏览器进程说落点是谁的：
+ * `'target'` 放行、`'banner'` 遮挡、`'error'` 通道不可用。
+ */
+function fakeProcess(opts: { hit?: 'target' | 'banner' | 'error'; style?: Record<string, string>; attrs?: string[] } = {}) {
+  const calls: string[] = []
+  const target = { nodeId: 1, backendNodeId: 10, nodeName: 'BUTTON' }
+  const banner = { nodeId: 2, backendNodeId: 20, nodeName: 'DIV', attributes: ['id', 'banner'] }
+  const processCdp = async <T,>(method: string, params?: any): Promise<T> => {
+    calls.push(method)
+    switch (method) {
+      case 'DOM.enable':
+      case 'CSS.enable':
+      case 'DOM.getDocument':
+        return {} as T
+      case 'Runtime.evaluate':
+        return { result: { objectId: 'o1' } } as T
+      case 'DOM.requestNode':
+        return { nodeId: 1 } as T
+      case 'DOM.describeNode':
+        return { node: params?.nodeId === 2 || params?.backendNodeId === 20 ? banner : target } as T
+      case 'CSS.getComputedStyleForNode': {
+        const style = { display: 'block', visibility: 'visible', opacity: '1', ...(params?.nodeId === 1 ? opts.style ?? {} : {}) }
+        return { computedStyle: Object.entries(style).map(([name, value]) => ({ name, value })) } as T
+      }
+      case 'DOM.getAttributes':
+        return { attributes: params?.nodeId === 1 ? opts.attrs ?? [] : ['id', 'banner'] } as T
+      case 'DOM.getNodeForLocation':
+        if (opts.hit === 'error') throw new Error('DOM.getNodeForLocation is not supported')
+        return { backendNodeId: opts.hit === 'banner' ? 20 : 10 } as T
+      case 'DOM.getOuterHTML':
+        return { outerHTML: '<div id="banner">Cookie banner</div>' } as T
+      case 'DOM.resolveNode':
+        return { object: { objectId: 'o20' } } as T
+      case 'Runtime.callFunctionOn':
+        return { result: { value: ['banner'] } } as T
+      default:
+        throw new Error(`unexpected process CDP method ${method}`)
+    }
+  }
+  return { processCdp, calls }
+}
+
+function withProcess(
+  page: ActionabilityPage,
+  proc: ReturnType<typeof fakeProcess>,
+): ActionabilityPage {
+  return { ...page, processCdp: proc.processCdp }
 }
 
 describe('makeExtPageDriver — 回执与零输入保证', () => {
@@ -275,6 +332,74 @@ describe('makeExtPageDriver — 回执与零输入保证', () => {
     const r = await driver.typeReceipt('#email', 'a@example.invalid')
     expect(r.ok).toBe(false)
     expect(r.reason?.code).toBe('value-mismatch')
+  })
+})
+
+describe('进程侧命中校验接入动作链（B2-T2）', () => {
+  it('进程侧说遮挡、页内说没遮挡 → covered，evidence=process，零输入', async () => {
+    const proc = fakeProcess({ hit: 'banner' })
+    const { driver, cdp } = driverRaw({ process: proc })
+    const r = await driver.clickReceipt('#next')
+    expect(r.ok).toBe(false)
+    expect(r.reason).toMatchObject({ code: 'covered', evidence: 'process', processCode: 'occluded' })
+    expect(r.reason?.reason).toContain('banner')
+    expect(cdp.filter((c) => c.method.startsWith('Input.'))).toHaveLength(0)
+  })
+
+  it('页内说遮挡、进程侧放行 → 动作继续，回执标 pageOverride', async () => {
+    const proc = fakeProcess({ hit: 'target' })
+    const { driver, cdp } = driverRaw({
+      hit: { ok: false, hasHit: true, hitDesc: '<div#fake>', desc: '<button#next>' },
+      process: proc,
+    })
+    const r = await driver.clickReceipt('#next')
+    expect(r).toMatchObject({ ok: true, pageOverride: true })
+    expect(cdp.some((c) => c.method === 'Input.dispatchMouseEvent')).toBe(true)
+  })
+
+  it('进程侧不可用 → 退回页内结论，不误杀', async () => {
+    const ok = await driverRaw({ process: fakeProcess({ hit: 'error' }) }).driver.clickReceipt('#next')
+    expect(ok.ok).toBe(true)
+    const blocked = await driverRaw({
+      hit: { ok: false, hasHit: true, hitDesc: '<div#banner>', desc: '<button#next>' },
+      process: fakeProcess({ hit: 'error' }),
+    }).driver.clickReceipt('#next')
+    expect(blocked).toMatchObject({ ok: false, reason: { code: 'covered', evidence: 'page' } })
+  })
+
+  it('hidden / outside_viewport / disabled 的进程侧细码映射回稳定失败码', async () => {
+    const hidden = await driverRaw({ process: fakeProcess({ hit: 'target', style: { display: 'none' } }) }).driver.clickReceipt('#next')
+    expect(hidden).toMatchObject({ ok: false, reason: { code: 'not-visible', processCode: 'hidden' } })
+
+    const disabled = await driverRaw({ process: fakeProcess({ hit: 'target', attrs: ['disabled', ''] }) }).driver.clickReceipt('#next')
+    expect(disabled).toMatchObject({ ok: false, reason: { code: 'disabled', processCode: 'disabled' } })
+  })
+
+  it('prepareType 在 focus 前也走进程侧校验，失败时零输入', async () => {
+    const { driver, cdp } = driverRaw({
+      probe: { ...SUCCESS_PROBE, editable: true },
+      process: fakeProcess({ hit: 'banner' }),
+    })
+    const r = await driver.typeReceipt('#email', 'x')
+    expect(r).toMatchObject({ ok: false, reason: { code: 'covered', evidence: 'process' } })
+    expect(cdp.filter((c) => c.method.startsWith('Input.'))).toHaveLength(0)
+  })
+
+  it('回滚开关 process_hit_test=false：完整退回页内结论，且一次进程侧命令都不发', async () => {
+    const proc = fakeProcess({ hit: 'banner' })
+    const { driver, cdp } = driverRaw({ process: proc, processHitTest: false })
+    const r = await driver.clickReceipt('#next')
+    expect(r.ok).toBe(true)
+    expect(proc.calls).toEqual([])
+    expect(cdp.some((c) => c.method === 'Input.dispatchMouseEvent')).toBe(true)
+  })
+
+  it('actWithConfirm：status 仍是 covered（旧值），reason 带进程侧细节，新增 evidence/processCode', async () => {
+    const { driver } = driverRaw({ process: fakeProcess({ hit: 'banner' }) })
+    const r = await actWithConfirm(driver, { kind: 'click', domain: 'x.test', selector: '#next' })
+    expect(r.status).toBe('covered')
+    expect(r.reason).toContain('banner')
+    expect(r).toMatchObject({ evidence: 'process', processCode: 'occluded' })
   })
 })
 

@@ -15,6 +15,7 @@
  */
 import type { ActionSpec } from './interactive-gate.ts'
 import { isActionFailureCode, type ActionFailureCode, type ActionReceipt } from './actionability.ts'
+import type { ProcessCode } from './hit-test.ts'
 import { waitForSelector, type PageDriver } from './page-driver.ts'
 
 /** click/type/submit 的目标是一个 CSS 选择器——「没找到」是这三个动作独有的、调用方必须知道
@@ -125,23 +126,42 @@ export async function actWithConfirm(
   driver: PageDriver,
   action: ActionSpec,
   opts: { deadlineMs?: number; pollMs?: number } = {},
-): Promise<{ status: ActStatus; reason?: string; delivery?: 'confirmed' | 'unconfirmed'; result: unknown }> {
+): Promise<{
+  status: ActStatus
+  reason?: string
+  delivery?: 'confirmed' | 'unconfirmed'
+  /** 这条失败结论谁给的（`process` = 进程侧命中校验）。只增字段。 */
+  evidence?: 'page' | 'process'
+  /** 进程侧的细码（`occluded` / `hidden` / `outside_viewport` / `disabled`）。 */
+  processCode?: ProcessCode
+  /** 页内说遮挡、进程侧放行——动作已继续。 */
+  pageOverride?: boolean
+  result: unknown
+}> {
   const { value: result, receipt } = await runActionDetailed(driver, action)
   // 可操作性检查的失败码原样上浮：页面没收到输入，不是「点着了但没反应」。`not-found` 与旧语义
   // 完全重合，其余几个是新增的、有稳定名字的失败。
   if (receipt && !receipt.ok) {
     const code = receipt.reason && isActionFailureCode(receipt.reason.code) ? receipt.reason.code : 'not-found'
-    return { status: code, reason: receipt.reason?.reason, result: receipt }
+    return {
+      status: code,
+      reason: receipt.reason?.reason,
+      result: receipt,
+      // 只增字段：`status` 仍是旧的稳定码，新增的只是「这条结论谁给的 / 进程侧细码」。
+      ...(receipt.reason?.evidence ? { evidence: receipt.reason.evidence } : {}),
+      ...(receipt.reason?.processCode ? { processCode: receipt.reason.processCode } : {}),
+    }
   }
   if (SELECTOR_TARGETED.has(action.kind) && result === false) {
     return { status: 'not-found', result }
   }
   const delivery = receipt?.delivery
-  if (!action.expect) return { status: 'done', result, ...(delivery ? { delivery } : {}) }
+  const override = receipt?.pageOverride ? { pageOverride: true as const } : {}
+  if (!action.expect) return { status: 'done', result, ...(delivery ? { delivery } : {}), ...override }
   // 同一个等待原语,recipe 的 step.expect 也走它——这里本来有一份一模一样的私有 waitForFeature。
   const ok = await waitForSelector(driver, action.expect, {
     timeout: opts.deadlineMs ?? EXPECT_DEADLINE_MS,
     pollMs: opts.pollMs ?? EXPECT_POLL_MS,
   })
-  return { status: ok ? 'confirmed' : 'acted-unconfirmed', result, ...(delivery ? { delivery } : {}) }
+  return { status: ok ? 'confirmed' : 'acted-unconfirmed', result, ...(delivery ? { delivery } : {}), ...override }
 }

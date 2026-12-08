@@ -214,6 +214,18 @@ export function makeFrameRawPage(
       }
       return relay.sendCommand(tabId, method, params ?? {}, expectDomain)
     },
+    // 进程侧命中校验（B2）：OOPIF 有自己的子会话，`DOM.getNodeForLocation` 的坐标相对它自己的
+    // 视口（与 driver 在这个 frame 里算出的坐标同一套），所以直接打给子会话。
+    //
+    // 同进程 iframe **没有**这一格：它跟主会话共用 DOM agent，而主会话的命中坐标是顶层视口，
+    // 与这里的 frame 内坐标差一个 `<iframe>` 偏移；拿它去命中会测到别处。宁可退回页内结论
+    // （`{evidence:'page'}`），也不拿错坐标误杀。
+    ...(f.sessionId
+      ? {
+          processCdp: <T = unknown>(method: string, params?: unknown): Promise<T> =>
+            relay.sendCommand(tabId, method, params ?? {}, expectDomain, f.sessionId) as Promise<T>,
+        }
+      : {}),
   }
 }
 

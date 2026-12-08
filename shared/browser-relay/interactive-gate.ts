@@ -138,6 +138,15 @@ export interface ActResult {
    * 的动作仍以原状态返回，由调用方决定要不要把它当作「没反应」。
    */
   delivery?: 'confirmed' | 'unconfirmed'
+  /**
+   * 这条失败结论谁给的：`process` = 浏览器进程侧命中校验（B2）。只增字段——旧调用方读不到它
+   * 也不影响任何判断。
+   */
+  evidence?: 'page' | 'process'
+  /** 进程侧的细码（`occluded` / `hidden` / `outside_viewport` / `disabled`）；`status` 仍是旧码。 */
+  processCode?: 'occluded' | 'hidden' | 'outside_viewport' | 'disabled'
+  /** 页内说遮挡、进程侧说落点没问题——已放行。留作排查标记。 */
+  pageOverride?: boolean
   result?: unknown
   /**
    * 这一下**开出了新标签**（`window.open` / `target=_blank`）——页面多半是在新标签里继续的，

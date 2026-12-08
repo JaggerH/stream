@@ -11,6 +11,7 @@
  * 这里只 import 页面求值面（{@link ActionabilityPage}），不 import `src/`——`closure.test.ts`
  * 钉着共享库的运行时闭包。
  */
+import { hitTest, type ProcessCode } from './hit-test.ts'
 
 /** 稳定的失败分类码。前六个是动作本身的前提；后两个只属于写入。 */
 export type ActionFailureCode =
@@ -42,6 +43,13 @@ export function isActionFailureCode(v: unknown): v is ActionFailureCode {
 export interface ActionFailure {
   code: ActionFailureCode
   reason: string
+  /**
+   * 这条结论是谁给的：`page` = 页内探针，`process` = 浏览器进程侧命中校验（B2）。
+   * 缺席按 `page` 读——B2 之前的所有失败都只有页内一个来源。
+   */
+  evidence?: 'page' | 'process'
+  /** 进程侧更细的词汇（`occluded` / `hidden` / `outside_viewport` / `disabled`）。对外码不变。 */
+  processCode?: ProcessCode
 }
 
 /**
@@ -50,17 +58,24 @@ export interface ActionFailure {
  * - `ok:false` 时 `reason` 必有；页面没有收到该动作的任何输入事件。
  * - `ok:true` 且 `delivery:'unconfirmed'` **不是失败**：事件已发出，但页面上没观察到可信的
  *   `click`。调用方要证据时用自己的 `expect`，这里不重试、不把它压成失败。
+ * - `pageOverride:true`：页内说被遮挡，进程侧说落点就是目标——按进程侧放行，留一个排查标记。
  */
 export interface ActionReceipt {
   ok: boolean
   reason?: ActionFailure
   delivery?: 'confirmed' | 'unconfirmed'
   point?: { x: number; y: number }
+  pageOverride?: boolean
 }
 
 /** 这一层需要的页面求值面；`ExtRawPage` 结构上满足它。 */
 export interface ActionabilityPage {
   evalExpr<T = unknown>(expression: string): Promise<T>
+  /**
+   * 进程侧 CDP（DOM / CSS / Runtime）。**缺席 = 这条 transport 不支持进程侧校验**，退回页内
+   * 结论（与 B2 之前逐字一致）。iframe 里必须打给那个 frame 自己的会话。
+   */
+  processCdp?: <T = unknown>(method: string, params?: unknown) => Promise<T>
 }
 
 export interface Rect {
@@ -102,8 +117,50 @@ interface Hit {
 }
 
 export type Preparation =
-  | { ok: true; point: { x: number; y: number }; rect: Rect }
+  | { ok: true; point: { x: number; y: number }; rect: Rect; pageOverride?: boolean }
   | { ok: false; reason: ActionFailure }
+
+/** 进程侧的细码映射回对外那 8 个稳定码——recipe / 模型面对 `status` 的判断零破坏。 */
+const PROCESS_TO_FAILURE: Record<ProcessCode, ActionFailureCode> = {
+  occluded: 'covered',
+  hidden: 'not-visible',
+  outside_viewport: 'outside-viewport',
+  disabled: 'disabled',
+}
+
+/** 把进程侧的阻断结论折成一个稳定的 {@link ActionFailure}。 */
+function processFailure(processCode: ProcessCode, reason: string, desc: string): ActionFailure {
+  const code = PROCESS_TO_FAILURE[processCode]
+  const text = processCode === 'occluded' ? `${reason}（目标 ${desc}）` : `元素 ${desc}：${reason}`
+  return { code, reason: text, evidence: 'process', processCode }
+}
+
+/**
+ * 在落点上问浏览器进程「事件会送给谁」。返回 `undefined` = 这条通道不可用 / 被开关关掉，
+ * 调用方照旧用页内结论。
+ */
+async function processCheck(
+  raw: ActionabilityPage,
+  selector: string,
+  point: { x: number; y: number },
+  viewport: { w: number; h: number } | undefined,
+  desc: string,
+  opts?: PrepareOptions,
+): Promise<{ kind: 'clear' } | { kind: 'blocked'; reason: ActionFailure } | undefined> {
+  if (opts?.processHitTest === false || !raw.processCdp) return undefined
+  const r = await hitTest({ cdp: (method, params) => raw.processCdp!(method, params) }, selector, point, {
+    ...(viewport ? { viewport } : {}),
+  })
+  if (r.kind === 'unavailable') return undefined
+  if (r.kind === 'blocked') return { kind: 'blocked', reason: processFailure(r.code, r.reason, desc) }
+  return { kind: 'clear' }
+}
+
+/** `prepareClick` / `prepareType` 的回滚开关，与 `ExtDriveOptions` 同源。 */
+export interface PrepareOptions {
+  /** `false` = 只用页内命中（B2 之前的行为）。默认 `true`。 */
+  processHitTest?: boolean
+}
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 
@@ -313,6 +370,7 @@ export async function prepareClick(
   raw: ActionabilityPage,
   selector: string,
   position?: { x: number; y: number },
+  opts?: PrepareOptions,
 ): Promise<Preparation> {
   const probe = await raw.evalExpr<Probe>(probeExpr(selector))
   if (!probe?.found) return { ok: false, reason: { code: 'not-found', reason: `没有命中任何元素：${selector}` } }
@@ -344,20 +402,31 @@ export async function prepareClick(
   if (hit?.code === 'detached') {
     return { ok: false, reason: { code: 'detached', reason: `元素在命中测试时已被替换：${selector}` } }
   }
-  if (!hit?.ok) {
+
+  // 浏览器进程侧说了算（设计稿 §4.1）：可用时以它为准；页内说遮挡而进程侧放行 → 放行并标记，
+  // 反之阻断。进程侧不可用（旧 Chromium / 命令被拒）才退回页内结论。
+  const process = await processCheck(raw, selector, point, vp, hit?.desc || probe.desc || selector, opts)
+  if (process?.kind === 'blocked') return { ok: false, reason: process.reason }
+  const pageOverride = process?.kind === 'clear' && !hit?.ok
+
+  if (!hit?.ok && !pageOverride) {
     const why = hit?.hasHit
       ? `点击点被 ${hit.hitDesc} 遮挡`
       : '点击点上没有任何元素（可能被透明层盖住）'
     return {
       ok: false,
-      reason: { code: 'covered', reason: `${why}（目标 ${hit?.desc || probe.desc}）` },
+      reason: { code: 'covered', reason: `${why}（目标 ${hit?.desc || probe.desc}）`, evidence: 'page' },
     }
   }
-  return { ok: true, point, rect }
+  return { ok: true, point, rect, ...(pageOverride ? { pageOverride: true } : {}) }
 }
 
-/** 写入前准备：探测 → 滚动 → 复核节点 → 聚焦。成功时页面上已记下目标节点。 */
-export async function prepareType(raw: ActionabilityPage, selector: string): Promise<Preparation> {
+/** 写入前准备：探测 → 滚动 → 进程侧复核 → 聚焦。成功时页面上已记下目标节点。 */
+export async function prepareType(
+  raw: ActionabilityPage,
+  selector: string,
+  opts?: PrepareOptions,
+): Promise<Preparation> {
   const probe = await raw.evalExpr<Probe>(probeExpr(selector))
   if (!probe?.found) return { ok: false, reason: { code: 'not-found', reason: `没有命中任何元素：${selector}` } }
   if (!probe.visible) return { ok: false, reason: elementReason('not-visible', probe, '') }
@@ -370,6 +439,14 @@ export async function prepareType(raw: ActionabilityPage, selector: string): Pro
     return { ok: false, reason: { code: 'outside-viewport', reason: `元素 ${probe.desc} 在视口外（滚动后仍不可见）` } }
   }
 
+  const rect = scrolled.rect!
+  const point = { x: Math.floor(rect.left + rect.width / 2), y: Math.floor(rect.top + rect.height / 2) }
+
+  // 写入本身不看落点（按键跟着焦点走），但一个被盖住 / 不可见 / 禁用的字段，人点不到、Agent 也
+  // 不该当它可用：以元素中心做一次进程侧命中原样适用。
+  const process = await processCheck(raw, selector, point, scrolled.viewport, probe.desc || selector, opts)
+  if (process?.kind === 'blocked') return { ok: false, reason: process.reason }
+
   const focus = await raw.evalExpr<{ ok?: boolean; code?: ActionFailureCode }>(focusExpr(selector))
   if (focus?.code) {
     if (focus.code === 'detached') return { ok: false, reason: { code: 'detached', reason: `元素在写入前被替换：${selector}` } }
@@ -377,8 +454,7 @@ export async function prepareType(raw: ActionabilityPage, selector: string): Pro
     if (focus.code === 'not-visible') return { ok: false, reason: elementReason('not-visible', probe, '') }
     return { ok: false, reason: elementReason('not-editable', probe, '') }
   }
-  const rect = scrolled.rect!
-  return { ok: true, point: { x: Math.floor(rect.left + rect.width / 2), y: Math.floor(rect.top + rect.height / 2) }, rect }
+  return { ok: true, point, rect }
 }
 
 /** 回读写入结果。只比较，不返回值本身；节点被换掉时回 `detached`。 */
