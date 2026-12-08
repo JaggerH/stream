@@ -37,6 +37,14 @@ The Windows and macOS desktop packages embed the agent-desktop CLI, used as the
 semantic accessibility backend for desktop automation.
 Source and license: https://github.com/vercel-labs/agent-desktop (Apache-2.0).
 
+## agent-browser — Apache-2.0
+
+The browser-process hit-testing approach (`DOM.getNodeForLocation`) and the durable
+element-ref invalidation model are adapted from Vercel Labs' agent-browser 0.45.0.
+`shared/browser-relay/hit-test.ts` and `shared/browser-relay/ref-registry.ts` carry the
+adapted logic.
+Source and license: https://github.com/vercel-labs/agent-browser (Apache-2.0).
+
 ## PP-OCRv5 mobile — Apache-2.0
 
 The desktop OCR models are derived from PaddleOCR PP-OCRv5 mobile.

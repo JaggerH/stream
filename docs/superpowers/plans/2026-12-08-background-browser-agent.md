@@ -354,6 +354,8 @@ pnpm typecheck && pnpm --dir extension typecheck
 
 ### Task B2-T1：进程侧命中校验核心
 
+> **状态：✅ 已完成（2026-12-08，commit `093933c`）**
+
 **目标**：新增 `shared/browser-relay/hit-test.ts`：给定落点与目标，用浏览器进程的
 `DOM.getNodeForLocation` 判断是否被遮挡，产出稳定的 `processCode` 与遮挡物描述。
 
@@ -409,6 +411,8 @@ pnpm typecheck
 
 ### Task B2-T2：把进程侧校验接进动作链（回执兼容）
 
+> **状态：✅ 已完成（2026-12-08，commit `51f8fe2`）**
+
 **目标**：`prepareClick` / `prepareType` 在发输入前调用进程侧校验；失败码对外不变，
 新增 `evidence` / `processCode`；性能与误杀达标。
 
@@ -456,6 +460,8 @@ pnpm typecheck
 ---
 
 ### Task B2-T3：durable `@eN` ref
+
+> **状态：✅ 已完成（2026-12-08，commit `e59feeb`）**
 
 **目标**：inventory 同时给 `n` 与 `ref:'@eN'` + `documentToken`；`cdp_act({ref})`
 接受字符串；导航/重建后明确 `ref-stale`，轻度 churn 按 fingerprint 唯一重绑。
@@ -514,6 +520,8 @@ pnpm typecheck
 ---
 
 ### Task B2-T4：归属、文档、端到端回归
+
+> **状态：✅ 已完成（2026-12-08，本分支最后一个提交）**
 
 **目标**：Apache-2.0 归属落地；工具说明与设计文档同步；B1+B2 全量回归与
 `StreamLine` smoke。
