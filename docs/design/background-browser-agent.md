@@ -461,7 +461,7 @@ B2 在**发输入之前**加一道浏览器进程侧的校验：
 页内预检（保留，负责给出人话原因与廉价短路）
   → 计算落点（可见交集中心 / position 偏移）
   → DOM.getNodeForLocation({ x, y, includeUserAgentShadowDOM:false,
-                              ignorePointerEventsNone:true })
+                              ignorePointerEventsNone:false })
        ↳ 返回 { backendNodeId, frameId }（浏览器进程的命中结果）
   → 与目标节点的 backendNodeId 比对：
        目标本身 / 目标子树内 / 目标的近祖先（同一局部子树）→ 通过
@@ -469,6 +469,12 @@ B2 在**发输入之前**加一道浏览器进程侧的校验：
   → 节点未换（页内 data-stream-target 标记，保留）
   → 发 Input.*
 ```
+
+**实测更正（2026-12-08，真 Chromium fixture `/pe-none`）**：`ignorePointerEventsNone` 的语义与
+名字的直觉相反——传 `true` 会让 `pointer-events:none` 的装饰层**重新参与命中**（返回装饰层），
+传 `false` 才尊重 pointer-events、返回真正的接收者。所以落地值是 `false`；「透明覆盖层不算
+遮挡」这条判据要求**尊重** pointer-events，不是忽略它。`hit-test.test.ts` 与
+`actionability-relay.test.ts` 各钉了一次。
 
 **谁说了算**：进程侧校验**可用时以它为准**。页内说「被遮挡」但进程侧说「目标就是命中
 节点」（例如页面覆写了 `elementFromPoint`，或目标是个 `pointer-events:none` 的装饰层、
@@ -581,6 +587,44 @@ B2 落地时：
   `THIRD-PARTY-NOTICE`（B0 只写文档，归属条目是 B2 的交付项）。
 
 ---
+
+### 4.4 B2 落地记录（2026-12-08）
+
+**最终码表**（对外码不变，进程侧细码只进新字段）：
+
+| 进程侧 `processCode` | 对外 `ActionFailure.code` | 判据 |
+|---|---|---|
+| `occluded` | `covered` | `DOM.getNodeForLocation` 命中到目标/子树/近祖先之外的节点；`reason` 带遮挡物描述 |
+| `hidden` | `not-visible` | 目标自身 `display:none` / `visibility:hidden\|collapse` / `opacity:0`；或祖先 `display:none` / `opacity:0`（`visibility` 可被子元素覆盖，不沿祖先查） |
+| `outside_viewport` | `outside-viewport` | 落点在视口外（发 `DOM.getNodeForLocation` 之前就短路） |
+| `disabled` | `disabled` | `disabled`（表单控件）/ `aria-disabled="true"` |
+
+`evidence`：
+
+| 值 | 含义 |
+|---|---|
+| `process` | 浏览器进程侧命中校验给出的结论 |
+| `page` | 页内探针给出的结论（进程侧不可用 / 命令报错 / 开关关闭 / 同进程 iframe） |
+
+只增字段：失败带 `evidence` + `processCode`，页内说遮挡而进程侧放行时成功回执带
+`pageOverride:true`；`ActResult.status` 仍是旧的稳定码（`covered` 等）。
+
+**最终开关默认值**（开/关都有测试）：
+
+| 开关 | 接线位置 | 默认 | 关闭后 |
+|---|---|---|---|
+| `actionability.process_hit_test` | `ExtDriveOptions.processHitTest` / `PrepareOptions.processHitTest` | `true` | 完整退回页内 `elementFromPoint` 结论 |
+| `refs.durable` | `InteractiveLane` 构造第 5 个参数 `{ refsDurable }` | `true` | 只发数字 `ref`；字符串 `@eN` 直接被拒 |
+
+**durable `@eN` 的最终行为**：
+
+- `cdp_look({inventory:true})` 的每条 item 带 `n` 与 `ref:'@eN'`，顶层带 `documentToken`；
+- 绑定存在且节点仍是同一个 → 直接动作；节点被轻度替换但 fingerprint **唯一**命中 → 重绑并标
+  `rebound:true`；不唯一 / 找不到 → `ref-stale`（零输入）；
+- `documentToken` 由页内 `performance.timeOrigin + href` 派生：导航（含同 URL 重载）必变、
+  SPA 内部换 URL 与轻度 DOM 抖动不变。设计稿原本希望用 loaderId；页内拿不到它，这是等价的
+  「每份文档一次」的强回退（比「首次快照时间」强）。
+- 数字 `ref` 继续走 `expandRef` 的选择器展开，行为与 B1 逐字一致。
 
 ## 5. B3（预留）：可选 `--headless=new` 后台实例池
 

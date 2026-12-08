@@ -512,3 +512,48 @@ describe('cdp_act — durable ref 的 schema', () => {
     expect(schema.ref!.safeParse('12').success).toBe(true)
   })
 })
+
+describe('B2 旧调用形状回归（只增字段，不改旧语义）', () => {
+  it('不带 foreground / ref / mode 的 cdp_act 原样下传，不冒出 B2 的新字段', async () => {
+    const seen: Array<Record<string, unknown>> = []
+    const looks: Array<Record<string, unknown>> = []
+    const extras = {
+      cdpLook: async (a: Record<string, unknown>) => {
+        looks.push(a)
+        return { value: 'ok' }
+      },
+      cdpShot: async () => ({ shot: null }),
+      cdpAct: async (a: import('./cdp-router.ts').ActArgs) => {
+        seen.push(a as unknown as Record<string, unknown>)
+        return { status: 'done' as const }
+      },
+      cdpPages: async () => ({ pages: [] }),
+    }
+    const tools = catalog(extras)
+    await tools.find((t) => t.name === 'cdp_act')!.run({ target: 'chrome:1', kind: 'click', domain: 'x.test', selector: '#a' })
+    const passed = seen[0]!
+    expect(passed).toMatchObject({ target: 'chrome:1', kind: 'click', selector: '#a' })
+    expect(passed.ref).toBeUndefined()
+    expect(passed.refToken).toBeUndefined()
+    expect(passed.foreground).toBeUndefined()
+
+    // cdp_look 的旧形状（js + url）照旧；inventory 的新字段只加在回执里，不改入参。
+    await tools.find((t) => t.name === 'cdp_look')!.run({ target: 'chrome:42', js: '1+1' })
+    expect(looks[0]).toMatchObject({ target: 'chrome:42', js: '1+1' })
+  })
+
+  it('数字 ref 仍是数字，不被改写成 @eN', async () => {
+    const seen: Array<Record<string, unknown>> = []
+    const tools = catalog({
+      cdpLook: async () => ({ value: null }),
+      cdpShot: async () => ({ shot: null }),
+      cdpAct: async (a: import('./cdp-router.ts').ActArgs) => {
+        seen.push(a as unknown as Record<string, unknown>)
+        return { status: 'done' as const }
+      },
+      cdpPages: async () => ({ pages: [] }),
+    })
+    await tools.find((t) => t.name === 'cdp_act')!.run({ target: 'chrome:1', kind: 'click', domain: 'x.test', ref: 12 })
+    expect(seen[0]).toMatchObject({ ref: 12 })
+  })
+})
