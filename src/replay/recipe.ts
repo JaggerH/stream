@@ -886,6 +886,17 @@ export interface RecipeSessionSpec {
    * 「要可信点击」从来不是要前台的理由。对照见 write-recipe/references/session-runtime.md。
    */
   visibility: 'unattended' | 'interactive'
+  /**
+   * 标签**开在哪**（B1）。与 `visibility`（谁动手）正交：
+   *  - `foreground`     — 用户当前窗口的活动标签，窗口抬到前台；
+   *  - `agent-window`   — 非聚焦 Agent 窗口（出帧、可输入，不抢焦点）；
+   *  - `background-tab` — 普通后台标签（页内 fetch/evaluate 够用，不出帧）。
+   *
+   * 缺席时按 `visibility` 推导（interactive → foreground，unattended → background-tab），
+   * 所以**既有 recipe 的语义不变**。AI 交互 lane 显式写 `agent-window`（见 interactive-lane），
+   * recipe 的 `visibility:'interactive'` 仍然是调用方的显式声明（用户要在上面动手）。
+   */
+  placement?: 'foreground' | 'agent-window' | 'background-tab'
 }
 
 /** Canonical step name. `RecipeAction` remains the v1 on-disk compatibility shape. */

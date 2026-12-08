@@ -6,12 +6,12 @@ import { RecipeSessionManager, LaneBusyForLoginError } from './session-manager.t
 function fakeLauncher() {
   let next = 1
   const closes: number[] = []
-  const launches: Array<{ url: string; interactive?: boolean }> = []
+  const launches: Array<{ url: string; interactive?: boolean; placement?: string }> = []
   const launcher: Transport = {
     launcher: {
       async launch(url, _wait, opts) {
         const id = next++
-        launches.push({ url, interactive: opts?.interactive })
+        launches.push({ url, interactive: opts?.interactive, placement: opts?.placement })
         return {
           page: { evaluate: vi.fn() as never },
           rawPage: { id },
@@ -96,7 +96,7 @@ describe('RecipeSessionManager visibility', () => {
       { facility: 'demo', lifecycle: 'one-shot', visibility: 'unattended' }, 'https://demo.test/',
     )
     await lease.release()
-    expect(f.launches).toEqual([{ url: 'https://demo.test/', interactive: false }])
+    expect(f.launches).toEqual([{ url: 'https://demo.test/', interactive: false, placement: 'background-tab' }])
   })
 
   it('runs a debug session in an interactive window', async () => {
@@ -105,7 +105,8 @@ describe('RecipeSessionManager visibility', () => {
       { facility: 'demo', lifecycle: 'persistent', visibility: 'interactive' }, 'https://demo.test/',
     )
     await lease.release()
-    expect(f.launches).toEqual([{ url: 'https://demo.test/', interactive: true }])
+    // recipe 的 visibility:'interactive' 是调用方显式声明「用户要在上面动手」→ 仍前台。
+    expect(f.launches).toEqual([{ url: 'https://demo.test/', interactive: true, placement: 'foreground' }])
   })
 })
 
@@ -560,5 +561,16 @@ describe('RecipeSessionManager — 按扩展绑定', () => {
     await (await m.acquire(spec, 'https://demo.test/')).release()
     await m.closeFacility('eastmoney')
     expect(a.closes.sort()).toEqual([1, 2])
+  })
+})
+
+describe('RecipeSessionManager placement — 显式落点优先于 visibility 推导', () => {
+  it('placement:agent-window 即使 visibility:interactive 也不前台', async () => {
+    const f = fakeLauncher()
+    const lease = await new RecipeSessionManager(() => f.launcher).acquire(
+      { facility: 'demo', lifecycle: 'one-shot', visibility: 'interactive', placement: 'agent-window' }, 'https://demo.test/',
+    )
+    await lease.release()
+    expect(f.launches).toEqual([{ url: 'https://demo.test/', interactive: true, placement: 'agent-window' }])
   })
 })

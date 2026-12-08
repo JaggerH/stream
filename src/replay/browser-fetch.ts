@@ -48,7 +48,11 @@ export interface ReplayLauncher {
    * visible session tab group (scroll / render / trusted input); false/omitted → a lightweight
    * background tab, opened and closed per harvest. The authoring launcher ignores it.
    */
-  launch(entryUrl: string, waitUntil?: string, opts?: { interactive?: boolean }): Promise<{ page: ReplayPage; rawPage?: unknown; close: () => Promise<void> }>
+  launch(
+    entryUrl: string,
+    waitUntil?: string,
+    opts?: { interactive?: boolean; placement?: 'foreground' | 'agent-window' | 'background-tab' },
+  ): Promise<{ page: ReplayPage; rawPage?: unknown; close: () => Promise<void> }>
   /** The tabs in the session tab group — what `adopt` may ride. Absent = this launcher cannot adopt. */
   listTabs?(): Promise<GroupTab[]>
   /**

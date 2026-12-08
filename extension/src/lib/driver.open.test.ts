@@ -51,11 +51,12 @@ function makeChrome(state: { tabs: FakeTab[]; windows: number[]; nextId?: number
           else if (state.titleAfter != null && getCount >= state.titleAfter) t.title = t.title || 'Extensions'
           return { ...t }
         }),
-        create: vi.fn(async (opts: { url: string; active?: boolean; }) => {
+        create: vi.fn(async (opts: { url: string; active?: boolean; windowId?: number }) => {
           const id = state.nextId ?? 99
           calls.created.push(opts.url)
           calls.createdActive.push(opts.active)
-          const tab = { id, url: opts.url, title: '', windowId: 1, active: opts.active === true }
+          const windowId = opts.windowId ?? 1
+          const tab = { id, url: opts.url, title: '', windowId, active: opts.active === true }
           state.tabs.push(tab)
           return { ...tab }
         }),
@@ -84,6 +85,10 @@ function makeChrome(state: { tabs: FakeTab[]; windows: number[]; nextId?: number
       },
       windows: {
         getAll: vi.fn(async () => state.windows.map((id) => ({ id }))),
+        get: vi.fn(async (id: number) => {
+          if (!state.windows.includes(id)) throw new Error(`No window with id: ${id}`)
+          return { id }
+        }),
         // 真 chrome：windows.create 回来的 Window 带着它那张初始标签——调用方要用的就是它。
         create: vi.fn(async (opts: { url: string }) => {
           calls.windowUrls.push(opts.url)
@@ -184,7 +189,7 @@ describe('dispatch op:openTab', () => {
     expect(calls.focused).toEqual([3])
   })
 
-  it('creates the tab when nothing matches, in the background, and says created:true', async () => {
+  it('creates the tab in the agent window by default, and says created:true', async () => {
     const { dispatch, calls, chrome } = await load({
       tabs: [{ id: 5, url: 'https://other.test/', title: 'Other', windowId: 1 }],
       windows: [1],
@@ -195,11 +200,11 @@ describe('dispatch op:openTab', () => {
     const r = res.result as Receipt
     expect(r.tabId).toBe(7)
     expect(r.created).toBe(true)
-    expect(r.mode).toBe('background-tab')
-    expect(calls.created).toEqual(['chrome://extensions'])
-    expect(calls.createdActive).toEqual([false])
-    expect(calls.updated).toEqual([])
+    expect(r.mode).toBe('agent-window')
+    // 落在 Agent Window：用它自带的初始标签，不再 tabs.create；窗口不聚焦、也不抬前台。
+    expect(calls.created).toEqual([])
     expect(calls.focused).toEqual([])
+    expect(calls.windowOpts[0]?.focused).toBe(false)
     // 这条命令的全部意义就在于此：chrome:// 页面开得了，因为压根没碰 debugger。
     expect(chrome.debugger.attach).not.toHaveBeenCalled()
   })
@@ -216,7 +221,7 @@ describe('dispatch op:openTab', () => {
   it('receipt keeps every old field and only ADDS mode / windowId', async () => {
     const { dispatch } = await load({ tabs: [], windows: [1], nextId: 9, titleAfter: 1 })
     const r = (await dispatch({ id: 9, op: 'openTab', url: 'https://a.test' })).result as Record<string, unknown>
-    expect(r).toMatchObject({ tabId: 9, url: 'https://a.test', created: true, mode: 'background-tab' })
+    expect(r).toMatchObject({ tabId: 9, url: 'https://a.test', created: true, mode: 'agent-window' })
     expect(Object.keys(r).sort()).toEqual(['created', 'mode', 'tabId', 'title', 'url', 'windowId'])
   })
 
@@ -243,7 +248,7 @@ describe('dispatch op:openTab', () => {
     try {
       const { dispatch } = await load({ tabs: [], windows: [1], nextId: 9 })
       const r = (await dispatch({ id: 4, op: 'openTab', url: 'https://slow.test' })).result as Receipt
-      expect(r).toEqual({ tabId: 9, title: '', url: 'https://slow.test', created: true, mode: 'background-tab', windowId: 1 })
+      expect(r).toEqual({ tabId: 9, title: '', url: 'https://slow.test', created: true, mode: 'agent-window', windowId: 2 })
     } finally {
       vi.useRealTimers()
     }
@@ -270,7 +275,7 @@ describe('dispatch op:openTab', () => {
   it('puts the tab it created into the session group', async () => {
     const { dispatch, calls, chrome } = await load({ tabs: [], windows: [1], nextId: 11, titleAfter: 1 })
     await dispatch({ id: 6, op: 'openTab', url: 'chrome://extensions' })
-    expect(calls.grouped).toEqual([{ tabIds: [11] }])
+    expect(calls.grouped).toEqual([{ tabIds: [11], createProperties: { windowId: 2 } }])
     expect(await chrome.storage.local.set.mock.calls.length).toBeGreaterThan(0)
     // 归属不等于挂 debugger：这条命令依旧一个字节都不注入。
     expect(chrome.debugger.attach).not.toHaveBeenCalled()
@@ -279,7 +284,7 @@ describe('dispatch op:openTab', () => {
   it('groups the tab it created in the window it had to create', async () => {
     const { dispatch, calls } = await load({ tabs: [], windows: [], nextId: 12, titleAfter: 1 })
     await dispatch({ id: 7, op: 'openTab', url: 'https://a.test' })
-    expect(calls.grouped).toEqual([{ tabIds: [12] }])
+    expect(calls.grouped).toEqual([{ tabIds: [12], createProperties: { windowId: 1 } }])
   })
 
   it('does NOT drag a tab the user already had open into the group — we only activated it', async () => {

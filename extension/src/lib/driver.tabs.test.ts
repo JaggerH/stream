@@ -8,12 +8,14 @@ type Tab = { id: number; url: string; title: string; windowId: number; groupId: 
 
 function makeChrome() {
   const calls = {
-    created: [] as Array<{ url: string; active?: boolean; }>,
+    created: [] as Array<{ url: string; active?: boolean; windowId?: number }>,
     updated: [] as number[],
     focused: [] as number[],
+    windowOpts: [] as Array<Record<string, unknown>>,
   }
   let nextTab = 10
   const tabs: Tab[] = []
+  const windows = [1]
   const local: Record<string, unknown> = {}
   const chrome = {
     storage: {
@@ -26,17 +28,28 @@ function makeChrome() {
       onChanged: { addListener: vi.fn() },
     },
     windows: {
-      getAll: vi.fn(async () => [{ id: 1 }]),
-      create: vi.fn(),
+      getAll: vi.fn(async () => windows.map((id) => ({ id }))),
+      get: vi.fn(async (id: number) => {
+        if (!windows.includes(id)) throw new Error(`No window with id: ${id}`)
+        return { id }
+      }),
+      create: vi.fn(async (opts: { url: string; focused?: boolean }) => {
+        calls.windowOpts.push(opts)
+        const win = Math.max(...windows) + 1
+        windows.push(win)
+        const t: Tab = { id: nextTab++, url: opts.url, title: 'T', windowId: win, groupId: -1 }
+        tabs.push(t)
+        return { id: win, tabs: [{ ...t }] }
+      }),
       update: vi.fn(async (id: number) => {
         calls.focused.push(id)
         return { id }
       }),
     },
     tabs: {
-      create: vi.fn(async (opts: { url: string; active?: boolean; }) => {
+      create: vi.fn(async (opts: { url: string; active?: boolean; windowId?: number }) => {
         calls.created.push(opts)
-        const t: Tab = { id: nextTab++, url: opts.url, title: 'T', windowId: 1, groupId: -1 }
+        const t: Tab = { id: nextTab++, url: opts.url, title: 'T', windowId: opts.windowId ?? 1, groupId: -1 }
         tabs.push(t)
         return { ...t }
       }),
@@ -125,11 +138,13 @@ describe('newTab 落点：mode 优先，background 保持旧语义', () => {
     expect(calls.focused).toEqual([])
   })
 
-  it('mode:agent-window 在 T1 暂时等价于后台标签（T2 换成真窗口）', async () => {
+  it('mode:agent-window → 非聚焦 Agent 窗口，用窗口自带的初始标签', async () => {
     const { dispatch, calls } = await load()
     const res = await dispatch({ id: 1, op: 'newTab', url: 'https://a.test/', waitUntil: 'load', mode: 'agent-window' })
     expect(res.error).toBeUndefined()
-    expect(calls.created.at(-1)?.active).toBe(false)
-    expect((res.result as { mode: string }).mode).toBe('background-tab')
+    expect(calls.windowOpts[0]).toMatchObject({ focused: false, url: 'https://a.test/' })
+    expect(calls.created).toEqual([])
+    expect((res.result as { mode: string }).mode).toBe('agent-window')
+    expect((res.result as { windowId?: number }).windowId).toBe(2)
   })
 })

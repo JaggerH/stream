@@ -736,7 +736,12 @@ export function buildMcpExtras(boot: McpExtrasDeps): McpExtras {
     // it broke, so the failure can be looked at.
     chromeCdp: async (url: string, js: string, opts?: { interactive?: boolean; inventory?: boolean }) => {
       const interactive = opts?.interactive === true
-      const { rawPage, close } = await boot.extLauncher.launch(url, 'load', { interactive })
+      // cdp_look({interactive:true}) 是**调用方显式要求看见**：交互 lane 的默认落点已改成
+      // Agent Window，但这一格保持前台语义（见设计稿 §3.2 的允许来源）。
+      const { rawPage, close } = await boot.extLauncher.launch(url, 'load', {
+        interactive,
+        ...(interactive ? { placement: 'foreground' as const } : {}),
+      })
       const page = rawPage as { tabId?: number; evalExpr: (e: string) => Promise<unknown> }
       try {
         // 清单要跨 iframe——那不是一段 js 能做完的（每个 frame 各自一个执行上下文），交给 lane。

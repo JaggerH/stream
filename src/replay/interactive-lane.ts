@@ -45,12 +45,18 @@ import type { FrameSession, TabOpened } from '../../shared/browser-relay/relay.t
 export const AGENT_FACILITY = '_agent'
 
 /** 一个 AI 会话对应一条持久前台 lane。laneKey=会话 id → 不同会话互不干扰。 */
-export function agentLaneSpec(sessionId: string): RecipeSessionSpec {
+export function agentLaneSpec(
+  sessionId: string,
+  placement: 'foreground' | 'agent-window' | 'background-tab' = 'agent-window',
+): RecipeSessionSpec {
   return {
     facility: AGENT_FACILITY,
     laneKey: sessionId,
     lifecycle: 'persistent', // 跨多步存活——不是 cdp_look(target:chrome) 那种 launch→eval→close 的一次性
-    visibility: 'interactive', // 前台可见：这条 lane 的目的就是让用户看见 AI 在干活
+    visibility: 'interactive', // 「谁动手」：AI 会持续驱动它，不是无人采集
+    // 但**开在哪**由 placement 决定（B1）：默认非聚焦 Agent 窗口，不抢用户的焦点。
+    // 回滚开关 `background.agent_lane_placement='foreground'` 就是把这个参数换成 foreground。
+    placement,
   }
 }
 

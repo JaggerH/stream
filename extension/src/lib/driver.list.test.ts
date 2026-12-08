@@ -160,7 +160,7 @@ describe('newTab 自建 tab 必须入组（否则自己就被边界拒、list �
     const res = await mod.dispatch({ id: 9, op: 'newTab', url: 'https://a.example/1', background: true })
 
     expect(res.error).toBeUndefined()
-    expect(res.result).toEqual({ tabId: 5 })
+    expect(res.result).toMatchObject({ tabId: 5, mode: 'background-tab' })
     expect(await mod.tabOrigin(5)).toBe('probe') // 后台档没人看着 → SW 醒来兜底回收它
     expect(await mod.groupMembers()).toContainEqual({ tabId: 5, origin: 'probe' })
   })
