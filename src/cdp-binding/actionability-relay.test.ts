@@ -13,6 +13,7 @@ import { CdpRelayOps, type RelayReply } from './ops.ts'
 import { makeExtPageDriver, makeExtRawPage, type ExtPageDriver, type RawPageRelay } from '../../shared/browser-relay/ext-page.ts'
 import { launchChromium, chromiumExecutable, type TestChromium } from './__fixtures__/chromium.ts'
 import { startActionabilitySite, type ActionabilitySite } from './__fixtures__/actionability-site.ts'
+import { hitTest, type HitTestCdp } from '../../shared/browser-relay/hit-test.ts'
 import { existsSync, readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -204,6 +205,101 @@ describe.skipIf(!hasChromium)('browser actionability over the relay path (real C
       const r = await driver.clickReceipt('#vanish')
       expect(r.ok).toBe(true)
       expect(r.delivery).toBe('unconfirmed')
+    } finally {
+      await close(tabId)
+    }
+  })
+})
+
+/**
+ * 进程侧命中校验（B2-T1）：真的 Chromium + 真的 `DOM.getNodeForLocation`。
+ * 这一组直接测 `hitTest`，不经过 driver——driver 侧的接线在 B2-T2 的用例里。
+ */
+describe.skipIf(!hasChromium)('browser-process hit testing (real Chromium)', () => {
+  async function openRaw(path: string) {
+    const r = reply(await ops!.dispatch({ id: nextId++, op: 'newTab', url: `${site!.base}${path}`, waitUntil: 'load' })) as {
+      tabId: number
+    }
+    const raw = makeExtRawPage(relay(r.tabId), r.tabId)
+    return { tabId: r.tabId, raw }
+  }
+
+  const centre = async (raw: ReturnType<typeof makeExtRawPage>, selector: string) =>
+    (await raw.evalExpr<{ x: number; y: number }>(
+      `(()=>{const el=document.querySelector(${JSON.stringify(selector)});if(!el)return {x:0,y:0};const b=el.getBoundingClientRect();return {x:Math.floor(b.left+b.width/2),y:Math.floor(b.top+b.height/2)}})()`,
+    )) ?? { x: 0, y: 0 }
+
+  const asHitCdp = (raw: ReturnType<typeof makeExtRawPage>): HitTestCdp => ({
+    cdp: <T>(method: string, params?: unknown) => raw.cdp(method, params) as Promise<T>,
+  })
+
+  const viewport = async (raw: ReturnType<typeof makeExtRawPage>) =>
+    (await raw.evalExpr<{ w: number; h: number }>('(()=>({w:innerWidth,h:innerHeight}))()')) ?? { w: 0, h: 0 }
+
+  it('cookie 横幅盖住按钮：进程侧命中遮罩并点名它', async () => {
+    const { tabId, raw } = await openRaw('/overlay')
+    try {
+      const p = await centre(raw, '#next')
+      const r = await hitTest(asHitCdp(raw), '#next', p, { viewport: await viewport(raw) })
+      expect(r.kind).toBe('blocked')
+      if (r.kind === 'blocked') {
+        expect(r.code).toBe('occluded')
+        expect(r.occluder?.id).toBe('consent-banner')
+      }
+    } finally {
+      await close(tabId)
+    }
+  })
+
+  it('<dialog> top layer 盖住的按钮 → occluded（页内视角之外的那一档）', async () => {
+    const { tabId, raw } = await openRaw('/top-layer')
+    try {
+      const p = await centre(raw, '#under')
+      const r = await hitTest(asHitCdp(raw), '#under', p, { viewport: await viewport(raw) })
+      expect(r.kind).toBe('blocked')
+      if (r.kind === 'blocked') expect(r.code).toBe('occluded')
+    } finally {
+      await close(tabId)
+    }
+  })
+
+  it('pointer-events:none 的装饰层不算遮挡 → ok', async () => {
+    const { tabId, raw } = await openRaw('/pe-none')
+    try {
+      const p = await centre(raw, '#target')
+      const r = await hitTest(asHitCdp(raw), '#target', p, { viewport: await viewport(raw) })
+      expect(r.kind).toBe('ok')
+    } finally {
+      await close(tabId)
+    }
+  })
+
+  it('display:none / disabled 由进程侧复核也能给出 hidden / disabled', async () => {
+    const { tabId, raw } = await openRaw('/states')
+    try {
+      const vp = await viewport(raw)
+      const ghost = await hitTest(asHitCdp(raw), '#ghost', { x: 5, y: 5 }, { viewport: vp })
+      expect(ghost.kind).toBe('blocked')
+      if (ghost.kind === 'blocked') expect(ghost.code).toBe('hidden')
+      const off = await hitTest(asHitCdp(raw), '#off', await centre(raw, '#off'), { viewport: vp })
+      expect(off.kind).toBe('blocked')
+      if (off.kind === 'blocked') expect(off.code).toBe('disabled')
+    } finally {
+      await close(tabId)
+    }
+  })
+
+  it('页面伪造 elementFromPoint：进程侧仍然说出真相', async () => {
+    const { tabId, raw } = await openRaw('/lie')
+    try {
+      const p = await centre(raw, '#target')
+      const pageSays = await raw.evalExpr<boolean>(
+        `document.elementFromPoint(${p.x}, ${p.y}).id === 'target'`,
+      )
+      expect(pageSays).toBe(true) // 页内在撒谎
+      const r = await hitTest(asHitCdp(raw), '#target', p, { viewport: await viewport(raw) })
+      expect(r.kind).toBe('blocked')
+      if (r.kind === 'blocked') expect(r.code).toBe('occluded')
     } finally {
       await close(tabId)
     }

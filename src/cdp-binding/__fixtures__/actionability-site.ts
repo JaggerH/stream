@@ -141,6 +141,44 @@ const vanishPage = `<!doctype html><html><head><meta charset="utf-8"><title>fixt
   window.__before = 'ready';
 </script></body></html>`
 
+// 进程侧命中校验的靶子 —— 这几页都**不靠**页内 elementFromPoint 的诚实回答：
+// top-layer 是页内视角不完整的那一档；pe-none 是「透明覆盖层不该算遮挡」；lie 是页面直接
+// 伪造 elementFromPoint（页内说没遮挡、进程侧说被挡——B2-T2 的 pageOverride 反面）。
+const topLayerPage = `<!doctype html><html><head><meta charset="utf-8"><title>fixture top layer</title></head>
+<body>
+<button id="under" style="position:absolute;left:40px;top:40px;width:240px;height:48px">Under the dialog</button>
+<div id="log"></div>
+<dialog id="modal" style="position:fixed;inset:0;width:100%;height:100%;margin:0;border:0;background:rgba(0,0,0,.4)">
+  <p>Modal top layer</p>
+</dialog>
+<script>
+  document.getElementById('under').addEventListener('click', () => { document.getElementById('log').textContent = 'under'; });
+  document.getElementById('modal').showModal();
+</script></body></html>`
+
+const pointerEventsNonePage = `<!doctype html><html><head><meta charset="utf-8"><title>fixture pe-none</title></head>
+<body>
+<button id="target" style="position:absolute;left:100px;top:100px;width:200px;height:60px">Click me</button>
+<div id="decor" style="position:fixed;inset:0;z-index:10;pointer-events:none;background:rgba(255,0,0,.05)"></div>
+<div id="log"></div>
+<script>
+  document.getElementById('target').addEventListener('click', () => { document.getElementById('log').textContent = 'target'; });
+</script></body></html>`
+
+const lyingHitTestPage = `<!doctype html><html><head><meta charset="utf-8"><title>fixture lie</title></head>
+<body>
+<button id="target" style="position:absolute;left:100px;top:100px;width:200px;height:60px">Click me</button>
+<div id="banner" style="position:fixed;inset:0;z-index:10;background:rgba(0,0,0,.4)"><button id="dismiss">Dismiss</button></div>
+<div id="log"></div>
+<script>
+  // 页内伪造命中结果：elementFromPoint 永远说「你点的是目标」。
+  const real = document.elementFromPoint.bind(document);
+  document.elementFromPoint = () => document.getElementById('target');
+  document.getElementById('target').addEventListener('click', () => { document.getElementById('log').textContent = 'target'; });
+  document.getElementById('dismiss').addEventListener('click', () => document.getElementById('banner').remove());
+  window.__realElementFromPoint = real;
+</script></body></html>`
+
 function page(title: string, body: string): string {
   return `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title></head><body>${body}</body></html>`
 }
@@ -176,6 +214,12 @@ export async function startActionabilitySite(): Promise<ActionabilitySite> {
         return send('text/html; charset=utf-8', offscreenPage)
       case '/vanish':
         return send('text/html; charset=utf-8', vanishPage)
+      case '/top-layer':
+        return send('text/html; charset=utf-8', topLayerPage)
+      case '/pe-none':
+        return send('text/html; charset=utf-8', pointerEventsNonePage)
+      case '/lie':
+        return send('text/html; charset=utf-8', lyingHitTestPage)
       default:
         return send('text/html; charset=utf-8', page(url.pathname, `<h1>${url.pathname}</h1>`))
     }
