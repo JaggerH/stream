@@ -26,7 +26,7 @@ import { runWithToolCaller } from '../tool-caller.ts'
 // 订阅这件事只有一份判据（流 id 怎么定、占位名叫什么、采集策略是什么）——前端订阅和
 // `subscribe_source` 同吃 `shared/subscribe`。复刻一份的代价是安静的：两条路建出的流会慢慢
 // 长得不一样（id 规则、backfill 深度、要不要自动改名），而没有任何测试会因此变红。
-import { buildStreamCreate, DEFAULT_HARVEST } from '../../shared/subscribe/subscribe.ts'
+import { buildStreamCreate, findExistingStream, DEFAULT_HARVEST } from '../../shared/subscribe/subscribe.ts'
 import type { Stream } from '../streams/types.ts'
 
 export type { ToolAnnotations } from './tool-catalog.ts'
@@ -208,15 +208,26 @@ export function toolSpecs(service: StreamServiceLike, extras: McpExtras): ToolSp
       }
 
       const body = buildStreamCreate({ sourceId: source_id, params: params ?? {}, title: title?.trim() || '' })
+      // 升级兼容：id 规则换成完整参数的哈希后，老用户已经订过的流（旧 id）不能被当成新流再建
+      // 一条。同源 + 同参数已经存在，就复用那条流的 id 与名字——订阅是幂等的，不是重新命名。
+      const existing = findExistingStream(service.streamsResource(), {
+        sourceId: source_id,
+        params: params ?? {},
+        title: title?.trim() || '',
+      })
       const stream: Stream = {
-        id: body.id,
-        description: body.label,
+        id: existing?.id ?? body.id,
+        description: existing?.description ?? body.label,
         sources: [{ source_id, params: params ?? {} }],
-        cadence_seconds: cadence_seconds && cadence_seconds > 0 ? cadence_seconds : body.cadence_seconds,
-        vault_subdir: (body.options.vault_subdir as string) ?? body.id,
-        harvest: { ...DEFAULT_HARVEST },
+        cadence_seconds:
+          cadence_seconds && cadence_seconds > 0
+            ? cadence_seconds
+            : existing?.cadence_seconds ?? body.cadence_seconds,
+        vault_subdir: existing?.vault_subdir ?? (body.options.vault_subdir as string) ?? body.id,
+        harvest: existing?.harvest ?? { ...DEFAULT_HARVEST },
         // **名字不归模型编。** 打上这一格，首采成功后由 auto-name.ts 用 feed 的真名覆盖。
-        label_auto: true,
+        // 已有流复用时不重置：它的名字可能早就被首采改成真名了。
+        ...(existing ? (existing.label_auto ? { label_auto: true } : {}) : { label_auto: true }),
       }
       // **顺序不能反**：频道不存在时 subscribe 会静默不挂（见 StreamService.ensureChannel）。
       if (channelId === AGENT_CHANNEL_ID) {
@@ -227,8 +238,10 @@ export function toolSpecs(service: StreamServiceLike, extras: McpExtras): ToolSp
         subscribed: stream.id,
         channel: channelLabel,
         name: stream.description,
-        name_is_placeholder: true,
-        note: 'The name above is a placeholder — it becomes the real feed name after the first harvest. Tell the user which channel it went into; do not promise a name.',
+        name_is_placeholder: !existing,
+        note: existing
+          ? 'This source was already subscribed — the existing Stream was reused (same id, same name), not duplicated.'
+          : 'The name above is a placeholder — it becomes the real feed name after the first harvest. Tell the user which channel it went into; do not promise a name.',
       })
     },
   })

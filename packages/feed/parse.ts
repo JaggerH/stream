@@ -13,6 +13,15 @@
  * no-op; see the stream-pipeline test for that failure mode).
  */
 
+export interface FeedEnclosure {
+  /** the playable audio URL (the podcast's origin track). */
+  url: string
+  /** declared MIME type, e.g. `audio/mpeg`. */
+  type?: string
+  /** declared byte length, when the feed reports one. */
+  length?: number
+}
+
 export interface FeedEntry {
   /** The feed's own per-entry identity: RSS <guid> or Atom <id>; falls back to the link. */
   guid: string
@@ -23,6 +32,14 @@ export interface FeedEntry {
   /** RSS <pubDate> or Atom <published>/<updated>, verbatim (makeStreamItem parses it). */
   pubDate?: string
   author?: string
+  /** Podcast episodes carry the audio track in an enclosure. Only AUDIO enclosures are surfaced
+   *  (RSS <enclosure>, RSS <media:content>, Atom <link rel="enclosure">), so a plain article feed
+   *  keeps the exact item shape it had before this field existed. */
+  enclosure?: FeedEnclosure
+  /** <itunes:duration> verbatim — the normalizer accepts HH:MM:SS, MM:SS and plain seconds. */
+  itunesDuration?: string
+  /** <itunes:image href="…"> — the episode cover, when the feed provides one. */
+  itunesImage?: string
 }
 
 export interface ParsedFeed {
@@ -78,6 +95,59 @@ function atomLink(block: string): string | undefined {
 
 const BLOCK_SPLIT = /<(?:[\w-]+:)?(?:item|entry)\b[^>]*>([\s\S]*?)<\/(?:[\w-]+:)?(?:item|entry)\s*>/gi
 
+const AUDIO_EXT = /\.(mp3|m4a|aac|ogg|wav|flac|opus)(\?|#|$)/i
+
+/** One attribute of an already-matched tag's attribute text (`<tag a="b"/>` → m[1]). */
+function attr(attrs: string, name: string): string | undefined {
+  const m = attrs.match(new RegExp(`\\b${name}\\s*=\\s*["']([^"']*)["']`, 'i'))
+  return m?.[1]
+}
+
+/** Explicit MIME wins over the URL suffix; a type-less enclosure falls back to the extension
+ *  (many podcast hosts publish `audio/mpeg`, but a few ship `.mp3` without a type). */
+function isAudioEnclosure(url: string, type: string | undefined): boolean {
+  if (type) return type.toLowerCase().startsWith('audio/')
+  return AUDIO_EXT.test(url)
+}
+
+/**
+ * The entry's audio enclosure, if it has one. Three shapes are in the wild:
+ *  - RSS  `<enclosure url="…" type="audio/mpeg" length="…"/>`
+ *  - RSS  `<media:content url="…" type="audio/mpeg" …/>` (Media RSS)
+ *  - Atom `<link rel="enclosure" href="…" type="audio/mpeg" …/>`
+ * Only the audio one is returned: an article feed's image/video enclosure must not change the
+ * raw item shape the normalizer sees.
+ */
+function audioEnclosureOf(block: string): FeedEnclosure | undefined {
+  const candidates: Array<{ url: string; type?: string; length?: string }> = []
+  const collect = (attrs: string, urlAttr: string) => {
+    const url = attr(attrs, urlAttr)
+    if (url) candidates.push({ url, type: attr(attrs, 'type'), length: attr(attrs, 'length') })
+  }
+  // RSS <enclosure> and Media RSS <media:content> — both carry url/type/length attributes.
+  for (const m of block.matchAll(/<(?:[A-Za-z_][\w.-]*:)?enclosure\b([^>]*?)\/?>/gi)) collect(m[1] ?? '', 'url')
+  for (const m of block.matchAll(/<(?:[A-Za-z_][\w.-]*:)?content\b([^>]*?)\/?>/gi)) collect(m[1] ?? '', 'url')
+  // Atom <link rel="enclosure" href="…"> (rel is explicit; alternate/self were already skipped).
+  for (const m of block.matchAll(/<link\b([^>]*?)\/?>/gi)) {
+    const attrs = m[1] ?? ''
+    if ((attr(attrs, 'rel') ?? '').toLowerCase() !== 'enclosure') continue
+    collect(attrs, 'href')
+  }
+  const audio = candidates.find((c) => isAudioEnclosure(c.url, c.type))
+  if (!audio) return undefined
+  const length = audio.length && /^\d+$/.test(audio.length) ? Number(audio.length) : undefined
+  return { url: audio.url, ...(audio.type ? { type: audio.type } : {}), ...(length != null ? { length } : {}) }
+}
+
+/** <itunes:image href="…"/> — Podcasting 2.0 / iTunes episode artwork. */
+function itunesImageOf(block: string): string | undefined {
+  for (const m of block.matchAll(/<(?:[A-Za-z_][\w.-]*:)?image\b([^>]*?)\/?>/gi)) {
+    const href = attr(m[1] ?? '', 'href')
+    if (href) return href
+  }
+  return undefined
+}
+
 export function parseFeed(xml: string): ParsedFeed {
   const body = xml.replace(/<\?xml[\s\S]*?\?>/, '').replace(/<!--[\s\S]*?-->/g, '')
   const isAtom = /<feed[\s>]/i.test(body.split(/<(?:[\w-]+:)?(?:item|entry)\b/i)[0] ?? '')
@@ -87,6 +157,9 @@ export function parseFeed(xml: string): ParsedFeed {
     const guid = (isAtom ? inner(b, 'id') : inner(b, 'guid')) ?? atomLink(b) ?? inner(b, 'link')
     if (!guid) continue // no identity, no item — a dedup-less re-harvest is worse than a gap
     const link = isAtom ? (atomLink(b) ?? inner(b, 'link')) : inner(b, 'link')
+    const enclosure = audioEnclosureOf(b)
+    const itunesDuration = inner(b, 'duration')
+    const itunesImage = itunesImageOf(b)
     items.push({
       guid,
       ...(link ? { link } : {}),
@@ -95,6 +168,9 @@ export function parseFeed(xml: string): ParsedFeed {
       description: inner(b, 'encoded') ?? inner(b, 'content') ?? inner(b, 'summary') ?? inner(b, 'description'),
       pubDate: inner(b, 'pubDate') ?? inner(b, 'published') ?? inner(b, 'updated') ?? inner(b, 'date'),
       author: inner(b, 'author') ?? inner(b, 'name'),
+      ...(enclosure ? { enclosure } : {}),
+      ...(itunesDuration ? { itunesDuration } : {}),
+      ...(itunesImage ? { itunesImage } : {}),
     })
   }
   // Channel title: first <title> that is not inside an item/entry block.

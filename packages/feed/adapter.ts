@@ -41,6 +41,19 @@ export class FeedAdapter implements Adapter {
         ...(e.description ? { description: e.description } : {}),
         ...(e.pubDate ? { pubDate: e.pubDate } : {}),
         ...(e.author ? { author: e.author } : {}),
+        // Podcast audio — the generic normalizer (src/content/normalize.ts) reads exactly this
+        // RSSHub shape: an `audio/*` enclosure becomes `archetype:'audio'` + a playable media
+        // track, `itunes_duration` is parsed to `duration_s`, and `extract` then routes to `stt`
+        // with no special-casing. Show notes ride along as `description`.
+        ...(e.enclosure
+          ? {
+              enclosure_url: e.enclosure.url,
+              ...(e.enclosure.type ? { enclosure_type: e.enclosure.type } : {}),
+              ...(e.enclosure.length != null ? { enclosure_length: e.enclosure.length } : {}),
+            }
+          : {}),
+        ...(e.itunesDuration ? { itunes_duration: e.itunesDuration } : {}),
+        ...(e.itunesImage ? { itunes_item_image: e.itunesImage } : {}),
       })),
       // 报 feed 的频道名，订阅时流名自动填好（scheduler → backfillLabel）；空不报。
       title: parsed.title?.trim() || undefined,

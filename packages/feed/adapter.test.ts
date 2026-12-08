@@ -2,6 +2,8 @@ import { afterEach, describe, it, expect, vi } from 'vitest'
 import { createServer, type Server } from 'node:http'
 import { AddressInfo } from 'node:net'
 import { FeedAdapter } from './adapter.ts'
+import { hostNormalizers } from '../../src/content/normalize.ts'
+import { planExtract } from '../../shared/extract/plan.ts'
 import { callerFetchGuardPolicy, configureCallerFetchGuard, CallerUrlBlockedError, withCallerFetchGuard } from '../../src/net/caller-fetch-guard.ts'
 import type { SourceManifest } from '../../src/manifest/types.ts'
 
@@ -105,5 +107,88 @@ describe('FeedAdapter — 本地 feed 集成（采集→入库→新条目再采
     } finally {
       await new Promise<void>((r) => server.close(() => r()))
     }
+  })
+})
+
+describe('FeedAdapter — podcast audio reaches the normalizer + extract plan', () => {
+  // 真实播客 RSS 的形状（Substack / Transistor / Megaphone 都是这个骨架）：正文在 description，
+  // 音频在 <enclosure type="audio/mpeg">，时长在 <itunes:duration>。
+  const PODCAST = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+<channel>
+  <title>Acquired</title>
+  <item>
+    <title>Ep 1</title>
+    <link>https://www.acquired.fm/episodes/1</link>
+    <guid>ep-1</guid>
+    <description><![CDATA[<p>Show notes for ep 1</p>]]></description>
+    <enclosure url="https://media.transistor.fm/abc/ep1.mp3" type="audio/mpeg" length="12345678"/>
+    <itunes:duration>1:23:45</itunes:duration>
+  </item>
+  <item>
+    <title>Ep 2</title>
+    <link>https://www.acquired.fm/episodes/2</link>
+    <guid>ep-2</guid>
+    <enclosure url="https://feeds.megaphone.fm/nopriors/ep2.mp3" type="audio/mpeg" length="9"/>
+    <itunes:duration>45:10</itunes:duration>
+  </item>
+  <item>
+    <title>Ep 3</title>
+    <link>https://www.acquired.fm/episodes/3</link>
+    <guid>ep-3</guid>
+    <enclosure url="https://anchor.fm/s/123/podcast/play/456/ep3.m4a" type="audio/mp4"/>
+    <itunes:duration>3600</itunes:duration>
+  </item>
+</channel>
+</rss>`
+
+  const ARTICLE = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Blog</title>
+  <item><title>A post</title><link>https://blog.example/post</link><guid>p1</guid>
+    <description>Just a plain article body</description></item>
+</channel></rss>`
+
+  const feedManifest = { id: 'feed-url', adapter: 'feed' } as unknown as SourceManifest
+  const caps = { stt: true, ocr: true, article: true }
+
+  async function normalizeFirst(xml: string) {
+    const a = new FeedAdapter(async () => xml)
+    const r = (await a.fetch({ url: 'https://feeds.example/feed' }, feedManifest)) as { items: Array<Record<string, unknown>> }
+    return hostNormalizers.normalize(r.items[0]!, feedManifest)
+  }
+
+  it('audio enclosure → archetype audio, playable track, exact duration_s', async () => {
+    const content = await normalizeFirst(PODCAST)
+    expect(content.archetype).toBe('audio')
+    expect(content.media?.[0]).toMatchObject({
+      kind: 'audio',
+      url: 'https://media.transistor.fm/abc/ep1.mp3',
+      duration_s: 5025, // 1:23:45
+    })
+    // Show notes are not dropped in favour of the audio track.
+    expect(content.text).toContain('Show notes for ep 1')
+  })
+
+  it('MM:SS and plain-seconds durations parse to exact seconds', async () => {
+    const a = new FeedAdapter(async () => PODCAST)
+    const r = (await a.fetch({ url: 'https://feeds.example/feed' }, feedManifest)) as { items: Array<Record<string, unknown>> }
+    const c2 = hostNormalizers.normalize(r.items[1]!, feedManifest)
+    const c3 = hostNormalizers.normalize(r.items[2]!, feedManifest)
+    expect((c2.media?.[0] as { duration_s?: number }).duration_s).toBe(2710) // 45:10
+    expect((c3.media?.[0] as { duration_s?: number }).duration_s).toBe(3600) // plain seconds
+  })
+
+  it('extract routes the podcast item straight to the stt branch', async () => {
+    const content = await normalizeFirst(PODCAST)
+    expect(planExtract(content, caps)).toEqual({ ok: true, branch: 'stt' })
+  })
+
+  it('a plain article feed stays text and never plans stt', async () => {
+    const content = await normalizeFirst(ARTICLE)
+    expect(content.archetype).toBe('text')
+    expect(content.media ?? []).toEqual([])
+    const plan = planExtract(content, caps)
+    expect(plan.ok).toBe(true)
+    expect(plan).not.toMatchObject({ branch: 'stt' })
   })
 })

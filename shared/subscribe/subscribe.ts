@@ -1,25 +1,104 @@
 import { candidateKey, splitSourceId } from './memberKey.ts'
 import type { Candidate, ChannelSummary, StreamCreateBody, SubscribeTransport } from './types.ts'
 
+/** 参数值的规范文本：null/undefined → 空串，字符串去首尾空白。用于 id 哈希与存量流比对。 */
+function paramText(v: unknown): string {
+  return v == null ? '' : typeof v === 'string' ? v.trim() : String(v)
+}
+
+/** 参数表的规范序列化——键排序、值取全文（不截断）。同一组参数无论键序都必须得到同一串。 */
+function canonicalParams(params: Record<string, unknown>): string {
+  return Object.keys(params ?? {})
+    .sort()
+    .map((k) => `${k}=${paramText((params ?? {})[k])}`)
+    .join('&')
+}
+
+/**
+ * 确定性短哈希（cyrb53，53 位，base36）。**不能用 node:crypto**：这个模块会被打进 Web
+ * bundle（`@subscribe/*`，见 app/vite.config.ts），`node:crypto` 在浏览器里不存在。纯算术
+ * 实现跨进程、跨浏览器逐字符一致，53 位的碰撞概率对「一台实例里几百条流」可以忽略。
+ */
+function shortHash(s: string): string {
+  let h1 = 0xdeadbeef
+  let h2 = 0x41c6ce57
+  for (let i = 0; i < s.length; i++) {
+    const ch = s.charCodeAt(i)
+    h1 = Math.imul(h1 ^ ch, 2654435761)
+    h2 = Math.imul(h2 ^ ch, 1597334677)
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909)
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909)
+  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36).padStart(11, '0').slice(-11)
+}
+
 /**
  * Deterministic Stream id from the candidate.
  *
- * 后缀是用来区分**同一个源被订阅多次**的（同一个视频站的两个 UP 主 uid、两个歌单）。有两种情况它
- * 区分不了任何东西、只留下一条多余的尾巴——而尾巴一旦进了 id 就是这条流的永久身份，
- * 改不动也认不出：
+ * 后缀必须能区分**同一个源被订阅多次**（同一个视频站的两个 UP 主 uid、两个歌单）。旧实现拿
+ * 参数值末尾 6 位当后缀：`https://stratechery.com/feed/` 与另外 13 个 `.../feed/` 源全部
+ * 撞成 `feed-url-omfeed`（`?format=rss` → `matrss`，`feed.xml` → `eedxml`），后订阅的源直接
+ * 覆写先订阅的流——44 个精选源实测丢了 15 个。可读后缀天生无法保证唯一。
  *
- * ① **这个源没有参数**：它只可能有一条流，`slug` 自己就唯一。原来会拼出 `-x`
- *    （`douyin-collection-x`），等于给同一个源造了第二个主人。
- * ② **参数值已经被源 id 含着**：`douyin-follow` + `{mode:'follow'}` → `douyin-follow-follow`。
- *    库里那 500 行无主残骸就是这么来的（另有 100 行 `douyin-collection-collection`）。
- *    这条判据前端修过一次（`7ace9d13`），**逻辑搬进 shared/ 的时候判据没跟过来**——所以它
- *    换了个样子活到今天：`{mode:'collection'}` 现在拼的是 `douyin-collection-ection`。
+ * 现在：有参数就用**完整规范参数表**的确定性短哈希做后缀（`feed-url-<11 位 base36>`），
+ * 同一 URL 重复订阅逐字符命中同一个 id；不同 URL 得到互不相同的 id。无参数时 slug 自身
+ * 就是唯一身份，不再拼任何尾巴（`douyin-collection-x` 那类多余后缀造出过第二个主人）。
  */
 function streamIdFor(candidate: Candidate): string {
   const slug = slugOf(candidate.sourceId)
-  const keyish = Object.values(candidate.params).join('-').replace(/[^\w-]+/g, '').slice(-6)
-  if (!keyish || slug.includes(keyish)) return slug
-  return `${slug}-${keyish}`
+  const params = candidate.params ?? {}
+  if (Object.keys(params).length === 0) return slug
+  return `${slug}-${shortHash(canonicalParams(params))}`
+}
+
+/** 一条已存在的流里，一个成员的可比形状——两种存量写法都要认：调度器里刚建的流是
+ *  `source_id`，从库里读回来的是 `plugin_id + source_template_id`（见 store/compat.ts）。 */
+export interface ExistingStream {
+  id: string
+  description?: string
+  vault_subdir?: string
+  cadence_seconds?: number
+  harvest?: { backfillLimit?: number; incrementalLimit?: number }
+  label_auto?: boolean
+  sources?: ReadonlyArray<{
+    plugin_id?: string
+    source_template_id?: string
+    source_id?: string
+    params?: Record<string, unknown>
+  }>
+}
+
+function memberSource(m: NonNullable<ExistingStream['sources']>[number]): { pluginId: string; templateId: string } {
+  if (m.plugin_id != null && m.source_template_id != null) {
+    return { pluginId: m.plugin_id, templateId: m.source_template_id }
+  }
+  return splitSourceId(m.source_id ?? '')
+}
+
+/**
+ * 升级兼容：id 规则变了，但用户**已经订过的流**不能因此变成第二条。按「同一源 + 同一份参数」
+ * 找既有流，找到就复用它的 id（而不是让新的哈希 id 再建一条重复流）。
+ *
+ * 源的比较容忍 plugin 前缀差异：`feed-url`（裸 manifest id，解析成 plugin `custom`）与库里
+ * 读回来的 `plugin=feed / source=feed-url` 是同一条源。参数按规范串逐字比较。
+ */
+export function findExistingStream<T extends ExistingStream>(
+  streams: ReadonlyArray<T>,
+  candidate: Candidate,
+): T | undefined {
+  const want = { ...splitSourceId(candidate.sourceId), params: canonicalParams(candidate.params) }
+  for (const stream of streams) {
+    // 只认**单成员**流：subscribe_source 建的是一条单源流，而复用它意味着调用方会拿这份单成员
+    // 成员表 upsert 那条流——多成员流会因此丢成员。往多成员流里加源是 append-stream 的事。
+    if ((stream.sources?.length ?? 0) !== 1) continue
+    for (const m of stream.sources ?? []) {
+      const got = memberSource(m)
+      if (got.templateId !== want.templateId) continue
+      const samePlugin = got.pluginId === want.pluginId || got.pluginId === 'custom' || want.pluginId === 'custom'
+      if (samePlugin && canonicalParams(m.params ?? {}) === want.params) return stream
+    }
+  }
+  return undefined
 }
 
 /**
@@ -28,7 +107,7 @@ function streamIdFor(candidate: Candidate): string {
  *
  * 为什么必须先剥前缀：全名是 `<npm 包名>/<局部名>`，前缀能吃掉整个预算——
  * `@streamapp/builtin/article-defuddle` 与 `@streamapp/builtin/article-readability`
- * 截断到 24 字符后是**同一个** slug，无参数时（`keyish` 为空）两者就铸出同一个 stream id，
+ * 截断到 24 字符后是**同一个** slug，无参数时两者就铸出同一个 stream id，
  * 第二次订阅 409 撞上第一条流。那是静默的归属错误，不是崩溃。
  *
  * 怎么剥而不误伤 catalog：**含 `:` 的是 catalog id**（`rsshub:<ns>/search/:keyword`），
