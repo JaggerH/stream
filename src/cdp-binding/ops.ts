@@ -17,6 +17,7 @@
  * 日志只记命令名，不记参数与返回（`Input.insertText` 的值、cookie 值都不许进日志）。
  */
 import type { CdpConnection, CdpEvent } from './cdp-connection.ts'
+import { resolveNewTabMode, resolveOpenTabMode, type TabMode } from '../../shared/browser-relay/tab-mode.ts'
 
 export type TabOrigin = 'created' | 'probe' | 'adopted'
 
@@ -41,9 +42,9 @@ export interface GroupTab {
 export type CdpBindingInbound =
   | { id: number; tabId: number; method: string; params?: unknown; expectDomain?: string; sessionId?: string }
   | { id: number; op: 'frames'; tabId: number }
-  | { id: number; op: 'newTab'; url: string; waitUntil?: string; background?: boolean }
+  | { id: number; op: 'newTab'; url: string; waitUntil?: string; background?: boolean, mode?: TabMode }
   | { id: number; op: 'closeTab'; tabId: number }
-  | { id: number; op: 'openTab'; url: string }
+  | { id: number; op: 'openTab'; url: string; foreground?: boolean; }
   | { id: number; op: 'subscribe'; tabId: number; domains: string[] }
   | { id: number; op: 'unsubscribe'; subscriptionId: number }
   | { id: number; op: 'list' }
@@ -171,32 +172,44 @@ export class CdpRelayOps {
     if ('op' in msg) {
       switch (msg.op) {
         case 'newTab': {
+          // 落点解析与扩展共用一份（tab-mode.ts）：显式 mode 优先，旧 background 保持旧语义。
+          // B1-T1：agent-window 暂时等价于后台标签（T2 起换成真窗口）。
+          const mode = resolveNewTabMode(msg)
+          const foreground = mode === 'foreground'
           const { targetId } = await this.cdp.send('Target.createTarget', {
             url: msg.url,
-            background: msg.background === true,
+            background: !foreground,
           })
-          const tabId = this.claim(targetId, msg.background === true ? 'probe' : 'created')
-          if (msg.background !== true) this.active = tabId
+          const tabId = this.claim(targetId, foreground ? 'created' : 'probe')
+          if (foreground) this.active = tabId
           await this.attach(tabId)
           await this.waitForNav(tabId, msg.waitUntil, msg.url)
-          return { tabId }
+          return { tabId, mode: foreground ? 'foreground' : 'background-tab' }
         }
         case 'openTab': {
-          // find-or-open：先在所有页面里找同一个 URL，找到就切过去（created:false），
+          // find-or-open：先在所有页面里找同一个 URL，找到就复用（created:false），
           // 那是用户自己的标签，**不认领**——与扩展同一条分界（拖入 = 授权，我们不替他做）。
+          // **B1 默认后台**：命中的不激活、新建的 `background:true`；只有 `foreground:true`
+          // 才恢复 `Target.activateTarget`。
+          const mode = resolveOpenTabMode(msg)
+          const foreground = mode === 'foreground'
           const all = await this.pageTargets()
           const hit = [...all.values()].find((t) => sameUrl(t.url, msg.url))
           if (hit) {
             const tabId = this.tabIdOf(hit.targetId)
-            await this.cdp.send('Target.activateTarget', { targetId: hit.targetId }).catch(() => {})
-            this.active = tabId
-            return this.openReceipt(tabId, hit.targetId, false)
+            if (foreground) {
+              await this.cdp.send('Target.activateTarget', { targetId: hit.targetId }).catch(() => {})
+              this.active = tabId
+            }
+            return this.openReceipt(tabId, hit.targetId, false, mode)
           }
-          const { targetId } = await this.cdp.send('Target.createTarget', { url: msg.url, background: false })
+          const { targetId } = await this.cdp.send('Target.createTarget', { url: msg.url, background: !foreground })
           const tabId = this.claim(targetId, 'created')
-          await this.cdp.send('Target.activateTarget', { targetId }).catch(() => {})
-          this.active = tabId
-          return this.openReceipt(tabId, targetId, true)
+          if (foreground) {
+            await this.cdp.send('Target.activateTarget', { targetId }).catch(() => {})
+            this.active = tabId
+          }
+          return this.openReceipt(tabId, targetId, true, mode)
         }
         case 'closeTab': {
           if (!this.claimed.has(msg.tabId)) throw new Error(`refuse to close tab ${msg.tabId}: not in the session tab group`)
@@ -464,7 +477,7 @@ export class CdpRelayOps {
     }
   }
 
-  private async openReceipt(tabId: number, targetId: string, created: boolean): Promise<{ tabId: number; title: string; url: string; created: boolean }> {
+  private async openReceipt(tabId: number, targetId: string, created: boolean, mode?: TabMode): Promise<{ tabId: number; title: string; url: string; created: boolean; mode?: TabMode }> {
     const info = async () => {
       const r = (await this.cdp.send('Target.getTargetInfo', { targetId })) as { targetInfo?: { title?: string; url?: string } }
       return { title: r.targetInfo?.title ?? '', url: r.targetInfo?.url ?? '' }
@@ -479,7 +492,7 @@ export class CdpRelayOps {
       await this.sleep(50)
       now = await info()
     }
-    return { tabId, title: now.title, url: now.url, created }
+    return { tabId, title: now.title, url: now.url, created, ...(mode ? { mode } : {}) }
   }
 
   private async sendCdp(method: string, params: Record<string, unknown> | undefined, sessionId: string): Promise<unknown> {

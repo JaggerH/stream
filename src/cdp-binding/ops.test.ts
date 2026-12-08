@@ -338,3 +338,98 @@ describe.skipIf(!hasChromium)('中继命令（真 Chromium）', () => {
     expect(mine.tabId).toBeGreaterThan(0)
   })
 })
+
+/**
+ * 落点协议（B1-T1）——**假连接**就够：这里量的是我们自己发出去的 CDP 命令，
+ * 不是浏览器怎么回。真 Chromium 那组测的是另一件事（target 生命周期、OOPIF、截图出帧）。
+ *
+ * 硬门禁：默认路径不发 `Target.activateTarget`，`Target.createTarget` 的 background 为 true。
+ */
+describe('落点协议：默认后台，显式 foreground 才前台', () => {
+  type Sent = { method: string; params?: Record<string, unknown> }
+
+  function fakeCdp() {
+    const sent: Sent[] = []
+    const targets = new Map<string, { targetId: string; type: string; title: string; url: string }>()
+    let next = 1
+    const cdp = {
+      async send(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
+        sent.push({ method, params })
+        switch (method) {
+          case 'Target.createTarget': {
+            const targetId = `t${next++}`
+            targets.set(targetId, { targetId, type: 'page', title: '', url: String(params.url ?? '') })
+            return { targetId }
+          }
+          case 'Target.getTargets':
+            return { targetInfos: [...targets.values()] }
+          case 'Target.attachToTarget':
+            return { sessionId: 'sess-1' }
+          case 'Target.getTargetInfo': {
+            const t = targets.get(String(params.targetId))
+            return { targetInfo: { title: t?.title ?? '', url: t?.url ?? '' } }
+          }
+          case 'Runtime.evaluate':
+            return { result: { value: JSON.stringify({ rs: 'complete', href: 'https://a.test/' }) } }
+          default:
+            return {}
+        }
+      },
+      onEvent: () => () => {},
+      dispose: () => {},
+    }
+    return { cdp, sent, targets }
+  }
+
+  const load = () => {
+    const f = fakeCdp()
+    const ops = new CdpRelayOps(f.cdp as never, { sleep: async () => {} })
+    let id = 0
+    const send = (msg: Record<string, unknown>) => ops.dispatch({ id: ++id, ...msg }) as Promise<{ result?: any; error?: string }>
+    return { ops, sent: f.sent, targets: f.targets, send }
+  }
+
+  it('openTab 无 foreground：createTarget background=true，且不发 activateTarget', async () => {
+    const { send, sent } = load()
+    const r = await send({ op: 'openTab', url: 'https://a.test/' })
+    expect(r.error).toBeUndefined()
+    expect(sent.find((c) => c.method === 'Target.createTarget')?.params).toMatchObject({ background: true })
+    expect(sent.some((c) => c.method === 'Target.activateTarget')).toBe(false)
+    expect(r.result).toMatchObject({ created: true, mode: 'background-tab' })
+  })
+
+  it('openTab foreground:true：background=false，并 activateTarget', async () => {
+    const { send, sent } = load()
+    const r = await send({ op: 'openTab', url: 'https://a.test/', foreground: true })
+    expect(r.error).toBeUndefined()
+    expect(sent.find((c) => c.method === 'Target.createTarget')?.params).toMatchObject({ background: false })
+    expect(sent.some((c) => c.method === 'Target.activateTarget')).toBe(true)
+    expect(r.result).toMatchObject({ created: true, mode: 'foreground' })
+  })
+
+  it('openTab 命中已有标签：默认只回执，不激活；foreground 才激活', async () => {
+    const a = load()
+    a.targets.set('user', { targetId: 'user', type: 'page', title: 'u', url: 'https://a.test/' })
+    const r1 = await a.send({ op: 'openTab', url: 'https://a.test' })
+    expect(r1.result).toMatchObject({ created: false, mode: 'background-tab' })
+    expect(a.sent.some((c) => c.method === 'Target.activateTarget')).toBe(false)
+
+    const b = load()
+    b.targets.set('user', { targetId: 'user', type: 'page', title: 'u', url: 'https://a.test/' })
+    const r2 = await b.send({ op: 'openTab', url: 'https://a.test', foreground: true })
+    expect(r2.result).toMatchObject({ created: false, mode: 'foreground' })
+    expect(b.sent.some((c) => c.method === 'Target.activateTarget')).toBe(true)
+  })
+
+  it('newTab 旧语义：background:false 仍设 active；mode:background-tab 不设 active', async () => {
+    const a = load()
+    const fg = await a.send({ op: 'newTab', url: 'data:text/html,<title>f</title>' })
+    expect(fg.result).toMatchObject({ mode: 'foreground' })
+    expect(await a.send({ op: 'activeTab' })).toEqual(expect.objectContaining({ result: { tabId: fg.result.tabId } }))
+
+    const b = load()
+    const bg = await b.send({ op: 'newTab', url: 'data:text/html,<title>b</title>', background: false, mode: 'background-tab' })
+    expect(bg.result).toMatchObject({ mode: 'background-tab' })
+    expect(await b.send({ op: 'activeTab' })).toEqual(expect.objectContaining({ result: { tabId: null } }))
+  })
+})

@@ -45,8 +45,10 @@ export interface DeviceChromeSurface extends ChromeSurfaceDeps {
 
 export type LookArgs = { target: string; js?: string; url?: string; interactive?: boolean; inventory?: boolean; frame?: string }
 /** `ref` 在 `ActArgs` 而不是 `ActionSpec`：它是**元素寻址糖**（解析成一个 selector 就没了），
- *  不是一种动作语义——进了 ActionSpec 就会流到高危分类、recipe 回放这些不该认识它的地方。 */
-export type ActArgs = { target: string; confirmed?: boolean; ref?: number } & ActionSpec
+ *  不是一种动作语义——进了 ActionSpec 就会流到高危分类、recipe 回放这些不该认识它的地方。
+ *  同理 `foreground` 只对 `kind:'open'` 有意义：它是「这次开标签要不要让人看见」的入口参数
+ *  （B1 默认后台；显式 true 才前台），不是动作语义。 */
+export type ActArgs = { target: string; confirmed?: boolean; ref?: number; foreground?: boolean; } & ActionSpec
 
 export interface CdpRouter {
   look(a: LookArgs): Promise<unknown>
@@ -277,7 +279,7 @@ export function makeCdpRouter(deps: CdpRouterDeps): CdpRouter {
       throw new Error(`cdp_shot: unhandled target scheme '${scheme}'`)
     },
 
-    async act({ target, confirmed, ref, ...spec }) {
+    async act({ target, confirmed, ref, foreground, ...spec }) {
       const { scheme, address } = parseCdpTarget(target)
       if (spec.kind === 'login') {
         if (ref !== undefined) throw new Error(`cdp_act: login 用各字段的选择器，不收 ref`)
@@ -295,11 +297,11 @@ export function makeCdpRouter(deps: CdpRouterDeps): CdpRouter {
         }
         spec = expandRef(spec, ref)
       }
-      if (scheme === 'chrome') return chromeActVerb(deps, { address, confirmed, spec })
+      if (scheme === 'chrome') return chromeActVerb(deps, { address, confirmed, ...(foreground === true ? { foreground } : {}), spec })
       if (scheme === 'device') {
         const { chrome, surf } = deviceOf(address)
         const tabId = deviceTabId(chrome)
-        return chromeActVerb(surf, { ...(tabId ? { address: tabId } : {}), confirmed, spec })
+        return chromeActVerb(surf, { ...(tabId ? { address: tabId } : {}), confirmed, ...(foreground === true ? { foreground } : {}), spec })
       }
       if (scheme === 'facility') {
         const r = await deps.facilityAct({ ...spec, facility: address! }, confirmed)

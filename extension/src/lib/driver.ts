@@ -1,7 +1,9 @@
 import {
   getConfig, setConfig, mergeDomains, matchesSyncedDomain, PROBE_CANDIDATES,
   LOCAL_BINDING, allowedDomains, getBinding, getBindings, setBinding, storageKey, type Binding,
+  getBackgroundSettings, getDebuggerSettings, focusEmulationEnabled,
 } from './config.ts'
+import { resolveNewTabMode, resolveOpenTabMode, type TabMode } from '@browser-relay/tab-mode.ts'
 import { serializeCookie } from './cookie-shape.ts'
 import { setNotifySocket } from './relay-notify.ts'
 // sync.ts 只依赖 config / stream-api / relay-notify，不依赖本文件——加这条不会成环。
@@ -22,14 +24,14 @@ export type Inbound =
   | { id: number; tabId: number; method: string; params: unknown; expectDomain?: string; sessionId?: string }
   // 这张标签里跨站 iframe（OOPIF）的子会话清单——后端要在 iframe 里读/点，靠它找到会话。
   | { id: number; op: 'frames'; tabId: number }
-  | { id: number; op: 'newTab'; url: string; waitUntil?: string; background?: boolean }
+  | { id: number; op: 'newTab'; url: string; waitUntil?: string; background?: boolean, mode?: TabMode }
   | { id: number; op: 'closeTab'; tabId: number }
   // 「打开一个页面」这件事本身——find-or-open，**不挂 debugger、不注入脚本**。
   // 正因为什么都不挂，它开得了 `chrome://*` 这类特权页（newTab 那条路会在 attach 一步炸
   // `Cannot access a chrome:// URL`，而 tab 其实已经建出来了——留下一个没人管的空窗口）。
   // 新建的标签**照样入会话组**（用户自己早开着、被 find 命中的那张不动）：组是"这张标签是
   // Stream 开的"的归属与可见边界，不是"可不可被驱动"的判据。
-  | { id: number; op: 'openTab'; url: string }
+  | { id: number; op: 'openTab'; url: string; foreground?: boolean; }
   | { id: number; op: 'subscribe'; tabId: number; domains: string[] }
   | { id: number; op: 'unsubscribe'; subscriptionId: number }
   | { id: number; op: 'list' } // 枚举会话组内 tab（AI 靠它认目标，不靠猜）
@@ -1541,7 +1543,12 @@ export function sameUrl(a: string, b: string): boolean {
  * （与 src/cdp-binding/ops.ts 的 openReceipt 同一条坑，判据保持一致）。无标题页的终态本来就是
  * title === url（占位符不消失），这种页面等满 2s 后回同一个值。
  */
-async function openReceipt(tabId: number, created: boolean): Promise<{ tabId: number; title: string; url: string; created: boolean }> {
+async function openReceipt(
+  tabId: number,
+  created: boolean,
+  mode: TabMode,
+  windowId?: number,
+): Promise<{ tabId: number; title: string; url: string; created: boolean; mode: TabMode; windowId?: number }> {
   const deadline = Date.now() + 2000
   let tab = await chrome.tabs.get(tabId)
   while ((!tab.title || tab.title === tab.url) && Date.now() < deadline) {
@@ -1552,7 +1559,15 @@ async function openReceipt(tabId: number, created: boolean): Promise<{ tabId: nu
       break // 用户当场把它关了——回手里这份就够了
     }
   }
-  return { tabId, title: tab.title ?? '', url: tab.url ?? '', created }
+  const win = tab.windowId ?? windowId
+  return {
+    tabId,
+    title: tab.title ?? '',
+    url: tab.url ?? '',
+    created,
+    mode,
+    ...(win != null ? { windowId: win } : {}),
+  }
 }
 
 /**
@@ -1819,6 +1834,10 @@ async function dispatchInner(msg: Inbound, marks: HopMarks = {}, rt: BindingRunt
           //
           // 造窗时**直接开在目标地址上**，用它自带的那张标签，不再另建一张——否则那张
           // about:blank 会留在组外没人管（见 createUnfocusedFullscreenWindow 头注释）。
+          // 落点由 `mode` 显式决定，旧客户端仍可用 `background`（解析见 tab-mode.ts）。
+          // B1-T1：`agent-window` 暂时等价于后台标签；T2 换成真正的非聚焦窗口。
+          const mode = resolveNewTabMode(msg)
+          const foreground = mode === 'foreground'
           let tabId: number | null = null
           if ((await chrome.windows.getAll({})).length === 0) {
             // **铺满屏幕，不要钉死像素。** 这是用户自己的浏览器，窗口尺寸本来就随他变；给一个固定
@@ -1828,53 +1847,61 @@ async function dispatchInner(msg: Inbound, marks: HopMarks = {}, rt: BindingRunt
             // 注意这只在**一个窗口都没有**时才发生；用户自己开着窗口时我们用他那个，不碰尺寸。
             tabId = await createUnfocusedFullscreenWindow(msg.url)
           }
-          if (tabId == null) tabId = (await chrome.tabs.create({ url: msg.url, active: msg.background !== true })).id ?? null
+          if (tabId == null) tabId = (await chrome.tabs.create({ url: msg.url, active: foreground })).id ?? null
           if (tabId == null) throw new Error('failed to create harvest tab')
           // 出身=自建（供 close/reap 分流；不再是可操作判据）。只记本机绑定的——见 adoptOpenedTab。
           if (rt.id === LOCAL_BINDING) await withOwned((o) => o.add(tabId))
           // 入会话组：现在"可操作"的判据是组成员（inGroup），自建 tab 不入组会被自己的
           // ensureAttached 拒、且 list 看不到它。
-          // background 同时决定生命周期轴：后台档没人看着（probe，SW 醒来兜底回收），
+          // 落点同时决定生命周期轴：后台档没人看着（probe，SW 醒来兜底回收），
           // 前台档是给人看的（created，SW 醒来不动，只由 close 命令或用户亲手关）。
-          await addTabToGroup(tabId, msg.background === true ? 'probe' : 'created', rt)
+          await addTabToGroup(tabId, foreground ? 'created' : 'probe', rt)
           await ensureAttached(tabId, rt) // attach 先于 waitForNav（readyState 走 debugger 通道）
           await waitForNav(tabId, msg.waitUntil, undefined, msg.url) // 慢操作在 mutex 之外，不阻塞其他 tab
-          return { id: msg.id, result: { tabId } }
+          const windowId = (await chrome.tabs.get(tabId).catch(() => undefined))?.windowId
+          return { id: msg.id, result: { tabId, mode: foreground ? 'foreground' : 'background-tab', ...(windowId != null ? { windowId } : {}) } }
         }
         case 'openTab': {
-          // find-or-open：先在**所有**窗口里找同一个页面，找到就激活复用（并把它那扇窗抬到前台），
-          // 没有才建。查全体 tab 而不是会话组：用户自己早就开着的那一份也算数——"打开
-          // chrome://extensions" 的正解就是切过去，而不是再开一张一模一样的。
+          // find-or-open：先在**所有**窗口里找同一个页面，找到就复用；没有才建。查全体 tab 而不是
+          // 会话组：用户自己早就开着的那一份也算数——"打开 chrome://extensions" 的正解就是切过去。
+          //
+          // **默认后台**（B1）：命中的用户标签不激活、新建的标签 `active:false`、窗口不抬前台。
+          // 只有 `foreground:true`（或回滚开关 `background.open_tab=false`）才恢复旧的「切过去 +
+          // 抬窗口」。回执仍是 {tabId,title,url,created}，只多 mode / windowId。
           //
           // **刻意不 attach debugger、不注入脚本**——这是它和 newTab 唯一的分界，也正因如此
           // chrome://* 特权页开得了（newTab 会在 attach 一步炸 `Cannot access a chrome:// URL`）。
           // 但**新建的标签照样入会话组**：组是"这张标签是 Stream 开的"这件事的归属与可见边界
           // （用户拖出即撤销），不是"可不可被驱动"的判据。开出来却飘在组外，用户只能自己收拾。
-          // chrome:// 依旧驱动不了，那是 chrome:// 自身的限制——真去 attach 时它会诚实报错；
-          // 要动这类页得走原生窗口那一档（app:chrome.exe/<title>，回执里的 title 就是这座桥）。
+          const background = await getBackgroundSettings()
+          const mode = resolveOpenTabMode(msg, { defaultMode: 'background-tab', enabled: background.open_tab })
+          const foreground = mode === 'foreground'
           const all = await chrome.tabs.query({})
           const hit = all.find((t) => t.id != null && sameUrl(t.url ?? '', msg.url))
           if (hit?.id != null) {
             // 命中的是**用户自己的**标签：只切过去，不拽进会话组——把它编入组等于替他做了
             // "拖入 = 授权"那个动作。回执里的 created:false 就是这个分界。
-            await chrome.tabs.update(hit.id, { active: true })
-            if (hit.windowId != null) await chrome.windows.update(hit.windowId, { focused: true }).catch(() => undefined)
-            return { id: msg.id, result: await openReceipt(hit.id, false) }
+            if (foreground) {
+              await chrome.tabs.update(hit.id, { active: true })
+              if (hit.windowId != null) await chrome.windows.update(hit.windowId, { focused: true }).catch(() => undefined)
+            }
+            return { id: msg.id, result: await openReceipt(hit.id, false, mode, hit.windowId) }
           }
           // 一个窗口都没有是唤起 Chrome 的常态（host-agent 用 --no-startup-window 拉起），
           // 此时 tabs.create 会炸 "No current window"——先造一扇窗，且直接开在目标地址上
-          // （见 newTab 的长注释与 createUnfocusedFullscreenWindow 头注释）。
+          // （见 newTab 的长注释与 createUnfocusedFullscreenWindow 头注释）。它本来就是
+          // `focused:false`，后台档不再补一次 windows.update。
           let tabId: number | null = null
           if ((await chrome.windows.getAll({})).length === 0) tabId = await createUnfocusedFullscreenWindow(msg.url)
-          if (tabId == null) tabId = (await chrome.tabs.create({ url: msg.url, active: true })).id ?? null
+          if (tabId == null) tabId = (await chrome.tabs.create({ url: msg.url, active: foreground })).id ?? null
           if (tabId == null) throw new Error(`failed to open tab for ${msg.url}`)
           if (rt.id === LOCAL_BINDING) await withOwned((o) => o.add(tabId!)) // 出身=自建（close 时才 remove 得掉）
-          // 出身记 'created' 而不是 'probe'：这是开给人看的页面，SW 醒来不该把它回收掉。
+          // 出身记 'created' 而不是 'probe'：这是 Stream 开出来的页面，SW 醒来不该把它回收掉。
           await addTabToGroup(tabId, 'created', rt)
-          // 建完把窗抬前台：这条命令的语义就是"给用户打开一个页面看"，藏在后面等于没开。
           const win = (await chrome.tabs.get(tabId).catch(() => undefined))?.windowId
-          if (win != null) await chrome.windows.update(win, { focused: true }).catch(() => undefined)
-          return { id: msg.id, result: await openReceipt(tabId, true) }
+          // 只有显式前台才抬窗口：这条命令的默认已经不再"给用户打开一个页面看"。
+          if (foreground && win != null) await chrome.windows.update(win, { focused: true }).catch(() => undefined)
+          return { id: msg.id, result: await openReceipt(tabId, true, mode, win) }
         }
         case 'closeTab': {
           // 组内才可关（组外拒）；关法按出身分流——自建才 remove，用户拖入的只 detach+移出组。

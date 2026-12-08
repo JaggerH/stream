@@ -1,3 +1,27 @@
+import type { TabMode } from '@browser-relay/tab-mode.ts'
+
+/**
+ * B1 的回滚开关（设计稿 §7.2）。默认值就是 B1 的新行为；把它们逐个关掉要能回到 B1 之前。
+ *
+ * 存在 `chrome.storage.local` 的 `config` 里（与其它配置同一份），按浏览器 profile 生效——
+ * 这台 Chrome 的用户自己的偏好，不需要后端知道。
+ */
+export interface BackgroundSettings {
+  /** `false` = `openTab` 恢复前台（B1 之前的行为）。默认 `true`（后台）。 */
+  open_tab: boolean;
+  /** AI 交互 lane 的落点。默认 `agent-window`；`foreground` 恢复旧交互 lane。 */
+  agent_lane_placement: TabMode
+  /** `off` = 不建 Agent 窗口，退回后台标签 + beyond-viewport 截图。默认 `auto`。 */
+  agent_window: 'auto' | 'off'
+}
+
+export interface DebuggerSettings {
+  /** `false` = 常驻 attach（B1 之前的行为）。默认 `true`。 */
+  soft_detach: boolean;
+  /** 空闲多久后软断开。缺省 = 60–75s 随机（见 driver.ts）。调大可排查重连相关问题。 */
+  idle_ms?: number
+}
+
 export interface Config {
   /** The Stream instance base URL (also used for radar subscribe). The only required setting. */
   baseUrl: string
@@ -13,9 +37,47 @@ export interface Config {
    *  （曾经还有一个 `syncIntervalMinutes`——周期同步撤掉之后它没有消费方了，一并删掉。
    *  别加回来：按时间猜的代价就是 cookie 轮换后干等一整个周期。） */
   autoSync: boolean
+  /** B1 后台落点开关（§7.2）。缺席 = 全部取新默认。 */
+  background?: Partial<BackgroundSettings>
+  /** B1 SoftDetach 开关（§7.2）。缺席 = 全部取新默认。 */
+  debugger?: Partial<DebuggerSettings>
+  /** 焦点仿真总开关（§7.2）。`false` = 不向页面撒「被聚焦」这个谎（B1 之前只有 launcher 发）。 */
+  focus_emulation?: boolean;
 }
 
 const DEFAULTS: Config = { baseUrl: '', domains: [], autoSync: true }
+
+/** §7.2 的默认值，集中一处，测试与实现读同一份。 */
+export const BACKGROUND_DEFAULTS: BackgroundSettings = {
+  open_tab: true,
+  agent_lane_placement: 'agent-window',
+  agent_window: 'auto',
+}
+export const DEBUGGER_DEFAULTS: Required<Pick<DebuggerSettings, 'soft_detach'>> = { soft_detach: true }
+
+/** 读这条 profile 的后台落点设置（缺席字段取默认）。 */
+export async function getBackgroundSettings(): Promise<BackgroundSettings> {
+  const cfg = await getConfig()
+  return {
+    open_tab: cfg.background?.open_tab !== false,
+    agent_lane_placement: cfg.background?.agent_lane_placement ?? BACKGROUND_DEFAULTS.agent_lane_placement,
+    agent_window: cfg.background?.agent_window === 'off' ? 'off' : 'auto',
+  }
+}
+
+/** 读这条 profile 的 debugger 设置（缺席字段取默认）。 */
+export async function getDebuggerSettings(): Promise<DebuggerSettings> {
+  const cfg = await getConfig()
+  return {
+    soft_detach: cfg.debugger?.soft_detach !== false,
+    ...(typeof cfg.debugger?.idle_ms === 'number' && cfg.debugger.idle_ms > 0 ? { idle_ms: cfg.debugger.idle_ms } : {}),
+  }
+}
+
+/** 焦点仿真开关（默认开）。 */
+export async function focusEmulationEnabled(): Promise<boolean> {
+  return (await getConfig()).focus_emulation !== false
+}
 
 /** Normalize free-typed domain input into a bare host: lowercase, drop scheme/path/leading dots. Empty → ''. */
 export function parseDomainInput(raw: string): string {

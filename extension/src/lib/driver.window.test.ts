@@ -6,7 +6,7 @@ import { describe, it, expect, vi } from 'vitest'
 // 没有出身、reconcileOnWake 也不认领它，只能靠用户自己动手关。
 
 function makeChrome() {
-  const calls = { windowUrls: [] as string[], createdTabs: [] as string[], grouped: [] as number[][] }
+  const calls = { windowUrls: [] as string[], windowOpts: [] as Array<Record<string, unknown>>, createdTabs: [] as string[], grouped: [] as number[][] }
   const local: Record<string, unknown> = {}
   let windows: number[] = []
   return {
@@ -25,10 +25,11 @@ function makeChrome() {
       },
       windows: {
         getAll: vi.fn(async () => windows.map((id) => ({ id }))),
-        create: vi.fn(async ({ url }: { url: string }) => {
-          calls.windowUrls.push(url)
+        create: vi.fn(async (opts: { url: string }) => {
+          calls.windowUrls.push(opts.url)
+          calls.windowOpts.push(opts)
           windows = [1]
-          return { id: 1, tabs: [{ id: 7, url, windowId: 1, title: '' }] }
+          return { id: 1, tabs: [{ id: 7, url: opts.url, windowId: 1, title: '' }] }
         }),
         update: vi.fn(async () => ({})),
       },
@@ -84,6 +85,9 @@ describe('零窗口时造窗（newTab）', () => {
     const res = await dispatch({ id: 1, op: 'newTab', url: 'https://real.test/', waitUntil: 'load' })
     expect(res.error).toBeUndefined()
     expect(calls.windowUrls).toEqual(['https://real.test/']) // 窗口直接开在目标地址上
+    // 造出来的窗不聚焦（B1：造窗从不抢前台），且用的是它自带的初始标签。
+    expect(calls.windowOpts[0]?.focused).toBe(false)
+    expect((res.result as { mode?: string }).mode).toBeDefined()
     expect(chrome.tabs.create).not.toHaveBeenCalled()
     expect((res.result as { tabId: number }).tabId).toBe(7)
     expect(calls.grouped).toEqual([[7]]) // 且它进了会话组

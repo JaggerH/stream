@@ -20,6 +20,7 @@ import { parseExtHandshake, type ExtHandshake } from './handshake.ts'
 import type { DebugEntry } from '../../src/debug.ts'
 import type { EventInput } from '../../src/events/store.ts'
 import { RELAY_PROTOCOL } from './wire.ts'
+import type { TabMode } from './tab-mode.ts'
 
 /** WS 子协议名。客户端 offer [EXT_RELAY_PROTOCOL, token]，服务端只回选协议名 —— token 不回显。
  *  值来自 shared/browser-relay/wire.ts（两侧唯一真相源）。 */
@@ -435,10 +436,11 @@ export class ExtRelay {
     return pick()
   }
 
-  newTab(url: string, waitUntil?: string, background?: boolean): Promise<number> {
-    // background=true → the extension opens a lightweight background tab (passive
-    // fetch/eval); false/undefined → a dedicated window (interactive render/scroll).
-    return this.send('newTab', { op: 'newTab', url, waitUntil, background }).then(
+  newTab(url: string, waitUntil?: string, background?: boolean, mode?: TabMode): Promise<number> {
+    // `mode` is the explicit landing (foreground / agent-window / background-tab). `background`
+    // is the legacy flag: without `mode`, true → a background tab, false/absent → foreground.
+    // See tab-mode.ts for the one mapping both transports share.
+    return this.send('newTab', { op: 'newTab', url, waitUntil, background, mode }).then(
       (r) => (r as { tabId: number }).tabId,
     )
   }
@@ -454,12 +456,32 @@ export class ExtRelay {
    * titled "<tab title> - Google Chrome", so `app:chrome.exe/<title>` addresses the very page
    * this returned.
    */
-  openTab(url: string): Promise<{ tabId: number; title: string; url: string; created: boolean }> {
-    return this.send('openTab', { op: 'openTab', url }) as Promise<{
+  /**
+   * Open a page for the user — find-or-open, and nothing else: no debugger attached, no script
+   * injected, so `chrome://*` privileged pages open fine (the newTab path dies attaching to them
+   * *after* the tab already exists, leaving an orphan window behind).
+   *
+   * **B1: background by default.** A hit is returned without activating it; a created tab is
+   * `active:false` and its window is not raised. Pass `foreground:true` (the user asked to see
+   * it: manual login / takeover) to restore the old "switch to it and raise the window" path.
+   * A tab this CREATES joins the session tab group like every other tab the extension opens —
+   * group membership means "Stream opened this", not "this can be driven". A tab that was
+   * already open (`created:false`) is the user's own and is never pulled in.
+   * The receipt's `title` is the bridge to the native-window address space: a Chrome window is
+   * titled "<tab title> - Google Chrome", so `app:chrome.exe/<title>` addresses the very page
+   * this returned. Receipts gained `mode` / `windowId`; existing fields are unchanged.
+   */
+  openTab(
+    url: string,
+    opts: { foreground?: boolean; } = {},
+  ): Promise<{ tabId: number; title: string; url: string; created: boolean; mode?: TabMode; windowId?: number }> {
+    return this.send('openTab', { op: 'openTab', url, ...(opts.foreground === true ? { foreground: true } : {}) }) as Promise<{
       tabId: number
       title: string
       url: string
       created: boolean
+      mode?: TabMode
+      windowId?: number
     }>
   }
 
