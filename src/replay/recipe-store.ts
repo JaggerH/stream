@@ -343,6 +343,12 @@ function validate(sourceId: string, obj: unknown): Recipe {
         !['unattended', 'interactive'].includes(r.session.visibility)
       ) throw new Error(`recipe "${sourceId}": canonical browser recipe requires a valid session`)
       validateSessionKeys(sourceId, r.session as Record<string, unknown>)
+      if (
+        'placement' in r.session &&
+        !['foreground', 'agent-window', 'background-tab'].includes(String((r.session as Record<string, unknown>).placement))
+      ) {
+        throw new Error(`recipe "${sourceId}": session.placement must be "foreground" | "agent-window" | "background-tab"`)
+      }
       if ('keepAlive' in r.session && (typeof r.session.keepAlive !== 'boolean' || r.session.lifecycle !== 'persistent')) {
         throw new Error(`recipe "${sourceId}": session.keepAlive 只能是布尔值，且只对 lifecycle:"persistent" 有意义`)
       }
@@ -837,7 +843,7 @@ function validateMappingField(sourceId: string, field: string, spec: unknown, de
  * accepting it as a no-op — do NOT delete it from this set to "match the type", or every such
  * recipe fails to load with "unknown session key".
  */
-const SESSION_KEYS = new Set(['facility', 'laneKey', 'lifecycle', 'visibility', 'transport', 'keepAlive'])
+const SESSION_KEYS = new Set(['facility', 'laneKey', 'lifecycle', 'visibility', 'placement', 'transport', 'keepAlive'])
 
 /**
  * Reject unknown keys in `session` — same rule as the removed camouflage fields below: accepting

@@ -8,7 +8,7 @@ function fakeRelay(overrides: Partial<ExtRelayLike> = {}) {
   }
   let nextTab = 10
   const relay: ExtRelayLike = {
-    async newTab(url, waitUntil, background) { calls.newTab.push([url, waitUntil, background]); return nextTab++ },
+    async newTab(url, waitUntil, background, mode) { calls.newTab.push([url, waitUntil, background, mode]); return nextTab++ },
     async closeTab(tabId) { calls.closeTab.push([tabId]) },
     async sendCommand(tabId, method, params) {
       calls.sendCommand.push([tabId, method, params])
@@ -31,14 +31,26 @@ describe('makeExtensionLauncher', () => {
     const { relay, calls } = fakeRelay()
     const launcher = makeExtensionLauncher(relay)
     await launcher.launch('https://entry.test', 'load')
-    // 3rd arg = background: no opts → passive → background tab (true), never a window
-    expect(calls.newTab).toEqual([['https://entry.test', 'load', true]])
+    // no opts → passive → background tab; the explicit mode is the contract (B1).
+    expect(calls.newTab).toEqual([['https://entry.test', 'load', true, 'background-tab']])
   })
 
-  it('launch with interactive opens a managed WINDOW (background=false) for scroll/render/input', async () => {
+  it('launch with interactive defaults to the unfocused AGENT WINDOW (not the user foreground)', async () => {
     const { relay, calls } = fakeRelay()
     await makeExtensionLauncher(relay).launch('https://entry.test', 'load', { interactive: true })
-    expect(calls.newTab).toEqual([['https://entry.test', 'load', false]])
+    expect(calls.newTab).toEqual([['https://entry.test', 'load', false, 'agent-window']])
+  })
+
+  it('an explicit placement wins: foreground / background-tab / agent-window', async () => {
+    const a = fakeRelay()
+    await makeExtensionLauncher(a.relay).launch('https://entry.test', 'load', { interactive: true, placement: 'foreground' })
+    expect(a.calls.newTab).toEqual([['https://entry.test', 'load', false, 'foreground']])
+    const b = fakeRelay()
+    await makeExtensionLauncher(b.relay).launch('https://entry.test', 'load', { interactive: true, placement: 'background-tab' })
+    expect(b.calls.newTab).toEqual([['https://entry.test', 'load', true, 'background-tab']])
+    const c = fakeRelay()
+    await makeExtensionLauncher(c.relay).launch('https://entry.test', 'load', { interactive: true, placement: 'agent-window' })
+    expect(c.calls.newTab).toEqual([['https://entry.test', 'load', false, 'agent-window']])
   })
 
   // 隐藏 tab 的可信输入在等一帧，而浏览器不给看不见的 tab 画 —— 实测每次点击 39.8–41.6s，

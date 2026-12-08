@@ -377,16 +377,24 @@ function mayRemove(origin: TabOrigin): boolean {
 // **不再写回**——下一次 persistGroup 之后它就从存储里消失了。
 type GroupState = {
   groupId: number | null
+  /** Agent Window 里那一个 Stream 组（至多一扇 Agent Window，所以至多一个）。 */
+  agentGroupId: number | null
   popups: Set<number>
   members: Map<number, TabOrigin>
   legacyGroups?: number[]
 }
 /** windowGroups 是旧版字段：只读（升级后的第一次醒来要靠它认出旧组），不写。 */
-type GroupSnapshot = { groupId: number | null; windowGroups?: number[]; popups?: number[]; members: [number, TabOrigin][] }
+type GroupSnapshot = {
+  groupId: number | null
+  agentGroupId?: number | null
+  windowGroups?: number[]
+  popups?: number[]
+  members: [number, TabOrigin][]
+}
 
-/** 这个 groupId 是不是我们的组。 */
+/** 这个 groupId 是不是我们的组（主组或 Agent Window 的组）。 */
 function isOurGroup(g: GroupState, gid: number | undefined): boolean {
-  return gid != null && gid !== -1 && gid === g.groupId
+  return gid != null && gid !== -1 && (gid === g.groupId || gid === g.agentGroupId)
 }
 
 // 组状态与它的串行队列、水合闸按绑定各一份，住在 BindingRuntime 上（理由见那边的注释）。
@@ -399,6 +407,7 @@ async function hydrateGroup(rt: BindingRuntime = runtime()): Promise<GroupState>
       const snap = s[rt.groupKey] as GroupSnapshot | undefined
       rt.groupMem = {
         groupId: snap?.groupId ?? null,
+        agentGroupId: snap?.agentGroupId ?? null,
         popups: new Set(snap?.popups ?? []),
         members: new Map(snap?.members ?? []),
         ...(snap?.windowGroups?.length ? { legacyGroups: snap.windowGroups } : {}),
@@ -411,6 +420,7 @@ async function hydrateGroup(rt: BindingRuntime = runtime()): Promise<GroupState>
 async function persistGroup(g: GroupState, rt: BindingRuntime = runtime()): Promise<void> {
   const snap: GroupSnapshot = {
     groupId: g.groupId,
+    ...(g.agentGroupId != null ? { agentGroupId: g.agentGroupId } : {}),
     ...(g.popups.size ? { popups: [...g.popups] } : {}),
     members: [...g.members],
   }
@@ -699,13 +709,25 @@ async function nameGroup(groupId: number, title = GROUP_TITLE): Promise<void> {
  * 返回第一个匹配组的 id + 它当前的 tab ids；无匹配 / 无 tabGroups 权限 → null。
  * 多个同名组（历史残留）只取第一个——醒来时 mergeMainGroups 已先把它们并成一个。
  */
-async function findExistingGroup(rt: BindingRuntime = runtime()): Promise<{ groupId: number; tabIds: number[] } | null> {
+async function findExistingGroup(
+  rt: BindingRuntime = runtime(),
+  opts: { windowId?: number; excludeWindowId?: number | null } = {},
+): Promise<{ groupId: number; tabIds: number[]; windowId?: number } | null> {
   try {
     const groups = await chrome.tabGroups.query({ title: rt.groupTitle })
-    if (!groups.length) return null
-    const groupId = groups[0].id
+    const hit = groups.find((g) => {
+      if (opts.windowId != null && g.windowId !== opts.windowId) return false
+      if (opts.excludeWindowId != null && g.windowId === opts.excludeWindowId) return false
+      return true
+    })
+    if (!hit) return null
+    const groupId = hit.id
     const tabs = await chrome.tabs.query({ groupId })
-    return { groupId, tabIds: tabs.map((t) => t.id).filter((id): id is number => id != null) }
+    return {
+      groupId,
+      tabIds: tabs.map((t) => t.id).filter((id): id is number => id != null),
+      ...(hit.windowId != null ? { windowId: hit.windowId } : {}),
+    }
   } catch {
     return null
   }
@@ -724,7 +746,19 @@ export async function addTabToGroup(tabId: number, origin: TabOrigin, rt: Bindin
   await noteRoster(tabId, origin, rt)
   return inGroupQueue(rt, async () => {
     const g = await hydrateGroup(rt)
-    const groupId = await groupIntoMain(g, tabId, rt)
+    // Agent Window 里的标签进**那扇窗自己的** Stream 组：组不能跨窗，而把 Agent 标签挪回
+    // 用户的主组窗等于把 Agent 的工作台摊到用户眼前（正是 B1 要去掉的那件事）。
+    const agentWin = await agentWindowId(rt)
+    let tabWindow: number | undefined
+    try {
+      tabWindow = (await chrome.tabs.get(tabId)).windowId
+    } catch {
+      tabWindow = undefined
+    }
+    const inAgentWindow = agentWin != null && tabWindow === agentWin
+    const groupId = inAgentWindow
+      ? await groupIntoAgent(g, tabId, rt, agentWin)
+      : await groupIntoMain(g, tabId, rt)
     g.members.set(tabId, origin)
     await persistGroup(g, rt)
     return groupId
@@ -750,8 +784,9 @@ async function groupIntoMain(g: GroupState, tabId: number, rt: BindingRuntime): 
   // g.groupId=null（浏览器重启作废了账本、或从未建组）但浏览器里旧 "Stream" 组可能还在。
   // 先认领它（绑 id + 把它现有的 tab 当 adopted 收回账本），别无视后另建 —— 否则每次都攒一个
   // 新组、旧组的 tab 全孤儿化。恢复的 tab 认不出原始出身，一律 adopted（红线:绝不 remove）。
+  // **Agent Window 里那个同名组不算主组**：它有自己的账本字段（agentGroupId）。
   if (g.groupId == null) {
-    const existing = await findExistingGroup(rt)
+    const existing = await findExistingGroup(rt, { excludeWindowId: await agentWindowId(rt) })
     if (existing) {
       g.groupId = existing.groupId
       for (const t of existing.tabIds) if (!g.members.has(t)) g.members.set(t, 'adopted')
@@ -785,6 +820,41 @@ async function groupIntoMain(g: GroupState, tabId: number, rt: BindingRuntime): 
   return groupId
 }
 
+/**
+ * 把一张 Agent Window 里的标签放进**那扇窗自己的** Stream 组。组不能跨窗，所以这里必须带
+ * `createProperties.windowId` 建组；`g.agentGroupId` 只在它仍待在 Agent Window 里时才算数
+ * （用户可能把整个组解散、或把 Agent 窗关了）。
+ */
+async function groupIntoAgent(g: GroupState, tabId: number, rt: BindingRuntime, agentWindow: number): Promise<number> {
+  if (g.agentGroupId == null || (await groupWindowOf(g.agentGroupId)) !== agentWindow) {
+    const existing = await findExistingGroup(rt, { windowId: agentWindow })
+    if (existing) {
+      g.agentGroupId = existing.groupId
+      for (const t of existing.tabIds) if (!g.members.has(t)) g.members.set(t, 'adopted')
+    } else {
+      g.agentGroupId = null
+    }
+  }
+  let groupId: number
+  let created = g.agentGroupId == null
+  try {
+    groupId = await chrome.tabs.group(
+      g.agentGroupId != null
+        ? { groupId: g.agentGroupId, tabIds: [tabId] }
+        : { tabIds: [tabId], createProperties: { windowId: agentWindow } },
+    )
+  } catch (e) {
+    // 陈旧 id（组被解散 / 窗被关后重建）→ 在这扇 Agent Window 里重开一个组。
+    if (g.agentGroupId != null) {
+      groupId = await chrome.tabs.group({ tabIds: [tabId], createProperties: { windowId: agentWindow } })
+      created = true
+    } else throw e
+  }
+  if (created) await nameGroup(groupId, rt.groupTitle)
+  g.agentGroupId = groupId
+  return groupId
+}
+
 /** 主组此刻在哪扇窗（主组不在了 → undefined）。组只能待在一扇窗里，问它任意一张标签就够。 */
 async function mainGroupWindow(g: GroupState): Promise<number | undefined> {
   return g.groupId == null ? undefined : groupWindowOf(g.groupId)
@@ -804,11 +874,16 @@ async function groupWindowOf(gid: number): Promise<number | undefined> {
  */
 async function moveToMainWindow(g: GroupState, tabId: number, fromWindowId: number | undefined): Promise<void> {
   const target = await mainGroupWindow(g)
+  await moveToWindow(target, tabId, fromWindowId)
+}
+
+/** 把一张标签挪进指定窗口（挪不了就留在原地）。 */
+async function moveToWindow(target: number | undefined, tabId: number, fromWindowId: number | undefined): Promise<void> {
   if (target == null || target === fromWindowId) return
   try {
     await chrome.tabs.move(tabId, { windowId: target, index: -1 })
   } catch {
-    /* 挪不了 → 留在原地，见上 */
+    /* 挪不了 → 留在原地，见 moveToMainWindow */
   }
 }
 
@@ -876,6 +951,9 @@ export async function releaseProfile(rt: BindingRuntime = runtime()): Promise<{ 
     const w = await chrome.windows.create({ focused: false, url: 'about:blank' }).catch(() => undefined)
     if (w?.id != null) await chrome.windows.remove(w.id).catch(() => {})
   }
+  // Agent Window 若在这次收尾里被关掉了，忘掉它（下次要用时重建）。
+  const agentWin = await agentWindowId(rt)
+  if (agentWin != null && !(await windowAlive(agentWin))) await setAgentWindowId(rt, null)
   return { closedTabs, userWindows, unloading: userWindows === 0 }
 }
 
@@ -1115,8 +1193,16 @@ async function adoptOpenedTab(tab: chrome.tabs.Tab): Promise<void> {
     } else if (isOurGroup(g, tab.groupId)) {
       // Chrome 自己已经把它放进开启者的组了（从组内标签开出的链接常这样）——只补账。
     } else {
-      await moveToMainWindow(g, tabId, bornInWindow)
-      await groupIntoMain(g, tabId, owner)
+      // 开启者在 Agent Window 里 → 新标签也进那扇窗、进窗内的 Agent 组，绝不挪回用户主组窗。
+      const agentWin = await agentWindowId(owner)
+      const openerWindow = (await chrome.tabs.get(openerTabId).catch(() => undefined))?.windowId
+      if (agentWin != null && openerWindow === agentWin) {
+        await moveToWindow(agentWin, tabId, bornInWindow)
+        await groupIntoAgent(g, tabId, owner, agentWin)
+      } else {
+        await moveToMainWindow(g, tabId, bornInWindow)
+        await groupIntoMain(g, tabId, owner)
+      }
       // 挪走之后它出生的那扇窗若空了，那扇窗就是随这张标签开出来的
       await closeWindowIfEmpty(bornInWindow)
     }
@@ -1155,7 +1241,11 @@ chrome.tabs.onCreated?.addListener?.((tab) => void onTabCreated(tab))
 async function mergeMainGroups(g: GroupState, rt: BindingRuntime): Promise<void> {
   let found: number[]
   try {
-    found = (await chrome.tabGroups.query({ title: rt.groupTitle })).map((x) => x.id)
+    const agentWin = await agentWindowId(rt)
+    // Agent Window 里的那个同名组不是主组——它有 agentGroupId 自己管，别并进用户窗口。
+    found = (await chrome.tabGroups.query({ title: rt.groupTitle }))
+      .filter((x) => agentWin == null || x.windowId !== agentWin)
+      .map((x) => x.id)
   } catch {
     return // 没有 tabGroups 权限 —— 认不出同名组，什么都不做
   }
@@ -1252,12 +1342,29 @@ export async function reconcileOnWake(rt: BindingRuntime = runtime()): Promise<v
     await mergeMainGroups(g, rt)
     await absorbLegacyGroups(g, rt)
   })
-  if (g.groupId != null) {
-    const live = new Set(
-      (await chrome.tabs.query({ groupId: g.groupId }).catch(() => []))
-        .map((t: { id?: number }) => t.id)
-        .filter((id): id is number => id != null),
-    )
+  // Agent Window：账本里的 id 还活着就继续用；窗口被用户关了 → 它的组与成员由下面的
+  // 「账本有、浏览器无」分支清掉（dropMember 只 detach + 忘掉，绝不 remove）。
+  const agentWin = await agentWindowId(rt)
+  if (agentWin != null && g.agentGroupId == null) {
+    const existingAgent = await findExistingGroup(rt, { windowId: agentWin })
+    if (existingAgent) {
+      g.agentGroupId = existingAgent.groupId
+      for (const t of existingAgent.tabIds) if (!g.members.has(t)) g.members.set(t, 'adopted')
+      await persistGroup(g, rt)
+    }
+  }
+  if (agentWin == null && g.agentGroupId != null) {
+    g.agentGroupId = null
+    await persistGroup(g, rt)
+  }
+  if (g.groupId != null || g.agentGroupId != null) {
+    const live = new Set<number>()
+    for (const gid of [g.groupId, g.agentGroupId]) {
+      if (gid == null) continue
+      for (const t of await chrome.tabs.query({ groupId: gid }).catch(() => [])) {
+        if (t.id != null) live.add(t.id)
+      }
+    }
     const inMain = new Set(live)
     // popup 窗里的在册标签不在任何组里——还活着（且窗口仍是 popup）就算 live，否则按撤销处理。
     for (const id of g.popups) {
@@ -1487,18 +1594,112 @@ async function waitForNav(tabId: number, waitUntil = 'domcontentloaded', timeout
  * 取不到显示器信息就降级成不带 bounds 的 create —— 尺寸是 Chrome 默认值（偏窄），
  * 但窗口造得出来，采集不至于整条挂掉。
  */
-async function createUnfocusedFullscreenWindow(url: string): Promise<number | null> {
-  let bounds: { left: number; top: number; width: number; height: number } | undefined
+async function unfocusedWindowBounds(): Promise<{ left: number; top: number; width: number; height: number } | undefined> {
   try {
     const displays = await chrome.system.display.getInfo()
     const primary = displays.find((d) => d.isPrimary) ?? displays[0]
     const area = primary?.workArea
-    if (area) bounds = { left: area.left, top: area.top, width: area.width, height: area.height }
+    if (area) return { left: area.left, top: area.top, width: area.width, height: area.height }
   } catch {
     /* 没有 system.display 权限 / 取不到显示器 —— 降级为默认尺寸窗口 */
   }
+  return undefined
+}
+
+async function createUnfocusedFullscreenWindow(url: string): Promise<number | null> {
+  const bounds = await unfocusedWindowBounds()
   const win = await chrome.windows.create({ focused: false, url, ...bounds }).catch(() => undefined)
   return win?.tabs?.[0]?.id ?? null
+}
+
+// ── 非聚焦 Agent 窗口（B1-T2）─────────────────────────────────────────────────
+// 需要真帧（截图/settle/视觉兜底）的交互标签落在**一扇独立的、focused:false 的普通窗口**里：
+// 窗口里的活动标签照常满帧、可信输入照常落地，但窗口不抢 OS 焦点、不改用户窗口的活动标签。
+// 每个绑定至多一扇；windowId 存 chrome.storage.session（SW 回收后还在，浏览器重启自然失效）。
+const AGENT_WINDOW_KEY = 'agentWindow'
+const agentWindowMem = new Map<string, number | null>()
+
+async function windowAlive(windowId: number): Promise<boolean> {
+  try {
+    if (typeof chrome.windows.get === 'function') {
+      const w = await chrome.windows.get(windowId)
+      return w?.id === windowId
+    }
+    const all = await chrome.windows.getAll({})
+    return all.some((w) => w.id === windowId)
+  } catch {
+    return false
+  }
+}
+
+/** 这条绑定的 Agent Window（没有/已被用户关掉 → null）。 */
+async function agentWindowId(rt: BindingRuntime = runtime()): Promise<number | null> {
+  const cached = agentWindowMem.get(rt.id)
+  if (cached != null) {
+    // 用户随时可能把窗口关掉；内存里的 id 必须每次都验活，不能只信缓存。
+    if (await windowAlive(cached)) return cached
+    agentWindowMem.set(rt.id, null)
+    await chrome.storage.session.set({ [storageKey(AGENT_WINDOW_KEY, rt.id)]: null }).catch(() => {})
+    return null
+  }
+  if (agentWindowMem.has(rt.id)) return null
+  const key = storageKey(AGENT_WINDOW_KEY, rt.id)
+  let stored: number | null = null
+  try {
+    const s = await chrome.storage.session.get(key)
+    if (typeof s[key] === 'number') stored = s[key] as number
+  } catch {
+    /* 没有 storage.session —— 当作没有窗口 */
+  }
+  if (stored != null && !(await windowAlive(stored))) {
+    agentWindowMem.set(rt.id, null)
+    await chrome.storage.session.set({ [key]: null }).catch(() => {})
+    return null
+  }
+  agentWindowMem.set(rt.id, stored)
+  return stored
+}
+
+async function setAgentWindowId(rt: BindingRuntime, windowId: number | null): Promise<void> {
+  agentWindowMem.set(rt.id, windowId)
+  const key = storageKey(AGENT_WINDOW_KEY, rt.id)
+  await chrome.storage.session.set({ [key]: windowId }).catch(() => {})
+  if (windowId == null) rt.groupMem && (rt.groupMem.agentGroupId = null)
+}
+
+/**
+ * 把一张标签放进 Agent Window：
+ *  - 窗口还在 → `tabs.create({windowId, active:true})`（active 只影响窗内，不碰用户的窗口/焦点）；
+ *  - 没有/被用户关了 → `windows.create({focused:false, url, ...workArea})`，用它自带的初始标签。
+ * 造窗失败 → null，调用方退回后台标签（**绝不静默改前台**）。
+ */
+async function placeInAgentWindow(
+  url: string,
+  rt: BindingRuntime = runtime(),
+): Promise<{ windowId: number; tabId: number; createdWindow: boolean; } | null> {
+  const existing = await agentWindowId(rt)
+  if (existing != null) {
+    try {
+      const tab = await chrome.tabs.create({ windowId: existing, url, active: true })
+      if (tab.id != null) return { windowId: existing, tabId: tab.id, createdWindow: false }
+    } catch {
+      /* 窗口在两次命令之间被用户关掉了 —— 下面重建 */
+    }
+    await setAgentWindowId(rt, null)
+  }
+  const bounds = await unfocusedWindowBounds()
+  const win = await chrome.windows.create({ focused: false, url, ...bounds }).catch(() => undefined)
+  if (win?.id == null) return null
+  let tabId = win.tabs?.[0]?.id ?? null
+  if (tabId == null) {
+    tabId = (await chrome.tabs.create({ windowId: win.id, url, active: true }).catch(() => undefined))?.id ?? null
+  }
+  if (tabId == null) {
+    await chrome.windows.remove(win.id).catch(() => {})
+    return null
+  }
+  await setAgentWindowId(rt, win.id)
+  return { windowId: win.id, tabId, createdWindow: true }
 }
 
 /**
@@ -1835,11 +2036,25 @@ async function dispatchInner(msg: Inbound, marks: HopMarks = {}, rt: BindingRunt
           // 造窗时**直接开在目标地址上**，用它自带的那张标签，不再另建一张——否则那张
           // about:blank 会留在组外没人管（见 createUnfocusedFullscreenWindow 头注释）。
           // 落点由 `mode` 显式决定，旧客户端仍可用 `background`（解析见 tab-mode.ts）。
-          // B1-T1：`agent-window` 暂时等价于后台标签；T2 换成真正的非聚焦窗口。
-          const mode = resolveNewTabMode(msg)
-          const foreground = mode === 'foreground'
+          // B1-T2：`agent-window` = 非聚焦 Agent 窗口（出帧、不抢焦点）；`background-tab` = 后台标签。
+          const requested = resolveNewTabMode(msg)
+          const background = await getBackgroundSettings()
+          let effective: TabMode = requested
+          if (requested === 'agent-window' && background.agent_window === 'off') effective = 'background-tab'
           let tabId: number | null = null
-          if ((await chrome.windows.getAll({})).length === 0) {
+          let placedWindow: number | null = null
+          if (effective === 'agent-window') {
+            const placed = await placeInAgentWindow(msg.url, rt)
+            if (placed) {
+              tabId = placed.tabId
+              placedWindow = placed.windowId
+            } else {
+              // 造不出非聚焦窗口 → 退回后台标签（**绝不静默变成前台**）。回执照实说。
+              effective = 'background-tab'
+            }
+          }
+          const foreground = effective === 'foreground'
+          if (tabId == null && (await chrome.windows.getAll({})).length === 0) {
             // **铺满屏幕，不要钉死像素。** 这是用户自己的浏览器，窗口尺寸本来就随他变；给一个固定
             // 尺寸既不像真实窗口，也未必装得下 feed（Chrome 的默认值实测是竖长条约 1384×1856，
             // xhs 只排得下 2 列，同样滚动距离拿到的卡片少一半）。跟着屏幕走最省心也最像人。
@@ -1854,12 +2069,12 @@ async function dispatchInner(msg: Inbound, marks: HopMarks = {}, rt: BindingRunt
           // 入会话组：现在"可操作"的判据是组成员（inGroup），自建 tab 不入组会被自己的
           // ensureAttached 拒、且 list 看不到它。
           // 落点同时决定生命周期轴：后台档没人看着（probe，SW 醒来兜底回收），
-          // 前台档是给人看的（created，SW 醒来不动，只由 close 命令或用户亲手关）。
-          await addTabToGroup(tabId, foreground ? 'created' : 'probe', rt)
+          // 前台/Agent 窗口是给人看的（created，SW 醒来不动，只由 close 命令或用户亲手关）。
+          await addTabToGroup(tabId, effective === 'background-tab' ? 'probe' : 'created', rt)
           await ensureAttached(tabId, rt) // attach 先于 waitForNav（readyState 走 debugger 通道）
           await waitForNav(tabId, msg.waitUntil, undefined, msg.url) // 慢操作在 mutex 之外，不阻塞其他 tab
-          const windowId = (await chrome.tabs.get(tabId).catch(() => undefined))?.windowId
-          return { id: msg.id, result: { tabId, mode: foreground ? 'foreground' : 'background-tab', ...(windowId != null ? { windowId } : {}) } }
+          const windowId = placedWindow ?? (await chrome.tabs.get(tabId).catch(() => undefined))?.windowId
+          return { id: msg.id, result: { tabId, mode: effective, ...(windowId != null ? { windowId } : {}) } }
         }
         case 'openTab': {
           // find-or-open：先在**所有**窗口里找同一个页面，找到就复用；没有才建。查全体 tab 而不是
@@ -1874,33 +2089,47 @@ async function dispatchInner(msg: Inbound, marks: HopMarks = {}, rt: BindingRunt
           // 但**新建的标签照样入会话组**：组是"这张标签是 Stream 开的"这件事的归属与可见边界
           // （用户拖出即撤销），不是"可不可被驱动"的判据。开出来却飘在组外，用户只能自己收拾。
           const background = await getBackgroundSettings()
-          const mode = resolveOpenTabMode(msg, { defaultMode: 'background-tab', enabled: background.open_tab })
+          let mode = resolveOpenTabMode(msg, {
+            defaultMode: background.agent_window === 'off' ? 'background-tab' : 'agent-window',
+            enabled: background.open_tab,
+          })
           const foreground = mode === 'foreground'
           const all = await chrome.tabs.query({})
           const hit = all.find((t) => t.id != null && sameUrl(t.url ?? '', msg.url))
           if (hit?.id != null) {
             // 命中的是**用户自己的**标签：只切过去，不拽进会话组——把它编入组等于替他做了
             // "拖入 = 授权"那个动作。回执里的 created:false 就是这个分界。
+            // 后台默认连切都不切；回执的 mode 说「没搬动它」（它留在原处）。
             if (foreground) {
               await chrome.tabs.update(hit.id, { active: true })
               if (hit.windowId != null) await chrome.windows.update(hit.windowId, { focused: true }).catch(() => undefined)
             }
-            return { id: msg.id, result: await openReceipt(hit.id, false, mode, hit.windowId) }
+            return { id: msg.id, result: await openReceipt(hit.id, false, foreground ? 'foreground' : 'background-tab', hit.windowId) }
           }
           // 一个窗口都没有是唤起 Chrome 的常态（host-agent 用 --no-startup-window 拉起），
           // 此时 tabs.create 会炸 "No current window"——先造一扇窗，且直接开在目标地址上
           // （见 newTab 的长注释与 createUnfocusedFullscreenWindow 头注释）。它本来就是
           // `focused:false`，后台档不再补一次 windows.update。
           let tabId: number | null = null
-          if ((await chrome.windows.getAll({})).length === 0) tabId = await createUnfocusedFullscreenWindow(msg.url)
-          if (tabId == null) tabId = (await chrome.tabs.create({ url: msg.url, active: foreground })).id ?? null
+          let placedWindow: number | null = null
+          if (mode === 'agent-window') {
+            const placed = await placeInAgentWindow(msg.url, rt)
+            if (placed) {
+              tabId = placed.tabId
+              placedWindow = placed.windowId
+            } else {
+              mode = 'background-tab'
+            }
+          }
+          if (tabId == null && (await chrome.windows.getAll({})).length === 0) tabId = await createUnfocusedFullscreenWindow(msg.url)
+          if (tabId == null) tabId = (await chrome.tabs.create({ url: msg.url, active: mode === 'foreground' })).id ?? null
           if (tabId == null) throw new Error(`failed to open tab for ${msg.url}`)
           if (rt.id === LOCAL_BINDING) await withOwned((o) => o.add(tabId!)) // 出身=自建（close 时才 remove 得掉）
           // 出身记 'created' 而不是 'probe'：这是 Stream 开出来的页面，SW 醒来不该把它回收掉。
           await addTabToGroup(tabId, 'created', rt)
-          const win = (await chrome.tabs.get(tabId).catch(() => undefined))?.windowId
+          const win = placedWindow ?? (await chrome.tabs.get(tabId).catch(() => undefined))?.windowId
           // 只有显式前台才抬窗口：这条命令的默认已经不再"给用户打开一个页面看"。
-          if (foreground && win != null) await chrome.windows.update(win, { focused: true }).catch(() => undefined)
+          if (mode === 'foreground' && win != null) await chrome.windows.update(win, { focused: true }).catch(() => undefined)
           return { id: msg.id, result: await openReceipt(tabId, true, mode, win) }
         }
         case 'closeTab': {

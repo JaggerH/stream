@@ -50,7 +50,11 @@ export function makeExtensionLauncher(relay: ExtRelayLike, deps: ExtDriveDeps = 
       }
       return { page, rawPage, close: async () => {} }
     },
-    async launch(entryUrl: string, waitUntil = 'domcontentloaded', opts?: { interactive?: boolean }) {
+    async launch(
+      entryUrl: string,
+      waitUntil = 'domcontentloaded',
+      opts?: { interactive?: boolean; placement?: 'foreground' | 'agent-window' | 'background-tab' },
+    ) {
       // interactive → a foreground tab in the user's CURRENT window, joined to the visible
       // session tab group (scroll/render/trusted input all need a genuinely focused tab).
       // else → a background tab (passive in-page fetch/eval): no focus steal, closed per harvest.
@@ -66,9 +70,16 @@ export function makeExtensionLauncher(relay: ExtRelayLike, deps: ExtDriveDeps = 
       //   告警推出来的口传，不是实测。Playwright 给每个页面默认开这条。
       // - **真正的封号治理是限速，不是撒谎与否**（见 facility rate limit）：那次登录墙是高频
       //   打 detail 打出来的，和这个开关无关。
+      // 落点（B1）：
+      // - 显式 placement 说了算（recipe 的 visibility 由 session-manager 显式传 foreground）；
+      // - 没给时：interactive（AI 交互 lane）→ agent-window（不抢焦点、能出帧），
+      //   其余 → background-tab。
+      // 旧 `background` 布尔仍然一并传下去，老扩展不认识 `mode` 时行为不变。
+      const placement = opts?.placement ?? (opts?.interactive === true ? 'agent-window' : 'background-tab')
       const tabId = await openDrivenTab(relay, entryUrl, {
         waitUntil,
-        background: opts?.interactive !== true,
+        background: placement === 'background-tab',
+        mode: placement,
       })
       // 前台/后台在这一层不再有任何行为差别：可信输入由上面那个开关接住，而"逼帧"整条已经
       // 摘掉（后台标签的懒加载实测不需要它，见 ExtPageDriver 的 sleep）。

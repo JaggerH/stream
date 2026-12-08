@@ -9,10 +9,13 @@ describe('agentLaneSpec — AI 交互会话骑保留命名空间', () => {
     expect(spec.laneKey).toBe('sess-1')
   })
 
-  it('persistent + debug(前台可见) —— 给人看的 lane，不是后台静默', () => {
+  it('persistent + interactive 语义，但落点默认是非聚焦 Agent Window（B1）', () => {
     const spec = agentLaneSpec('sess-1')
     expect(spec.lifecycle).toBe('persistent') // 跨多步存活，不是一次性
-    expect(spec.visibility).toBe('interactive') // 前台可见（用户看得见 AI 在动）
+    expect(spec.visibility).toBe('interactive') // 「谁动手」：AI 会持续驱动它
+    expect(spec.placement).toBe('agent-window') // 「开在哪」：不抢用户焦点，但窗内活动标签出帧
+    // 回滚开关：显式 foreground 恢复旧的交互 lane。
+    expect(agentLaneSpec('sess-1', 'foreground').placement).toBe('foreground')
   })
 
   it('不同会话 = 不同 lane，互不干扰', () => {

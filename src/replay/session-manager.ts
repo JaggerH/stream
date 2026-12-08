@@ -1,6 +1,7 @@
 import type { ReplayPage } from './browser-fetch.ts'
 import type { GroupTab } from '../../shared/browser-relay/relay.ts'
 import type { RecipeSessionSpec } from './recipe.ts'
+import { placementFromVisibility } from '../../shared/browser-relay/tab-mode.ts'
 import type { Transport } from './transport.ts'
 import { actWithConfirm } from './run-action.ts'
 import { runLogin, type SecretSource } from '../../shared/browser-relay/secret-fill.ts'
@@ -301,13 +302,15 @@ export class RecipeSessionManager {
     // 从来不是可信输入的闸门——focus 仿真那个谎就够了（见 `browser-ext.ts` 的注释）。
     // **但要真帧的命令（截图/settle）另算**：那一格由 OS 那层"窗口显不显示"说了算，仿真救不了。
     const interactive = spec.visibility === 'interactive'
+    // 落点：显式 placement 优先；缺席时按 visibility 推导（既有 recipe 语义不变）。
+    const placement = spec.placement ?? placementFromVisibility(spec.visibility)
     // resolved by facility only — every lane of a facility reuses the pooled login context.
     // 绑定只取这一次：整个 acquire（含排队、建 lane）都落在同一个 Chrome 上。
     const binding = this.bindingOf()
     const transport = this.resolveTransport(spec, binding)
     const launcher = transport.launcher
     if (spec.lifecycle === 'one-shot') {
-      const launched = await launcher.launch(entryUrl, waitUntil, { interactive })
+      const launched = await launcher.launch(entryUrl, waitUntil, { interactive, placement })
       let released = false
       return {
         facility: spec.facility,
@@ -362,7 +365,7 @@ export class RecipeSessionManager {
             }
             if (!launched) this.pin(k, undefined)
           }
-          launched ??= await launcher.launch(entryUrl, waitUntil, { interactive })
+          launched ??= await launcher.launch(entryUrl, waitUntil, { interactive, placement })
           if (keepAlive) this.pin(k, laneTabId(launched.rawPage))
           const made: PersistentEntry = {
             facility: spec.facility,
