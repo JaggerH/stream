@@ -46,6 +46,11 @@ export interface ExtRawPage {
    */
   evalExpr<T = unknown>(expression: string, opts?: { unguarded?: boolean }): Promise<T>
   cdp(method: string, params?: unknown): Promise<unknown>
+  /**
+   * 进程侧命中校验用的 DOM/CSS/Runtime 通道。顶层文档与 `cdp` 同一条会话；OOPIF 里必须打给
+   * **它自己的子会话**（`frames.ts` 的 `makeFrameRawPage`）。缺席 = 这一层测不了，退回页内结论。
+   */
+  processCdp?<T = unknown>(method: string, params?: unknown): Promise<T>
 }
 
 export interface RawPageOptions {
@@ -96,6 +101,8 @@ export function makeExtRawPage(
     },
     cdp: (method: string, params?: unknown): Promise<unknown> =>
       relay.sendCommand(tabId, method, params ?? {}, expectDomain),
+    processCdp: <T = unknown>(method: string, params?: unknown): Promise<T> =>
+      relay.sendCommand(tabId, method, params ?? {}, expectDomain) as Promise<T>,
   }
 }
 
@@ -139,6 +146,12 @@ export interface ExtDriveOptions {
    * press 会落在一个还没准备好的元素上。
    */
   humanCursor?: boolean
+  /**
+   * 进程侧命中校验（B2）。默认开：发输入前用 `DOM.getNodeForLocation` 再问一次浏览器进程
+   * 「落点会送给谁」。`false` = 完整退回只信页内 `elementFromPoint` 的旧行为——设计稿 §7.2 的
+   * `actionability.process_hit_test` 回滚开关就是它。
+   */
+  processHitTest?: boolean
 }
 
 /**
@@ -229,6 +242,7 @@ export type ExtPageDriver = PageDriver & {
  */
 export function makeExtPageDriver(raw: ExtRawPage, opts: ExtDriveOptions = {}): ExtPageDriver {
   const humanCursor = opts.humanCursor !== false
+  const prepareOpts = opts.processHitTest === false ? { processHitTest: false } : {}
 
   // 光标位置,给滚轮/点击当原点。惰性居中,好让滚轮事件落在可滚动的文档上,像一个真光标。
   // **只有开着「走过去」时才跨步记住**:那个记忆的全部意义就是给下一次轨迹当起点。
@@ -297,12 +311,12 @@ export function makeExtPageDriver(raw: ExtRawPage, opts: ExtDriveOptions = {}): 
   const clickReceipt = async (selector: string, position?: { x: number; y: number }): Promise<ActionReceipt> => {
     const deadline = Date.now() + CLICK_WAIT_MS
     for (let attempt = 0; attempt < 2; attempt++) {
-      let prep = await prepareClick(raw, selector, position)
+      let prep = await prepareClick(raw, selector, position, prepareOpts)
       // 元素迟到几轮才出现（表单的下一个控件等上一个 resolve）——轮询，别把「还没出来」
       // 当成「不存在」。其余失败是当场结论，不轮询。
       while (!prep.ok && prep.reason.code === 'not-found' && Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 150))
-        prep = await prepareClick(raw, selector, position)
+        prep = await prepareClick(raw, selector, position, prepareOpts)
       }
       if (!prep.ok) {
         await clearAction(raw).catch(() => {})
@@ -312,7 +326,7 @@ export function makeExtPageDriver(raw: ExtRawPage, opts: ExtDriveOptions = {}): 
       try {
         await clickAt(prep.point.x, prep.point.y)
         const delivery = await waitForTap(raw)
-        return { ok: true, delivery, point: prep.point }
+        return { ok: true, delivery, point: prep.point, ...(prep.pageOverride ? { pageOverride: true } : {}) }
       } finally {
         // 页面可能已经跳走（点击打开了链接）——收尾失败不该盖掉点击本身的结论。
         await clearAction(raw).catch(() => {})
@@ -332,7 +346,7 @@ export function makeExtPageDriver(raw: ExtRawPage, opts: ExtDriveOptions = {}): 
     opts: { readBack?: boolean } = {},
   ): Promise<ActionReceipt> => {
     for (let attempt = 0; attempt < 2; attempt++) {
-      const prep = await prepareType(raw, selector)
+      const prep = await prepareType(raw, selector, prepareOpts)
       if (!prep.ok) {
         await clearAction(raw).catch(() => {})
         if (prep.reason.code === 'detached' && attempt === 0) continue

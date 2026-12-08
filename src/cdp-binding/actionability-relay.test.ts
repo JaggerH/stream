@@ -87,12 +87,18 @@ function relay(tabId: number): RawPageRelay {
   }
 }
 
-async function open(path: string): Promise<{ tabId: number; driver: ExtPageDriver }> {
+async function open(
+  path: string,
+  opts?: { processHitTest?: boolean; },
+): Promise<{ tabId: number; driver: ExtPageDriver }> {
   const r = reply(await ops!.dispatch({ id: nextId++, op: 'newTab', url: `${site!.base}${path}`, waitUntil: 'load' })) as {
     tabId: number
   }
   const raw = makeExtRawPage(relay(r.tabId), r.tabId)
-  return { tabId: r.tabId, driver: makeExtPageDriver(raw, { humanCursor: false }) }
+  return {
+    tabId: r.tabId,
+    driver: makeExtPageDriver(raw, { humanCursor: false, ...(opts?.processHitTest === undefined ? {} : { processHitTest: opts.processHitTest }) }),
+  }
 }
 
 async function close(tabId: number): Promise<void> {
@@ -300,6 +306,57 @@ describe.skipIf(!hasChromium)('browser-process hit testing (real Chromium)', () 
       const r = await hitTest(asHitCdp(raw), '#target', p, { viewport: await viewport(raw) })
       expect(r.kind).toBe('blocked')
       if (r.kind === 'blocked') expect(r.code).toBe('occluded')
+    } finally {
+      await close(tabId)
+    }
+  })
+})
+
+/**
+ * 进程侧校验接进动作链（B2-T2）：同一个 driver，开关开/关两种模式。
+ * 判据是「页面有没有收到输入」——回执里的 `evidence` 只是把结论来源说清楚。
+ */
+describe.skipIf(!hasChromium)('process-side hit test in the action chain (real Chromium)', () => {
+  it('页面伪造 elementFromPoint：进程侧仍拦下，页面零输入', async () => {
+    const { tabId, driver } = await open('/lie')
+    try {
+      const r = await driver.clickReceipt('#target')
+      expect(r.ok).toBe(false)
+      expect(r.reason).toMatchObject({ code: 'covered', evidence: 'process', processCode: 'occluded' })
+      expect(await driver.evalJson!('document.getElementById("log").textContent')).toBe('')
+    } finally {
+      await close(tabId)
+    }
+  })
+
+  it('回滚开关关掉：同一页面的页内谎言就拦不住了（旧行为逐字保留）', async () => {
+    const { tabId, driver } = await open('/lie', { processHitTest: false })
+    try {
+      const r = await driver.clickReceipt('#target')
+      expect(r.ok).toBe(true)
+    } finally {
+      await close(tabId)
+    }
+  })
+
+  it('页内说被遮挡、进程侧说落点就是目标 → 放行并标 pageOverride', async () => {
+    const { tabId, driver } = await open('/fake-covered')
+    try {
+      const r = await driver.clickReceipt('#target')
+      expect(r).toMatchObject({ ok: true, pageOverride: true })
+      expect(await driver.evalJson!('document.getElementById("log").textContent')).toBe('target')
+    } finally {
+      await close(tabId)
+    }
+  })
+
+  it('pointer-events:none 的覆盖层：页内与进程侧都放行，不误杀', async () => {
+    const { tabId, driver } = await open('/pe-none')
+    try {
+      const r = await driver.clickReceipt('#target')
+      expect(r.ok).toBe(true)
+      expect(r.pageOverride).toBeUndefined()
+      expect(await driver.evalJson!('document.getElementById("log").textContent')).toBe('target')
     } finally {
       await close(tabId)
     }

@@ -179,6 +179,18 @@ const lyingHitTestPage = `<!doctype html><html><head><meta charset="utf-8"><titl
   window.__realElementFromPoint = real;
 </script></body></html>`
 
+const fakeCoveredPage = `<!doctype html><html><head><meta charset="utf-8"><title>fixture fake-covered</title></head>
+<body>
+<button id="target" style="position:absolute;left:100px;top:100px;width:200px;height:60px">Click me</button>
+<div id="decoy" style="position:fixed;left:-9999px;top:0;width:300px;height:200px"></div>
+<div id="log"></div>
+<script>
+  // 反过来的谎：页内说「被 #decoy 挡住了」，但进程侧的真实落点就是目标。B2 应当放行并标
+  // pageOverride，而不是被页内的一句话拦住。
+  document.elementFromPoint = () => document.getElementById('decoy');
+  document.getElementById('target').addEventListener('click', () => { document.getElementById('log').textContent = 'target'; });
+</script></body></html>`
+
 function page(title: string, body: string): string {
   return `<!doctype html><html><head><meta charset="utf-8"><title>${title}</title></head><body>${body}</body></html>`
 }
@@ -220,6 +232,8 @@ export async function startActionabilitySite(): Promise<ActionabilitySite> {
         return send('text/html; charset=utf-8', pointerEventsNonePage)
       case '/lie':
         return send('text/html; charset=utf-8', lyingHitTestPage)
+      case '/fake-covered':
+        return send('text/html; charset=utf-8', fakeCoveredPage)
       default:
         return send('text/html; charset=utf-8', page(url.pathname, `<h1>${url.pathname}</h1>`))
     }
