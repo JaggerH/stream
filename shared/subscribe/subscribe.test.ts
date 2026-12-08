@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest'
-import { buildStreamCreate, subscribe, unsubscribe } from './subscribe.ts'
+import { buildStreamCreate, findExistingStream, subscribe, unsubscribe } from './subscribe.ts'
 import { candidateKey } from './memberKey.ts'
 import type { Candidate, ChannelSummary, SubscribeTransport } from './types.ts'
 
@@ -32,9 +32,10 @@ describe('buildStreamCreate', () => {
     expect(body.id).toBe('douyin-collection')
   })
 
-  it('参数值已被源 id 含着 → 不拼后缀（`douyin-follow` + mode:follow 曾拼成 douyin-follow-follow）', () => {
+  it('参数值已被源 id 含着 → 不再拼出重复的可读尾巴（`douyin-follow-follow`）', () => {
     const body = buildStreamCreate({ ...cand, sourceId: 'x:douyin-follow', params: { mode: 'follow' } })
-    expect(body.id).toBe('douyin-follow')
+    expect(body.id).toMatch(/^douyin-follow-[0-9a-z]{11}$/)
+    expect(body.id).not.toBe('douyin-follow-follow')
   })
 
   // 24 字符的预算只留给源自己的名字，不给命名空间前缀。前缀能把预算整个吃光：
@@ -58,8 +59,88 @@ describe('buildStreamCreate', () => {
   it('参数真的能区分 → 后缀照留（同一个源订阅多次靠它分开）', () => {
     const a = buildStreamCreate({ ...cand, sourceId: 'rsshub:lizhi-user', params: { id: '2513816802261356588' } })
     const b = buildStreamCreate({ ...cand, sourceId: 'rsshub:lizhi-user', params: { id: '5122088256299183916' } })
-    expect(a.id).toBe('lizhi-user-356588')
+    expect(a.id).toMatch(/^lizhi-user-[0-9a-z]{11}$/)
     expect(a.id).not.toBe(b.id)
+  })
+
+  // P0-1 回归：Pack 1 真源冒烟里 `feed-url` 用 URL 末尾 6 位当后缀，14 个 `.../feed/` 全部
+  // 撞成 `feed-url-omfeed`（只剩最后一条）、两组 `format=rss` 撞成 `matrss`、两组 `feed.xml`
+  // 撞成 `eedxml`——44 个精选源丢了 15 个。这 18 个真实 URL 必须铸出 18 个不同的 id。
+  it('feed-url：18 个末尾同形的真实 URL 铸出 18 个互不碰撞的 streamId', () => {
+    const urls = [
+      // 14 个 `.../feed/`（旧算法末尾 6 位全是 `omfeed`）
+      'https://stratechery.com/feed/',
+      'https://www.semianalysis.com/feed',
+      'https://www.servethehome.com/feed/',
+      'https://www.brendangregg.com/feed/',
+      'https://blog.codinghorror.com/feed/',
+      'https://www.joelonsoftware.com/feed/',
+      'https://www.paulgraham.com/feed/',
+      'https://danluu.com/feed/',
+      'https://www.epsilontheory.com/feed/',
+      'https://www.filfre.net/feed/',
+      'https://www.astralcodexten.com/feed/',
+      'https://www.worksinprogress.co/feed/',
+      'https://www.construction-physics.com/feed/',
+      'https://www.noahpinion.blog/feed/',
+      // 2 个 `?format=rss`（旧算法末尾 6 位都是 `matrss`）
+      'https://www.ben-evans.com/benedictevans?format=rss',
+      'https://www.ft.com/technology?format=rss',
+      // 2 个 `feed.xml`（旧算法末尾 6 位都是 `eedxml`）
+      'https://huggingface.co/blog/feed.xml',
+      'https://karpathy.github.io/feed.xml',
+    ]
+    const ids = urls.map((url) => buildStreamCreate({ sourceId: 'feed-url', params: { url }, title: url }).id)
+    expect(new Set(ids).size).toBe(urls.length)
+    for (const id of ids) expect(id).toMatch(/^feed-url-[0-9a-z]{11}$/)
+  })
+
+  it('同一个 URL 重复订阅幂等：逐字符得到同一个 streamId', () => {
+    const body = { sourceId: 'feed-url', params: { url: 'https://stratechery.com/feed/' }, title: '' }
+    expect(buildStreamCreate(body).id).toBe(buildStreamCreate({ ...body }).id)
+    // 参数表的键序不影响 id
+    const two = { sourceId: 'x:podcast', params: { b: '2', a: '1' }, title: '' }
+    const rev = { sourceId: 'x:podcast', params: { a: '1', b: '2' }, title: '' }
+    expect(buildStreamCreate(two).id).toBe(buildStreamCreate(rev).id)
+  })
+})
+
+describe('findExistingStream — id 规则升级不制造重复流', () => {
+  const candidate: Candidate = {
+    sourceId: 'feed-url',
+    params: { url: 'https://stratechery.com/feed/' },
+    title: '',
+  }
+
+  it('复用旧规则下已存在的流（同源 + 同参数）', () => {
+    // 旧算法铸出的 id（`.../feed/` → omfeed），调度器里的形状是 source_id。
+    const old = { id: 'feed-url-omfeed', sources: [{ source_id: 'feed-url', params: candidate.params }] }
+    expect(findExistingStream([old], candidate)?.id).toBe('feed-url-omfeed')
+  })
+
+  it('也认从库里读回来的 plugin_id/source_template_id 形状', () => {
+    const stored = {
+      id: 'feed-url-omfeed',
+      description: 'Stratechery',
+      sources: [{ plugin_id: 'feed', source_template_id: 'feed-url', params: candidate.params }],
+    }
+    expect(findExistingStream([stored], candidate)).toBe(stored)
+  })
+
+  it('参数不同（另一个 URL）不算同一条流', () => {
+    const other = { id: 'feed-url-omfeed', sources: [{ source_id: 'feed-url', params: { url: 'https://huggingface.co/blog/feed.xml' } }] }
+    expect(findExistingStream([other], candidate)).toBeUndefined()
+  })
+
+  it('不把单源订阅并进多成员流（那会用单成员表 upsert，丢成员）', () => {
+    const multi = {
+      id: 'my-mix',
+      sources: [
+        { source_id: 'feed-url', params: candidate.params },
+        { source_id: 'feed-url', params: { url: 'https://karpathy.github.io/feed.xml' } },
+      ],
+    }
+    expect(findExistingStream([multi], candidate)).toBeUndefined()
   })
 })
 
