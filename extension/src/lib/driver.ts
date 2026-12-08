@@ -196,6 +196,7 @@ async function clearSubscriptions(rt: BindingRuntime = runtime()): Promise<void>
       const stillUsed = [...subscriptions.values()].some((s) => s.tabId === tabId && s.domains.has(domain))
       if (!stillUsed) await chrome.debugger.sendCommand({ tabId }, `${domain}.disable`).catch(() => {})
     }
+    if (!hasDebuggerLease(tabId)) scheduleIdleDetach(tabId)
   }
 }
 
@@ -214,10 +215,127 @@ async function clearTabSubscriptions(tabId: number): Promise<void> {
       }
     }
   }
+  if (!hasDebuggerLease(tabId)) scheduleIdleDetach(tabId)
 }
 
 /** 正在被我们关闭、要替它按掉「离开此网站？」的标签（见 removeAcceptingUnload）。 */
 const closingTabs = new Set<number>()
+
+// ── chrome.debugger 的每标签状态机（B1-T3：SoftDetach）───────────────────────────
+// 常驻 attach 会让 Chrome 的黄条一直挂着。没有租约时主动 detach，下一条命令透明重连。
+//
+//   Detached ──attach()──► Attaching ──ok──► Attached ──idle 60–75s──► SoftDetached
+//      ▲                        │                │                          │
+//      └────detach/关标签───────┘                └──用户点「取消」──► BlockedByUser
+//                                                ▲                          │
+//                                                └────下一条命令 attach()────┘
+type DebuggerPhase = 'detached' | 'attaching' | 'attached' | 'soft' | 'blocked'
+interface DebuggerEntry {
+  phase: DebuggerPhase
+  /** 在途 CDP 命令数（sendCdpCommand 进出）。 */
+  inFlight: number
+  /** 空闲 detach 定时器。 */
+  timer: ReturnType<typeof setTimeout> | null
+}
+const debuggerStates = new Map<number, DebuggerEntry>()
+/** 我们自己发起的 detach：onDetach 不该把它误判成用户取消。 */
+const quietDetach = new Set<number>()
+
+function debuggerEntry(tabId: number): DebuggerEntry {
+  let e = debuggerStates.get(tabId)
+  if (!e) {
+    e = { phase: 'detached', inFlight: 0, timer: null }
+    debuggerStates.set(tabId, e)
+  }
+  return e
+}
+
+function clearIdleDetach(tabId: number): void {
+  const e = debuggerStates.get(tabId)
+  if (e?.timer) clearTimeout(e.timer)
+  if (e) e.timer = null
+}
+
+/**
+ * 这张标签还有没有「必须保持 attach」的理由（设计稿 §3.4 的 Lease）：
+ * 在途命令、活跃订阅、正在盯 beforeunload 的关标签。
+ */
+function hasDebuggerLease(tabId: number): boolean {
+  if ((debuggerStates.get(tabId)?.inFlight ?? 0) > 0) return true
+  if (closingTabs.has(tabId)) return true
+  for (const rt of runtimes.values()) {
+    for (const sub of rt.subscriptions.values()) if (sub.tabId === tabId) return true
+  }
+  return false
+}
+
+/** 最后一个租约释放后开始计时；60–75s 随机（避免多条绑定同时 detach/attach）。 */
+function scheduleIdleDetach(tabId: number): void {
+  const e = debuggerEntry(tabId)
+  if (e.timer || e.phase !== 'attached' || hasDebuggerLease(tabId)) return
+  void getDebuggerSettings().then((cfg) => {
+    // 配置可能在 await 期间变了；重新核对一遍再上定时器。
+    if (!cfg.soft_detach || e.phase !== 'attached' || e.timer || hasDebuggerLease(tabId)) return
+    const delay = cfg.idle_ms ?? 60_000 + Math.floor(Math.random() * 15_000)
+    e.timer = setTimeout(() => {
+      e.timer = null
+      void softDetach(tabId)
+    }, delay)
+    ;(e.timer as { unref?: () => void }).unref?.()
+  })
+}
+
+async function softDetach(tabId: number): Promise<void> {
+  const e = debuggerEntry(tabId)
+  if (e.phase !== 'attached' || hasDebuggerLease(tabId)) return
+  const cfg = await getDebuggerSettings()
+  if (!cfg.soft_detach) return
+  if (e.phase !== 'attached' || hasDebuggerLease(tabId)) return
+  e.phase = 'soft'
+  quietDetach.add(tabId)
+  try {
+    await chrome.debugger.detach({ tabId })
+  } catch {
+    /* 已经断了 / 标签没了 —— 状态已经是 soft，下次命令会重连 */
+  }
+  autoAttached.delete(tabId)
+  childSessions.delete(tabId)
+  // onDetach 是同步派发的；等一拍再撤掉标记，避免把这次 detach 误判成用户取消。
+  setTimeout(() => quietDetach.delete(tabId), 0)
+}
+
+/** 我们主动 detach（关标签/交还）：状态回到 detached，且不让 onDetach 误判。 */
+async function detachQuietly(tabId: number): Promise<void> {
+  clearIdleDetach(tabId)
+  const e = debuggerEntry(tabId)
+  e.phase = 'detached'
+  quietDetach.add(tabId)
+  await chrome.debugger.detach({ tabId }).catch(() => {})
+  setTimeout(() => quietDetach.delete(tabId), 0)
+  autoAttached.delete(tabId)
+  childSessions.delete(tabId)
+}
+
+/** 重新 attach 后把订阅过的域重新 enable（逻辑上仍订阅，只是浏览器侧被 SoftDetach 关了）。 */
+async function reenableSubscriptions(tabId: number): Promise<void> {
+  const domains = new Set<string>()
+  for (const rt of runtimes.values()) {
+    for (const sub of rt.subscriptions.values()) if (sub.tabId === tabId) for (const d of sub.domains) domains.add(d)
+  }
+  for (const domain of domains) await chrome.debugger.sendCommand({ tabId }, `${domain}.enable`).catch(() => {})
+}
+
+function beginCommandLease(tabId: number): void {
+  const e = debuggerEntry(tabId)
+  e.inFlight += 1
+  clearIdleDetach(tabId)
+}
+
+function endCommandLease(tabId: number): void {
+  const e = debuggerEntry(tabId)
+  e.inFlight = Math.max(0, e.inFlight - 1)
+  if (!hasDebuggerLease(tabId)) scheduleIdleDetach(tabId)
+}
 
 // ── iframe 子会话（OOPIF）──────────────────────────────────────────────────────────
 // 跨站 iframe 跑在另一个渲染进程里，标签主会话上的 Runtime.evaluate 够不到它。attach 时开
@@ -270,10 +388,20 @@ function trackChildSession(tabId: number, parentSessionId: string | undefined, m
   return false
 }
 
-chrome.debugger.onDetach?.addListener?.((source) => {
+chrome.debugger.onDetach?.addListener?.((source, reason) => {
   if (source.tabId == null) return
-  autoAttached.delete(source.tabId)
-  childSessions.delete(source.tabId)
+  const tabId = source.tabId
+  clearIdleDetach(tabId)
+  autoAttached.delete(tabId)
+  childSessions.delete(tabId)
+  const e = debuggerEntry(tabId)
+  if (quietDetach.has(tabId)) {
+    // 我们自己 detach 的：状态已由调用方置好，别把它读成用户取消。
+    quietDetach.delete(tabId)
+    return
+  }
+  // 用户点了「取消」：此后不再自动重连（绝不为了一条后台命令和用户的取消按钮对抗）。
+  e.phase = reason === 'canceled_by_user' ? 'blocked' : 'detached'
 })
 
 chrome.debugger.onEvent.addListener((source, method, params) => {
@@ -987,7 +1115,7 @@ async function releaseTab(tabId: number, origin: TabOrigin, rt: BindingRuntime =
   if (mayRemove(origin)) {
     await clearTabSubscriptions(tabId)
     await removeAcceptingUnload(tabId)
-    await chrome.debugger.detach({ tabId }).catch(() => {}) // 标签已没了，通常是空操作
+    await detachQuietly(tabId) // 标签已没了，通常是空操作
   } else {
     // 用户拖入的 → 只交还：移出组、忘掉，标签本身一根毛都不动。
     await detachTab(tabId)
@@ -1016,13 +1144,18 @@ async function removeAcceptingUnload(tabId: number): Promise<void> {
     await chrome.debugger.sendCommand({ tabId }, 'Page.enable')
     watching = true
     closingTabs.add(tabId)
+    clearIdleDetach(tabId)
+    debuggerEntry(tabId).phase = 'attached'
   } catch {
     /* 盯不上就裸关 */
   }
   try {
     await chrome.tabs.remove(tabId).catch(() => {})
   } finally {
-    if (watching) closingTabs.delete(tabId)
+    if (watching) {
+      closingTabs.delete(tabId)
+      if (!hasDebuggerLease(tabId)) scheduleIdleDetach(tabId)
+    }
   }
 }
 
@@ -1039,7 +1172,7 @@ async function dropMember(tabId: number, rt: BindingRuntime = runtime()): Promis
 /** 放掉对某 tab 的控制（清订阅 + detach）。不动 tab 本身，也不动账本。 */
 async function detachTab(tabId: number): Promise<void> {
   await clearTabSubscriptions(tabId)
-  await chrome.debugger.detach({ tabId }).catch(() => {})
+  await detachQuietly(tabId)
 }
 
 /** 把一个 tab 从账本抹掉。组成员表、owned 快照与自建名单三处都要清 —— 任一处残留都会骗过后续判据。 */
@@ -1412,7 +1545,7 @@ export async function reconcileOnWake(rt: BindingRuntime = runtime()): Promise<v
   const owned = await hydrateOwned()
   const stale = [...owned].filter((tabId) => !g.members.has(tabId))
   for (const tabId of stale) {
-    await chrome.debugger.detach({ tabId }).catch(() => {})
+    await detachQuietly(tabId)
     await chrome.tabs.remove(tabId).catch(() => {})
   }
   await withOwned((o) => stale.forEach((tabId) => o.delete(tabId)))
@@ -1490,14 +1623,32 @@ async function mitigateThrottle(tabId: number): Promise<void> {
 async function ensureAttached(tabId: number, rt: BindingRuntime = runtime()): Promise<void> {
   if (!(await inGroup(tabId, rt)))
     throw new Error(`refuse to attach tab ${tabId}: not in the session tab group (拖入组即授权)`)
+  const e = debuggerEntry(tabId)
+  // 用户点了「取消」：不再自动重连，也绝不为了一条后台命令和他对抗。
+  if (e.phase === 'blocked')
+    throw new Error(
+      `debugger-canceled-by-user: 用户取消了调试授权（tab ${tabId}）；需要重新在浏览器里确认后才可继续`,
+    )
+  if (e.phase === 'attached') {
+    await ensureAutoAttach(tabId)
+    return
+  }
+  e.phase = 'attaching'
+  clearIdleDetach(tabId)
   try {
     await chrome.debugger.attach({ tabId }, DEBUGGER_VERSION)
-    await mitigateThrottle(tabId)
-  } catch (e) {
-    // 已 attach 会抛 "Another debugger is already attached" —— 视为成功
-    if (!String(e).includes('already attached')) throw e
+  } catch (err) {
+    // 已 attach 会抛 "Another debugger is already attached" —— 视为成功（SW 重启后状态表为空）。
+    if (!String(err).includes('already attached')) {
+      e.phase = 'detached'
+      throw err
+    }
   }
+  e.phase = 'attached'
+  // attach 时要重放的初始化：节流缓解、auto-attach、订阅域名 enable（SoftDetach 后透明重连）。
+  await mitigateThrottle(tabId)
   await ensureAutoAttach(tabId)
+  await reenableSubscriptions(tabId)
 }
 
 /**
@@ -1898,17 +2049,25 @@ async function sendCdpCommand(
     // 空 catch 是必须的：没人接的拒绝会变成 unhandled rejection，把 SW 控制台刷成噪音。
     // 但**别把它读成"失败被吞了"**——见 FIRE_AND_FORGET 头注最后一段：这条路上的判据本来
     // 就在消费者那边，而 attach / 域名校验的失败仍在上游照常抛。
+    //
+    // 不持有租约：这类命令的回执**已知可能永不兑现**（后台标签的鼠标事件，见头注），
+    // 拿它当在途会让 SoftDetach 永远等不到空闲。
     chrome.debugger.sendCommand(target, method, params).catch(() => {})
     return {}
   }
-  if (!NEEDS_REAL_FRAME.has(method)) return chrome.debugger.sendCommand(target, method, params)
+  beginCommandLease(tabId)
   try {
-    return await withBudget(chrome.debugger.sendCommand(target, method, params), method)
-  } catch {
-    return await withBudget(
-      chrome.debugger.sendCommand(target, method, { ...params, ...BEYOND_VIEWPORT }),
-      method,
-    )
+    if (!NEEDS_REAL_FRAME.has(method)) return await chrome.debugger.sendCommand(target, method, params)
+    try {
+      return await withBudget(chrome.debugger.sendCommand(target, method, params), method)
+    } catch {
+      return await withBudget(
+        chrome.debugger.sendCommand(target, method, { ...params, ...BEYOND_VIEWPORT }),
+        method,
+      )
+    }
+  } finally {
+    endCommandLease(tabId)
   }
 }
 
@@ -2274,6 +2433,8 @@ async function dispatchInner(msg: Inbound, marks: HopMarks = {}, rt: BindingRunt
           }
           const subscriptionId = nextSubscriptionId++
           subscriptions.set(subscriptionId, { tabId: msg.tabId, domains })
+          // 订阅存在即租约：事件在流，断开就丢。
+          clearIdleDetach(msg.tabId)
           return { id: msg.id, result: { subscriptionId } }
         }
         case 'frames': {
@@ -2292,6 +2453,7 @@ async function dispatchInner(msg: Inbound, marks: HopMarks = {}, rt: BindingRunt
             const stillUsed = [...subscriptions.values()].some((s) => s.tabId === sub.tabId && s.domains.has(domain))
             if (!stillUsed) await chrome.debugger.sendCommand({ tabId: sub.tabId }, `${domain}.disable`).catch(() => {})
           }
+          if (!hasDebuggerLease(sub.tabId)) scheduleIdleDetach(sub.tabId)
           return { id: msg.id, result: {} }
         }
       }
