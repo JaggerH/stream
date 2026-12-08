@@ -26,7 +26,7 @@ export const ALL_CDP_TIERS: readonly CdpTier[] = ['chrome', 'facility', 'desktop
 
 export interface CdpParamSpec {
   name: string
-  type: 'string' | 'number' | 'boolean' | 'enum' | 'string[]'
+  type: 'string' | 'number' | 'boolean' | 'enum' | 'string[]' | 'string|number'
   /** `type:'enum'` 时的取值全集，顺序即声明顺序。 */
   values?: readonly string[]
   optional?: boolean
@@ -78,7 +78,7 @@ function lookDescription(has: (t: CdpTier) => boolean, tiers: readonly CdpTier[]
     '\n' +
     'Use for live DOM / getComputedStyle / getBoundingClientRect reads. Prefer an async IIFE for awaited work.\n' +
     join([
-      'INSTEAD OF hand-writing querySelector probes, pass `inventory:true` (and no `js`) to get every visible clickable/fillable element of the page numbered: {url,title,count,truncated,items:[{n,tag,role?,name,value?,href?,rect,frame?}],frames?} (cap 200). The inventory SPANS IFRAMES, cross-origin ones included: an item inside an iframe carries `frame` (a frame id) and its `rect` is already in top-page coordinates; `frames` lists every frame {id,url,oopif,count|error} and appears only when the page has more than one. Numbers are unique across the whole tab, so feed one straight back as cdp_act `ref` — it finds its own frame. The numbers are SESSION SCAFFOLDING (a data-stream-el attribute that dies with the page) — never put one in a recipe; for anything replayable still work out a stable selector.',
+      'INSTEAD OF hand-writing querySelector probes, pass `inventory:true` (and no `js`) to get every visible clickable/fillable element of the page numbered: {url,title,count,truncated,items:[{n,tag,role?,name,value?,href?,rect,frame?}],frames?} (cap 200). The inventory SPANS IFRAMES, cross-origin ones included: an item inside an iframe carries `frame` (a frame id) and its `rect` is already in top-page coordinates; `frames` lists every frame {id,url,oopif,count|error} and appears only when the page has more than one. Numbers are unique across the whole tab, so feed one straight back as cdp_act `ref` — it finds its own frame. Each item also carries a durable string handle `ref:\'@eN\'` and the listing carries a top-level `documentToken`: the string handle survives light DOM re-renders by rebinding a UNIQUE element, and goes explicitly stale after navigation. The numbers are SESSION SCAFFOLDING (a data-stream-el attribute that dies with the page) — never put one in a recipe; for anything replayable still work out a stable selector.',
       'Plain `js` runs in the TOP document only. To run it inside an iframe pass `frame` (a frame id from the inventory, or a piece of the frame URL — must match exactly one) with a `chrome:<tabId>` target; in a same-site iframe it runs in an isolated world (DOM yes, the page\'s own JS globals no).',
       // 只在有原生窗口那一档时才需要说"那一档没有 inventory"——没有那一档时这句是凭空多出来的面。
       has('desktop') && 'Not available on desktop/app targets: an a11y query is already an inventory.',
@@ -130,6 +130,7 @@ function actDescription(has: (t: CdpTier) => boolean, tiers: readonly CdpTier[])
         : '') +
       ' mutually exclusive with `selector`.',
     'A `ref` inside an iframe (cross-origin included) is found and clicked there automatically. For a `selector` inside an iframe, pass `frame` (frame id from the inventory, or a piece of the frame URL) — without it selectors match the top document only; `expect` is then checked in that same frame.',
+    '`ref` may also be the durable string `"@eN"` from the same listing. It keeps working across light DOM churn when a unique element still matches; after navigation, or when the match is ambiguous, the action returns {status:\'ref-stale\'} with reason and sends NO input — rerun cdp_look({inventory:true}) instead of guessing. Numeric refs behave exactly as before.',
     'CONFIRM with `expect` (a selector that should appear).',
     "A click/submit that OPENS A NEW TAB (window.open / target=_blank) returns `opened:[{tabId,url,target}]` — the page most likely continued THERE, so switch to that `target` instead of re-reading the old tab. Tabs opened by a tab Stream opened join the session group automatically (cdp_pages lists them with `openerTabId`).",
     "click/type/submit whose `selector` matches NO element return {status:'not-found'} — `done` no longer doubles for that; check status, don't assume a click landed just because the call returned.",
@@ -191,7 +192,7 @@ const actParams = (has: (t: CdpTier) => boolean): CdpParamSpec[] => [
     values: ['goto', 'back', 'click', 'type', 'submit', 'scroll', 'exists', 'look', 'evaluate', 'open', 'setFiles', 'login'],
   },
   { name: 'domain', type: 'string' },
-  { name: 'ref', type: 'number', optional: true },
+  { name: 'ref', type: 'string|number', optional: true },
   { name: 'foreground', type: 'boolean', optional: true },
   { name: 'frame', type: 'string', optional: true },
   { name: 'selector', type: 'string', optional: true },

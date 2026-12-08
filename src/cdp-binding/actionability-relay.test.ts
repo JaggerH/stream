@@ -14,6 +14,7 @@ import { makeExtPageDriver, makeExtRawPage, type ExtPageDriver, type RawPageRela
 import { launchChromium, chromiumExecutable, type TestChromium } from './__fixtures__/chromium.ts'
 import { startActionabilitySite, type ActionabilitySite } from './__fixtures__/actionability-site.ts'
 import { hitTest, type HitTestCdp } from '../../shared/browser-relay/hit-test.ts'
+import { InteractiveLane } from '../../src/replay/interactive-lane.ts'
 import { existsSync, readdirSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
@@ -357,6 +358,60 @@ describe.skipIf(!hasChromium)('process-side hit test in the action chain (real C
       expect(r.ok).toBe(true)
       expect(r.pageOverride).toBeUndefined()
       expect(await driver.evalJson!('document.getElementById("log").textContent')).toBe('target')
+    } finally {
+      await close(tabId)
+    }
+  })
+})
+
+/**
+ * durable `@eN`（B2-T3）的端到端：真 Chromium 上 snapshot → 点 `@eN` → 轻度抖动 → 再点 →
+ * 导航 → 明确 `ref-stale`。lane 只需要中继（act/inventory 不开新标签）。
+ */
+describe.skipIf(!hasChromium)('durable @eN refs (real Chromium)', () => {
+  function laneRelay(tabId: number) {
+    const pageRelay = relay(tabId)
+    return {
+      list: async () => [] as Array<{ tabId: number; url: string; title: string }>,
+      closeTab: async () => {},
+      sendCommand: (t: number, method: string, params: unknown, expectDomain?: string, sessionId?: string) =>
+        pageRelay.sendCommand(t, method, params, expectDomain, sessionId),
+    }
+  }
+
+  it('snapshot → 点 @eN → 抖动后重绑 → 导航后 ref-stale', async () => {
+    const r = reply(await ops!.dispatch({ id: nextId++, op: 'newTab', url: `${site!.base}/churn`, waitUntil: 'load' })) as {
+      tabId: number
+    }
+    const tabId = r.tabId
+    try {
+      const lane = new InteractiveLane('ref-test', null, laneRelay(tabId))
+      const inv = (await lane.inventory(tabId)) as {
+        items: Array<{ n: number; ref?: string; name: string }>
+        documentToken?: string
+      }
+      expect(inv.documentToken).toBeTruthy()
+      const row = inv.items.find((i) => i.name === 'Row 3')!
+      expect(row.ref).toBe(`@e${row.n}`)
+
+      const first = await lane.act({ kind: 'click', tabId, domain: '127.0.0.1', refToken: row.ref! })
+      expect(first.status).toBe('done')
+      const raw = makeExtRawPage(relay(tabId), tabId)
+      expect(await raw.evalExpr('document.getElementById("clicked").textContent')).toBe('clicked 3')
+
+      // 800ms 时整批节点被 clone 替换（属性一起复制过去）——绑定要认出来并标 rebound。
+      await sleep(1000)
+      const again = await lane.act({ kind: 'click', tabId, domain: '127.0.0.1', refToken: row.ref! })
+      expect(again.status).toBe('done')
+      expect(again.rebound).toBe(true)
+      expect(await raw.evalExpr('document.getElementById("clicked").textContent')).toBe('clicked 3')
+
+      // 导航换文档 → 同一个 token 明确失效，零输入。
+      await raw.cdp('Page.navigate', { url: `${site!.base}/states` })
+      await sleep(300)
+      const stale = await lane.act({ kind: 'click', tabId, domain: '127.0.0.1', refToken: row.ref! })
+      expect(stale.status).toBe('ref-stale')
+      expect(stale.reason).toContain('inventory')
     } finally {
       await close(tabId)
     }

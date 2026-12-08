@@ -13,8 +13,16 @@ import {
   makeFrameRawPage,
   resolveFrame,
   type FrameRelay,
+  type FrameInfo,
 } from '../../shared/browser-relay/frames.ts'
-import { inventoryExpression, refFromSelector } from '../../shared/browser-relay/page-inventory.ts'
+import {
+  documentTokenExpression,
+  inventoryExpression,
+  parseRefToken,
+  refFromSelector,
+} from '../../shared/browser-relay/page-inventory.ts'
+import { RefRegistry } from '../../shared/browser-relay/ref-registry.ts'
+import type { ExtRawPage } from '../../shared/browser-relay/ext-page.ts'
 import type { FrameSession, TabOpened } from '../../shared/browser-relay/relay.ts'
 
 /**
@@ -93,12 +101,20 @@ export class InteractiveLane {
    * 只需要中继。所以它可以是 null：MCP 那条路只用后四个原语（开 tab 是 cdp_look 的活），传一个
    * 用不到的 session manager 进来只会让人以为它们之间有关系。
    */
+  /** durable `@eN` 的登记表（B2-T3）。数字 ref 不经过它。 */
+  private readonly refs = new RefRegistry()
+  /** 回滚开关 `refs.durable`：`false` = 只发数字编号（字符串 ref 直接拒）。 */
+  private readonly refsDurable: boolean
+
   constructor(
     private readonly sessionId: string,
     private readonly sessions: SessionsLike | null,
     private readonly relay: RelayLike,
     private readonly mode: LaneMode = 'act-without-asking',
-  ) {}
+    opts: { refsDurable?: boolean } = {},
+  ) {
+    this.refsDurable = opts.refsDurable !== false
+  }
 
   /** 开这条 lane（前台可见 tab，入会话标签组），返回 tabId。多步复用它，不重开。 */
   async open(entryUrl: string): Promise<{ tabId: number }> {
@@ -128,17 +144,36 @@ export class InteractiveLane {
     }
     // mutating 动作把发起时的域名带下去：扩展侧执行前再校验一次，页面若已跑到别的域名就拒。
     const expectDomain = cls.readOnly ? undefined : action.domain
-    const driver = makeExtPageDriver(await this.rawPageFor(action, expectDomain))
+
+    // durable `@eN`：先把它解析成当前的 selector。stale 是**结论**不是异常——模型面要读到原因，
+    // 而且 stale 意味着一条输入都没发。
+    let effective: LaneAction = action
+    let rawPage: ExtRawPage
+    let rebound = false
+    if (action.refToken) {
+      if (!this.refsDurable) {
+        throw new Error(`cdp_act: ref '${action.refToken}' 需要 durable refs（refs.durable 已关闭）——改用数字 ref`)
+      }
+      const target = await this.durableTarget(action, expectDomain)
+      if ('status' in target) return { status: 'ref-stale', reason: target.reason }
+      effective = { ...action, selector: target.selector }
+      rawPage = target.rawPage
+      rebound = target.rebound === true
+    } else {
+      rawPage = await this.rawPageFor(action, expectDomain)
+    }
+
+    const driver = makeExtPageDriver(rawPage)
     const since = Date.now()
     // action→observe：带了 expect 就点完确认它出现（confirmed / acted-unconfirmed），否则 done。
-    const r = await actWithConfirm(driver, action)
+    const receipt = await actWithConfirm(driver, effective)
+    const r = rebound && !isActionFailureCode(receipt.status) ? { ...receipt, rebound: true } : receipt
     if (!MAY_OPEN_TAB.has(action.kind) || isActionFailureCode(r.status) || !this.relay.openedSince) return r
     // 预期已经在原标签里兑现 → 只看已经到了的，不再等（页面显然是就地变的）。
     const opened = await this.relay.openedSince(action.tabId, since, r.status === 'confirmed' ? 0 : OPENED_WAIT_MS)
     if (!opened.length) return r
     return { ...r, opened: opened.map((o) => ({ tabId: o.tabId, url: o.url, target: `chrome:${o.tabId}` })) }
   }
-
   /**
    * `kind:'login'`（openspec `secret-fill`）。门同 act；输入带上发起时的域名（扩展侧逐命令复核），
    * 而观察导航、清空字段那一半**不带**——登录常跳到别的子域，带着它反而会把「已经跳走」读成「没动」。
@@ -201,8 +236,61 @@ export class InteractiveLane {
   /** 跨 iframe 的元素清单（编号全 tab 唯一，iframe 里的条目带 `frame`）。 */
   inventory(tabId: number): Promise<unknown> {
     const relay = this.frameRelay()
-    if (!relay) return makeExtRawPage(this.relay, tabId).evalExpr(inventoryExpression())
+    if (!relay) return this.inventoryOnPage(makeExtRawPage(this.relay, tabId))
     return inventoryAcrossFrames(relay, tabId)
+  }
+
+  /** 单文档清单 + durable token（B2-T3）。`ref` 字段由 `inventoryExpression` 自己带上。 */
+  private async inventoryOnPage(page: ExtRawPage): Promise<unknown> {
+    const value = await page.evalExpr<Record<string, unknown>>(inventoryExpression())
+    if (!value || typeof value !== 'object') return value
+    const token = await page.evalExpr<string>(documentTokenExpression()).catch(() => '')
+    return typeof token === 'string' && token ? { ...value, documentToken: token } : value
+  }
+
+  /**
+   * durable `@eN` 落在哪份文档上、现在对应哪个节点。
+   * 绑定自带 `frameId` 时直接去那一帧；首次解析才做「全 tab 编号反查 frame」那一步。
+   */
+  private async durableTarget(
+    action: LaneAction,
+    expectDomain: string | undefined,
+  ): Promise<{ rawPage: ExtRawPage; selector: string; rebound?: boolean } | { status: 'ref-stale'; reason: string }> {
+    const parsed = parseRefToken(action.refToken)
+    const token = parsed?.token ?? ''
+    if (!parsed) return { status: 'ref-stale', reason: `ref '${action.refToken}' 不是 @eN 形状（要 '@e12' 或 'e12'）` }
+    const relay = this.frameRelay()
+    let rawPage: ExtRawPage = makeExtRawPage(this.relay, action.tabId, expectDomain)
+    let frame: FrameInfo | null = null
+    if (relay) {
+      const frames = await listFrames(relay, action.tabId)
+      const binding = this.refs.get(action.tabId, token)
+      if (binding?.frameId) {
+        frame = frames.find((f) => f.id === binding.frameId) ?? null
+        if (!frame) {
+          return {
+            status: 'ref-stale',
+            reason: `@${token} 绑定所在的 frame 已不在页面上——重新 cdp_look({inventory:true})`,
+          }
+        }
+      } else if (!binding) {
+        frame = await frameOfRef(relay, action.tabId, frames, parsed.n)
+      }
+      if (frame?.parentId) rawPage = makeFrameRawPage(this.relay, action.tabId, frames, frame, expectDomain)
+    } else if (this.refs.get(action.tabId, token)?.frameId) {
+      return {
+        status: 'ref-stale',
+        reason: `这条中继不支持 iframe（缺 frameSessions），解析不了 iframe 里的 @${token}`,
+      }
+    }
+    const resolved = await this.refs.resolve(rawPage, {
+      tabId: action.tabId,
+      ref: token,
+      n: parsed.n,
+      ...(frame?.parentId ? { frameId: frame.id } : {}),
+    })
+    if (!resolved.ok) return { status: 'ref-stale', reason: resolved.reason }
+    return { rawPage, selector: resolved.selector, ...(resolved.rebound ? { rebound: true } : {}) }
   }
 
   /**
