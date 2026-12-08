@@ -90,6 +90,10 @@ export interface CdpRelayOpsOptions {
   /** 只写命令名与生命周期，绝不写参数 / 返回。 */
   log?: (line: string) => void
   sleep?: (ms: number) => Promise<void>
+  /** 空闲软断开（B1-T3）。`false` = 常驻 attach（B1 之前的行为）。默认开。 */
+  softDetach?: boolean
+  /** 空闲多久后 `Target.detachFromTarget`。缺省 60s（扩展侧是 60–75s 随机）。 */
+  idleMs?: number
 }
 
 export class CdpRelayOps {
@@ -105,6 +109,11 @@ export class CdpRelayOps {
   private readonly subscriptions = new Map<number, { tabId: number; domains: Set<string> }>()
   private active: number | null = null
   private holding = false
+  /** 在途命令 / 空闲软断开计时（B1-T3，与扩展同一套租约语义的最小版）。 */
+  private inFlight = new Map<number, number>()
+  private idleTimers = new Map<number, ReturnType<typeof setTimeout>>()
+  private softDetachEnabled: boolean;
+  private idleMs: number
   private readonly outbound = new Set<(msg: unknown) => void>()
   private readonly offEvent: () => void
   private readonly sleep: (ms: number) => Promise<void>
@@ -116,6 +125,8 @@ export class CdpRelayOps {
   ) {
     this.sleep = opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)))
     this.log = opts.log ?? (() => {})
+    this.softDetachEnabled = opts.softDetach !== false
+    this.idleMs = opts.idleMs ?? 60_000
     this.offEvent = cdp.onEvent((e) => this.onCdpEvent(e))
     // 浏览器级目标事件：认领标签自己开出来的标签、以及用户/脚本关掉的标签。
     void cdp.send('Target.setDiscoverTargets', { discover: true }).catch(() => {})
@@ -294,6 +305,7 @@ export class CdpRelayOps {
           for (const domain of domains) await this.cdp.send(`${domain}.enable`, {}, sessionId)
           const subscriptionId = this.nextSubscriptionId++
           this.subscriptions.set(subscriptionId, { tabId: msg.tabId, domains })
+          this.clearIdle(msg.tabId) // 订阅存在即租约：事件在流，断开就丢。
           return { subscriptionId }
         }
         case 'unsubscribe': {
@@ -307,6 +319,7 @@ export class CdpRelayOps {
               if (!stillUsed) await this.cdp.send(`${domain}.disable`, {}, sessionId).catch(() => {})
             }
           }
+          this.scheduleIdle(sub.tabId)
           return {}
         }
         case 'frames': {
@@ -338,7 +351,7 @@ export class CdpRelayOps {
       const known = this.childSessions.get(msg.tabId)?.has(target)
       if (!known) throw new Error(`session ${target} is not an iframe session of tab ${msg.tabId}（iframe 可能已被移除/导航走——重新列 frame）`)
     }
-    return this.sendCdp(msg.method, msg.params as Record<string, unknown> | undefined, target ?? sessionId)
+    return this.sendCdp(msg.tabId, msg.method, msg.params as Record<string, unknown> | undefined, target ?? sessionId)
   }
 
   // ── 标签 / 会话 ────────────────────────────────────────────────────────────────
@@ -373,6 +386,7 @@ export class CdpRelayOps {
     }
     const existing = this.pageSession.get(tabId)
     if (existing) return existing
+    this.clearIdle(tabId)
     const targetId = this.targetByTab.get(tabId)
     if (!targetId) throw new Error(`refuse to attach tab ${tabId}: target is gone`)
     const r = (await this.cdp.send('Target.attachToTarget', { targetId, flatten: true })) as { sessionId: string }
@@ -381,7 +395,48 @@ export class CdpRelayOps {
     // 尽力缓解后台节流（同扩展的 mitigateThrottle）；失败不挡主流程。
     void this.cdp.send('Page.setWebLifecycleState', { state: 'active' }, r.sessionId).catch(() => {})
     await this.ensureAutoAttach(tabId, r.sessionId)
+    // SoftDetach 重连：订阅表还在，浏览器侧的域被关了——重新 enable（与扩展同一语义）。
+    const domains = new Set<string>()
+    for (const sub of this.subscriptions.values()) if (sub.tabId === tabId) for (const d of sub.domains) domains.add(d)
+    for (const domain of domains) await this.cdp.send(`${domain}.enable`, {}, r.sessionId).catch(() => {})
     return r.sessionId
+  }
+
+  /** 租约：在途命令或活跃订阅在，就不软断开。 */
+  private hasLease(tabId: number): boolean {
+    if ((this.inFlight.get(tabId) ?? 0) > 0) return true
+    for (const sub of this.subscriptions.values()) if (sub.tabId === tabId) return true
+    return false
+  }
+
+  private clearIdle(tabId: number): void {
+    const timer = this.idleTimers.get(tabId)
+    if (timer) clearTimeout(timer)
+    this.idleTimers.delete(tabId)
+  }
+
+  private scheduleIdle(tabId: number): void {
+    if (!this.softDetachEnabled || this.idleTimers.has(tabId) || this.hasLease(tabId)) return
+    if (!this.pageSession.has(tabId)) return
+    const timer = setTimeout(() => {
+      this.idleTimers.delete(tabId)
+      void (async () => {
+        if (!this.softDetachEnabled || this.hasLease(tabId) || !this.pageSession.has(tabId)) return
+        await this.detach(tabId)
+      })()
+    }, this.idleMs)
+    ;(timer as { unref?: () => void }).unref?.()
+    this.idleTimers.set(tabId, timer)
+  }
+
+  private beginLease(tabId: number): void {
+    this.inFlight.set(tabId, (this.inFlight.get(tabId) ?? 0) + 1)
+    this.clearIdle(tabId)
+  }
+
+  private endLease(tabId: number): void {
+    this.inFlight.set(tabId, Math.max(0, (this.inFlight.get(tabId) ?? 0) - 1))
+    if (!this.hasLease(tabId)) this.scheduleIdle(tabId)
   }
 
   private async ensureAutoAttach(tabId: number, sessionId: string): Promise<void> {
@@ -394,6 +449,7 @@ export class CdpRelayOps {
   }
 
   private async detach(tabId: number): Promise<void> {
+    this.clearIdle(tabId)
     const sessionId = this.pageSession.get(tabId)
     this.pageSession.delete(tabId)
     if (sessionId) {
@@ -495,17 +551,28 @@ export class CdpRelayOps {
     return { tabId, title: now.title, url: now.url, created, ...(mode ? { mode } : {}) }
   }
 
-  private async sendCdp(method: string, params: Record<string, unknown> | undefined, sessionId: string): Promise<unknown> {
+  private async sendCdp(
+    tabId: number,
+    method: string,
+    params: Record<string, unknown> | undefined,
+    sessionId: string,
+  ): Promise<unknown> {
     if (FIRE_AND_FORGET.has(method)) {
+      // 回执已知可能永不兑现（同扩展），不拿它当在途租约。
       void this.cdp.send(method, params, sessionId).catch(() => {})
       return {}
     }
-    if (!NEEDS_REAL_FRAME.has(method)) return this.cdp.send(method, params, sessionId)
+    this.beginLease(tabId)
     try {
-      return await withBudget(this.cdp.send(method, params, sessionId), method)
-    } catch {
-      // 遮挡 / 最小化 / 锁屏时渲染器不产帧；captureBeyondViewport 走另一条捕获路径。
-      return withBudget(this.cdp.send(method, { ...params, captureBeyondViewport: true }, sessionId), method)
+      if (!NEEDS_REAL_FRAME.has(method)) return await this.cdp.send(method, params, sessionId)
+      try {
+        return await withBudget(this.cdp.send(method, params, sessionId), method)
+      } catch {
+        // 遮挡 / 最小化 / 锁屏时渲染器不产帧；captureBeyondViewport 走另一条捕获路径。
+        return await withBudget(this.cdp.send(method, { ...params, captureBeyondViewport: true }, sessionId), method)
+      }
+    } finally {
+      this.endLease(tabId)
     }
   }
 

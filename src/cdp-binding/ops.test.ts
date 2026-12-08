@@ -433,3 +433,126 @@ describe('落点协议：默认后台，显式 foreground 才前台', () => {
     expect(await b.send({ op: 'activeTab' })).toEqual(expect.objectContaining({ result: { tabId: null } }))
   })
 })
+
+/**
+ * SoftDetach（B1-T3）——**假连接 + 假时钟**：量的是我们自己什么时候发 `Target.detachFromTarget`，
+ * 以及重连时重放了哪些初始化。扩展侧同一套租约语义（driver.softdetach.test.ts）。
+ */
+describe('CDP 绑定：空闲软断开与透明重连', () => {
+  function fakeCdp() {
+    const sent: Array<{ method: string; params?: Record<string, unknown>; sessionId?: string }> = []
+    const targets = new Map<string, { targetId: string; type: string; title: string; url: string }>()
+    let next = 1
+    let held: { method: string; release: () => void } | null = null
+    let sessionSeq = 0
+    const cdp = {
+      async send(method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<unknown> {
+        sent.push({ method, params, sessionId })
+        if (held?.method === method) await new Promise<void>((r) => (held!.release = r))
+        switch (method) {
+          case 'Target.createTarget': {
+            const targetId = `t${next++}`
+            targets.set(targetId, { targetId, type: 'page', title: '', url: String(params.url ?? '') })
+            return { targetId }
+          }
+          case 'Target.getTargets':
+            return { targetInfos: [...targets.values()] }
+          case 'Target.attachToTarget':
+            return { sessionId: `s${++sessionSeq}` }
+          case 'Target.getTargetInfo': {
+            const t = targets.get(String(params.targetId))
+            return { targetInfo: { title: t?.title ?? '', url: t?.url ?? '' } }
+          }
+          case 'Runtime.evaluate':
+            return { result: { value: JSON.stringify({ rs: 'complete', href: 'https://a.test/' }) } }
+          default:
+            return {}
+        }
+      },
+      onEvent: () => () => {},
+      dispose: () => {},
+    }
+    return { cdp, sent, hold: (m: string) => (held = { method: m, release: () => {} }), release: () => { held?.release(); held = null } }
+  }
+
+  function load(opts: { softDetach?: boolean; idleMs?: number } = {}) {
+    const f = fakeCdp()
+    const ops = new CdpRelayOps(f.cdp as never, { sleep: async () => {}, softDetach: opts.softDetach ?? true, idleMs: opts.idleMs ?? 60_000 })
+    let id = 0
+    const send = (msg: Record<string, unknown>) => ops.dispatch({ id: ++id, ...msg }) as Promise<{ result?: any; error?: string }>
+    return { ops, ...f, send }
+  }
+
+  const openTab = async (x: ReturnType<typeof load>) => {
+    const r = await x.send({ op: 'newTab', url: 'data:text/html,<title>x</title>', waitUntil: 'load' })
+    if (r.error) throw new Error(r.error)
+    return r.result.tabId as number
+  }
+
+  it('空闲超过阈值 → Target.detachFromTarget；在途命令期间不 detach', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      const x = load()
+      const tabId = await openTab(x)
+      x.sent.length = 0
+      x.hold('Runtime.evaluate')
+      const pending = x.send({ tabId, method: 'Runtime.evaluate', params: { expression: '1' } })
+      await vi.advanceTimersByTimeAsync(10 * 60_000)
+      expect(x.sent.some((c) => c.method === 'Target.detachFromTarget')).toBe(false)
+      x.release()
+      await pending
+      await vi.advanceTimersByTimeAsync(61_000)
+      expect(x.sent.some((c) => c.method === 'Target.detachFromTarget')).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('活跃订阅是租约；退订后才计时', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      const x = load()
+      const tabId = await openTab(x)
+      const sub = (await x.send({ op: 'subscribe', tabId, domains: ['Page'] })).result as { subscriptionId: number }
+      x.sent.length = 0
+      await vi.advanceTimersByTimeAsync(10 * 60_000)
+      expect(x.sent.some((c) => c.method === 'Target.detachFromTarget')).toBe(false)
+      await x.send({ op: 'unsubscribe', subscriptionId: sub.subscriptionId })
+      await vi.advanceTimersByTimeAsync(61_000)
+      expect(x.sent.some((c) => c.method === 'Target.detachFromTarget')).toBe(true)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('软断开后下一条命令透明重连：重新 attach 并重放 lifecycle / auto-attach / 订阅域 enable', async () => {
+    const x = load()
+    const tabId = await openTab(x)
+    await x.send({ op: 'subscribe', tabId, domains: ['Page'] })
+    // 模拟空闲软断开（订阅表保留；正常情况下订阅会阻止它，这里直接走同一段回收逻辑）。
+    await (x.ops as unknown as { detach: (t: number) => Promise<void> }).detach(tabId)
+    x.sent.length = 0
+    const r = await x.send({ tabId, method: 'Runtime.evaluate', params: { expression: '1' } })
+    expect(r.error).toBeUndefined()
+    const methods = x.sent.map((c) => c.method)
+    expect(methods.filter((m) => m === 'Target.attachToTarget')).toHaveLength(1)
+    expect(methods).toContain('Page.setWebLifecycleState')
+    expect(methods).toContain('Target.setAutoAttach')
+    expect(methods).toContain('Page.enable')
+    expect(methods).toContain('Runtime.evaluate')
+  })
+
+  it('softDetach=false → 永不自动断开（旧行为）', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      const x = load({ softDetach: false })
+      const tabId = await openTab(x)
+      x.sent.length = 0
+      await vi.advanceTimersByTimeAsync(10 * 60_000)
+      expect(x.sent.some((c) => c.method === 'Target.detachFromTarget')).toBe(false)
+      expect(tabId).toBeGreaterThan(0)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+})
