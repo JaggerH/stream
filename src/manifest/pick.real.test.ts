@@ -37,6 +37,7 @@ const NEVER_PICKABLE = [
   'doubao-chat-images', // 动作 recipe：把一条豆包对话里生成好的图读回来，按对话 URL 直调
   'doubao-drafts-clear', // 动作 recipe：清空豆包网页版「草稿」栏（不可恢复），只经 run_action_recipe 跑
   'doubao-image', // 动作 recipe：豆包网页版生图，经 meta.produces:"images" 申报成 /v1/images/generations 的模型
+  'douyin-collect', // 动作 recipe：批量收藏/取消收藏抖音作品（写用户账号），只经 run_action_recipe 跑
   'eastmoney-login', // 登录动作：不是内容来源，两个选择面都不该出现它
   'firecrawl-create-key',
   'firecrawl-read-key',

@@ -1,0 +1,119 @@
+{
+  "version": 2,
+  "kind": "browser",
+  "sourceId": "douyin-collect",
+  "cookieDomain": "douyin.com",
+  "_why_recipe_at_all": "收藏/取消收藏的写接口和采集那条 listcollection 一样住在站点的签名客户端后面，站外重放没有出路（见 douyin-collection.recipe.json 的 _why_recipe_at_all）。唯一不碰逆向红线的做法是让页面自己算签名：实测 2026-12-09 在登录态收藏页里，`webpackChunkdouyin_web` 暴露了一个源码同时包含 `/aweme/v1/web/aweme/collect/` 与 `collectAction` 的模块，它的导出函数 `s({ awemeId, collectAction, awemeType })` 内部就走站点自己的签名 axios 客户端。我们只按语义特征找模块、调那个函数，一行签名都不实现。",
+  "_why_entry": "入口落收藏页（`user/self?showTab=favorite_collection`），和 douyin-collection 同一页：收藏/取消收藏是这一页的主操作，页面加载完签名客户端也就绪了。只读那一半（翻页采集）仍归 douyin-collection；这条只管写。",
+  "entryUrl": "https://www.douyin.com/user/self?showTab=favorite_collection",
+  "entryWait": "load",
+  "_why_login_signals": "三个信号与 douyin-collection / douyin-search 逐字一致：`[data-e2e=\"live-avatar\"]` 是登录态阳性信号，`#login-panel-new` 是登录墙，`#captcha_container` 是风控挑战。墙与挑战必须分开——墙是「你得去登录」，挑战是「你什么都别做、等冷却」。",
+  "loginCheck": {
+    "loggedIn": "[data-e2e=\"live-avatar\"]",
+    "wall": "#login-panel-new",
+    "challenge": "#captcha_container"
+  },
+  "_why_lane": "自己一条 lane（`collect`）：一个 facility 一个 tab 且独占，和 search / collection / follow / detail 都不能共用，否则写动作会把用户正在看的 feed 或正在跑的采集冲掉。one-shot：写完就关，没有常驻的必要。",
+  "session": {
+    "facility": "douyin",
+    "laneKey": "collect",
+    "lifecycle": "one-shot",
+    "visibility": "unattended"
+  },
+  "steps": [
+    {
+      "_why": "把 aweme_ids 解析成有序去重的纯数字 ID，然后在页内按游标一条一条调站点自己的收藏函数。每次 evaluate 只处理 1 条：这样两条之间天然由 Node runner 在页外睡 policy.minActionIntervalMs（1500ms），既避开后台 tab 把 setTimeout 钳到约 1 秒一跳的坑，也不会并发撞抖音风控。",
+      "_why_wait": "模块/导出函数没就绪时不抛——先返回 `{ items: [], cursor: 'w<n>', pending: true }` 把这一轮让掉，等待由 runner 在页外做（吃 minActionIntervalMs）。`pending: true` + `pendingField` 是命脉：没有它，runner 连着两轮 fresh=0 会静默收工、0 条、不报错。前 4 轮让，第 5 轮还没找到就抛——让到底等于把一次真失败变成一次安静的空结果。",
+      "_why_dry_run": "dry_run 只做三件事：解析参数、确认登录态由 runner 的 loginCheck 把关、在 webpackChunk* 里真的定位到 `/aweme/v1/web/aweme/collect/` 导出函数。一条写请求都不发，直接回全部 dry_run 项，供调用方先看清单再决定要不要真跑。",
+      "_why_error": "返回值只认 `statusCode`（兼容 snake_case 的 `status_code`）且必须严格等于 0；非 0 一律抛错并带上 awemeId / code / statusMsg，绝不静默吞掉。`action` / `aweme_ids` 这类调用方输入错误带 `input-error: ` 前缀——runner 据此判 EvaluateInputError 而不是 drift，不会把一份完好的 recipe 关进隔离。",
+      "kind": "evaluate",
+      "itemsAt": "items",
+      "cursorField": "cursor",
+      "pendingField": "pending",
+      "maxPages": 105,
+      "call": "async (cursor, num, params) => { const TAG = 'douyin-collect'; const P = '/aweme/v1/web/aweme/collect/'; const ATTEMPTS = 5; const raw = params && params.aweme_ids != null ? String(params.aweme_ids) : ''; const ids = []; const seen = {}; for (const seg of raw.split(/[\\s,，、;；]+/)) { const t = String(seg || '').trim(); if (!t) continue; const m = t.match(/\\/(?:video|note)\\/(\\d{10,25})/); const id = m ? m[1] : (/^\\d{10,25}$/.test(t) ? t : ''); if (!id || seen[id]) continue; seen[id] = true; ids.push(id); } if (!ids.length) throw new Error('input-error: ' + TAG + ': aweme_ids 里没有解析出任何作品 ID（支持 1~100 个作品 ID，或 douyin.com/video/<id> / share/video/<id> 链接，逗号/空白/换行分隔）'); if (ids.length > 100) throw new Error('input-error: ' + TAG + ': 一次最多 100 个作品 ID，收到 ' + ids.length + ' 个'); const action = String((params && params.action) || 'uncollect'); if (action !== 'collect' && action !== 'uncollect') throw new Error('input-error: ' + TAG + ': action 只能是 \"uncollect\" 或 \"collect\"，给的是 ' + JSON.stringify(action)); const collectAction = action === 'collect' ? 1 : 0; const dryRun = !!params && (params.dry_run === true || params.dry_run === 'true'); const c = String(cursor || ''); const waiting = c.charAt(0) === 'w'; const attempt = waiting ? Number(c.slice(1)) : 1; const again = (why) => { if (attempt >= ATTEMPTS) throw new Error(TAG + ': ' + ATTEMPTS + ' 轮都没找到站点收藏接口模块（最后一次：' + why + '）'); return { items: [], cursor: 'w' + (attempt + 1), pending: true }; }; let mod = null; for (const ck of Object.keys(window)) { if (ck.indexOf('webpackChunk') !== 0) continue; const chunk = window[ck]; if (!chunk || typeof chunk.push !== 'function') continue; let req; try { chunk.push([[Math.random()], {}, r => req = r]); } catch (e) { continue; } if (!req || !req.m) continue; for (const id of Object.keys(req.m)) { let s; try { s = req.m[id].toString(); } catch (e) { continue; } if (s.indexOf(P) > -1 && s.indexOf('collectAction') > -1) { mod = req(id); break; } } if (mod) break; } if (!mod) return again('webpackChunk* 里没有同时包含 ' + P + ' 与 collectAction 的模块（页面还没加载完，或 webpack 布局变了）'); const fn = Object.keys(mod).map(k => mod[k]).find(f => { try { return typeof f === 'function' && f.toString().indexOf(P) > -1; } catch (e) { return false; } }); if (!fn) return again('模块里没有源码包含 ' + P + ' 的导出函数'); const mk = (id, statusMsg) => ({ guid: id + ':' + action, awemeId: id, action: action, status: dryRun ? 'dry_run' : 'ok', statusCode: 0, statusMsg: dryRun ? 'dry_run' : String(statusMsg || ''), ok: true }); if (dryRun) return { items: ids.map(id => mk(id, '')), cursor: '' }; const idx = waiting ? 0 : (c ? Number(c) : 0); if (!Number.isInteger(idx) || idx < 0 || idx >= ids.length) throw new Error(TAG + ': 游标 ' + JSON.stringify(c) + ' 越界（共 ' + ids.length + ' 条）'); const awemeId = ids[idx]; const res = await Promise.race([fn({ awemeId: awemeId, collectAction: collectAction }), new Promise((_, rej) => setTimeout(() => rej(new Error('douyin-collect: timeout after 8s (possible captcha overlay)')), 8000))]); const code = res && (res.statusCode ?? res.status_code); if (code !== 0) { const msg = res && (res.statusMsg ?? res.status_msg); throw new Error(TAG + ': ' + awemeId + ' ' + action + ' 被站点拒绝 statusCode=' + code + ' statusMsg=' + String(msg || '')); } const statusMsg = res && (res.statusMsg ?? res.status_msg); const next = idx + 1; return { items: [mk(awemeId, statusMsg)], cursor: next < ids.length ? String(next) : '' }; }"
+    }
+  ],
+  "_why_observers_empty": "空数组不是省略：canonical browser recipe 的校验要求 steps 与 observers 两个数组都在场。条目全部由 evaluate step 自己产出，这一页也没有「写完之后自动发一发可拦的响应」这回事。",
+  "observers": [],
+  "_why_output": "动作 recipe 的每一项就是一条写回执：guid = awemeId:action（同一条作品收藏与取消收藏是两条不同的回执），其余字段恒等映射。targetCount 100 与 params_schema 的 1~100 上限对齐。",
+  "output": {
+    "itemsAt": "items",
+    "dedupeBy": "guid",
+    "targetCount": 100,
+    "mapping": {
+      "guid": "guid",
+      "awemeId": "awemeId",
+      "action": "action",
+      "status": "status",
+      "statusCode": "statusCode",
+      "statusMsg": "statusMsg",
+      "ok": "ok"
+    }
+  },
+  "_why_min_action_interval": "每次 evaluate 只写一条，两条之间的间隔由 runner 在页外睡 max(minActionIntervalMs, 900+抖动)。给 1500ms 是收藏/取消收藏这类写动作的保守节奏：太快会撞抖音风控，太慢则 100 条要跑 150 秒以上。maxTaskMs 240s 覆盖 100 条 + 模块加载的等待轮。",
+  "policy": {
+    "minActionIntervalMs": 1500,
+    "maxTaskMs": 240000
+  },
+  "meta": {
+    "action": true,
+    "_why_action": "写用户账号（收藏 / 取消收藏），归 write，只经 run_action_recipe / POST /api/recipes/action 跑；meta.action:true 让它落进 ActionRecipeBlockedError 那道闸，模型经 stream_read / 定时调度不能碰它。",
+    "effects": [
+      "write"
+    ],
+    "discoverable": false,
+    "_why_pick_in": "动作 recipe 不是内容源：两个选择面都不出现，只能按 sourceId 直调。",
+    "pick_in": [],
+    "capabilities": [],
+    "type": "post",
+    "title": "抖音收藏/取消收藏",
+    "description": "抖音作品收藏 / 取消收藏 · 支持单个或批量 aweme_ids（作品 ID 或 douyin.com/video/<id> 链接，逗号/空白/换行分隔），在登录态后台页内调站点自己的签名接口写入；dry_run:true 只解析并确认接口可用，不发任何写请求。",
+    "facility": {
+      "key": "douyin",
+      "label": "抖音"
+    },
+    "homepage": "douyin.com",
+    "topics": [
+      "douyin",
+      "抖音",
+      "collection",
+      "action"
+    ],
+    "categories": [
+      "social-media",
+      "video"
+    ],
+    "rateLimit": {
+      "burst": 2,
+      "perMinute": 4,
+      "perHour": 30,
+      "bucket": "douyin-collect"
+    },
+    "_why_rateLimit": "写腿单独一个桶，叠在 douyin facility 那道之上：收藏/取消收藏比读腿敏感，不该占用或挤掉采集的额度。一次最多 100 条，但那是单次运行内部的节奏（minActionIntervalMs 控制），不是调用频率。",
+    "member_timeout_ms": 250000,
+    "auth": {
+      "type": "session",
+      "facility": "douyin",
+      "login": "cookie",
+      "cookieDomain": "douyin.com"
+    },
+    "params_schema": {
+      "aweme_ids": {
+        "type": "string",
+        "required": true,
+        "description": "1~100 个抖音作品 ID，或 douyin.com/video/<id> / share/video/<id> 链接；逗号、空白或换行分隔，按原顺序去重。"
+      },
+      "action": {
+        "type": "string",
+        "required": false,
+        "description": "uncollect（取消收藏，默认）或 collect（收藏）；其它值直接报错。"
+      },
+      "dry_run": {
+        "type": "boolean",
+        "required": false,
+        "description": "默认 false。为 true 时只解析参数并确认站点收藏接口可用，不发起任何写请求，直接返回全部 dry_run 回执。"
+      }
+    }
+  }
+}
