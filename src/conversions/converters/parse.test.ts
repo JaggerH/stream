@@ -140,4 +140,154 @@ describe('ocr 分支（原 parse converter）', () => {
     expect(ocrImagesDeps.ocr).not.toHaveBeenCalled()
     expect(rec.ladder?.via).toBe('zhipu')
   })
+
+  describe('过期图床（403/404/410）一次性回退重拉', () => {
+    const pickImages = (m: Array<{ kind: string; url?: string }> | undefined) =>
+      (m ?? []).filter((x) => x.kind === 'image').map((x) => x.url ?? '')
+
+    it('单图 403 失败 → 调一次 refreshMediaByUrl 换新鲜图片并重试成功', async () => {
+      const freshMedia = [{ kind: 'image' as const, url: 'https://fresh.example/1.jpg' }]
+      const refreshMediaByUrl = vi.fn(async () => freshMedia)
+      const resolveSource = vi.fn(async (media: Array<{ kind: string; url?: string }> | undefined) => {
+        if (media?.[0]?.url === 'https://expired.example/1.jpg') {
+          throw new Error('HTTP 403 Forbidden')
+        }
+        return { bytes: new Uint8Array([9]), mime: 'image/jpeg' }
+      })
+      const { runner, deps } = setup({
+        resolveSource,
+        resolveImages: pickImages,
+        refreshMediaByUrl,
+      } as never)
+      const staleMedia = [{ kind: 'image' as const, url: 'https://expired.example/1.jpg' }]
+      const { record } = runner.start('extract', 'item-expired-single', {
+        options: {
+          url: 'https://www.douyin.com/note/7309876543210987654',
+          media: staleMedia,
+          content: { archetype: 'gallery' as const, media: staleMedia },
+        },
+      })
+      await settle()
+      const rec = runner.get(record.id)!
+      expect(rec.status).toBe('done')
+      expect(rec.result).toEqual({ text: '# hello', format: 'markdown', branch: 'ocr' })
+      expect(refreshMediaByUrl).toHaveBeenCalledTimes(1)
+      expect(refreshMediaByUrl).toHaveBeenCalledWith('https://www.douyin.com/note/7309876543210987654', expect.anything())
+      expect(resolveSource).toHaveBeenCalledTimes(2)
+      expect(deps.parse).toHaveBeenCalledTimes(1)
+    })
+
+    it('单图回退重拉返回多图 → 切换走多图 OCR 管线并成功', async () => {
+      const freshMedia = [
+        { kind: 'image' as const, url: 'https://fresh.example/1.jpg' },
+        { kind: 'image' as const, url: 'https://fresh.example/2.jpg' },
+      ]
+      const refreshMediaByUrl = vi.fn(async () => freshMedia)
+      const { runner, ocrImagesDeps } = setup({
+        resolveSource: vi.fn(async () => null),
+        resolveImages: pickImages,
+        refreshMediaByUrl,
+      } as never)
+      const staleMedia = [{ kind: 'image' as const, url: 'https://expired.example/1.jpg' }]
+      const { record } = runner.start('extract', 'item-single-to-multi', {
+        options: {
+          url: 'https://www.douyin.com/note/7309876543210987654',
+          media: staleMedia,
+          content: { archetype: 'gallery' as const, media: staleMedia },
+        },
+      })
+      await settle()
+      const rec = runner.get(record.id)!
+      expect(rec.status).toBe('done')
+      expect(refreshMediaByUrl).toHaveBeenCalledTimes(1)
+      expect(ocrImagesDeps.fetchBytes).toHaveBeenCalledTimes(2)
+      expect((rec.result as { text: string }).text).toContain('https://fresh.example/1.jpg')
+      expect((rec.result as { text: string }).text).toContain('https://fresh.example/2.jpg')
+    })
+
+    it('多图全部 403/拉图失败 → 调一次 refreshMediaByUrl 换新鲜图片重跑 ocrArticleImages 成功', async () => {
+      const staleMedia = [
+        { kind: 'image' as const, url: 'https://expired.example/1.jpg' },
+        { kind: 'image' as const, url: 'https://expired.example/2.jpg' },
+      ]
+      const freshMedia = [
+        { kind: 'image' as const, url: 'https://fresh.example/1.jpg' },
+        { kind: 'image' as const, url: 'https://fresh.example/2.jpg' },
+      ]
+      const refreshMediaByUrl = vi.fn(async () => freshMedia)
+      const fetchBytes = vi.fn(async (url: string) => {
+        if (url.includes('expired.example')) throw new Error('HTTP 403 Forbidden')
+        return { bytes: new Uint8Array([2]), mime: 'image/jpeg' }
+      })
+      const ocr = vi.fn(async () => '新鲜图文字')
+      const { runner } = setup({
+        resolveImages: pickImages,
+        ocrImages: () => ({ fetchBytes, ocr }),
+        refreshMediaByUrl,
+      } as never)
+      const { record } = runner.start('extract', 'item-expired-multi', {
+        options: {
+          url: 'https://www.douyin.com/note/7309876543210987654',
+          media: staleMedia,
+          content: { archetype: 'gallery' as const, media: staleMedia },
+        },
+      })
+      await settle()
+      const rec = runner.get(record.id)!
+      expect(rec.status).toBe('done')
+      expect(refreshMediaByUrl).toHaveBeenCalledTimes(1)
+      const text = (rec.result as { text: string }).text
+      expect(text).toContain('![图 1](https://fresh.example/1.jpg)')
+      expect(text).toContain('图中文字：新鲜图文字')
+      expect(text).not.toContain('403')
+    })
+
+    it('防死循环：重拉后的新图依然 403 时，单图与多图路径均最多调用 refreshMediaByUrl 1 次', async () => {
+      // 单图持续 403
+      const singleRefresh = vi.fn(async () => [{ kind: 'image' as const, url: 'https://still-403.example/1.jpg' }])
+      const singleSetup = setup({
+        resolveSource: vi.fn(async () => { throw new Error('HTTP 403 Forbidden') }),
+        resolveImages: pickImages,
+        refreshMediaByUrl: singleRefresh,
+      } as never)
+      const staleSingle = [{ kind: 'image' as const, url: 'https://expired.example/1.jpg' }]
+      const r1 = singleSetup.runner.start('extract', 'item-loop-1', {
+        options: {
+          url: 'https://www.douyin.com/note/1',
+          media: staleSingle,
+          content: { archetype: 'gallery' as const, media: staleSingle },
+        },
+      })
+      await settle()
+      expect(singleSetup.runner.get(r1.record.id)!.status).toBe('error')
+      expect(singleRefresh).toHaveBeenCalledTimes(1)
+
+      // 多图持续取不到图（fetchBytes 返回 null，同生产 safeFetchResponse 对 403/404/410 的行为）
+      const multiRefresh = vi.fn(async () => [
+        { kind: 'image' as const, url: 'https://still-404.example/1.jpg' },
+        { kind: 'image' as const, url: 'https://still-404.example/2.jpg' },
+      ])
+      const multiSetup = setup({
+        resolveImages: pickImages,
+        ocrImages: () => ({ fetchBytes: vi.fn(async () => null), ocr: vi.fn(async () => null) }),
+        refreshMediaByUrl: multiRefresh,
+      } as never)
+      const staleMulti = [
+        { kind: 'image' as const, url: 'https://expired.example/1.jpg' },
+        { kind: 'image' as const, url: 'https://expired.example/2.jpg' },
+      ]
+      const r2 = multiSetup.runner.start('extract', 'item-loop-2', {
+        options: {
+          url: 'https://www.douyin.com/note/2',
+          media: staleMulti,
+          content: { archetype: 'gallery' as const, media: staleMulti },
+        },
+      })
+      await settle()
+      const rec2 = multiSetup.runner.get(r2.record.id)!
+      expect(rec2.status).toBe('done')
+      expect((rec2.result as { text: string }).text).toContain('[未识别：取不到图片]')
+      expect(multiRefresh).toHaveBeenCalledTimes(1)
+    })
+  })
 })

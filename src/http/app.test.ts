@@ -1187,6 +1187,85 @@ describe('HTTP API', () => {
     })
   })
 
+  describe('POST /api/streams/:id/refresh（可选回填参数与游标透传）', () => {
+    it('空 body 向后兼容 200，单参调用 refreshStream(id) 并原样回传', async () => {
+      const refreshStream = vi.fn(async () => ({ fetched: 10, written: 3 }))
+      const app = build(undefined, { service: { refreshStream } as never })
+      const res = await app.request('/api/streams/my-fav/refresh', { method: 'POST' })
+      expect(res.status).toBe(200)
+      expect(await res.json()).toEqual({ fetched: 10, written: 3 })
+      expect(refreshStream).toHaveBeenCalledWith('my-fav')
+    })
+
+    it('支持 { params: { target_count, start_cursor } } 并透出 next_cursor / has_more', async () => {
+      const refreshStream = vi.fn(async () => ({
+        fetched: 100,
+        written: 80,
+        next_cursor: '1787688605516703',
+        has_more: true,
+      }))
+      const app = build(undefined, { service: { refreshStream } as never })
+      const res = await app.request('/api/streams/my-fav/refresh', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ params: { target_count: 200, start_cursor: '0' } }),
+      })
+      expect(res.status).toBe(200)
+      expect(await res.json()).toEqual({
+        fetched: 100,
+        written: 80,
+        next_cursor: '1787688605516703',
+        has_more: true,
+      })
+      expect(refreshStream).toHaveBeenCalledWith('my-fav', { target_count: 200, start_cursor: '0' })
+    })
+
+    it('友好兼容顶层 { target_count: "150", start_cursor: "c2" }（数字字符串转正整数）', async () => {
+      const refreshStream = vi.fn(async () => ({ fetched: 50, written: 50, next_cursor: null, has_more: false }))
+      const app = build(undefined, { service: { refreshStream } as never })
+      const res = await app.request('/api/streams/my-fav/refresh', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ target_count: '150', start_cursor: 'c2' }),
+      })
+      expect(res.status).toBe(200)
+      expect(await res.json()).toEqual({ fetched: 50, written: 50, next_cursor: null, has_more: false })
+      expect(refreshStream).toHaveBeenCalledWith('my-fav', { target_count: 150, start_cursor: 'c2' })
+    })
+
+    it('未知字段与非法参数类型返回 400（遵循 strict-input 提示）', async () => {
+      const refreshStream = vi.fn(async () => ({ fetched: 0, written: 0 }))
+      const app = build(undefined, { service: { refreshStream } as never })
+
+      const unknown = await app.request('/api/streams/my-fav/refresh', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ targetCount: 200 }),
+      })
+      expect(unknown.status).toBe(400)
+      expect((await unknown.json()).error.message).toContain('target_count')
+
+      for (const badBody of [
+        'not-json',
+        '[]',
+        JSON.stringify({ target_count: 0 }),
+        JSON.stringify({ target_count: -5 }),
+        JSON.stringify({ target_count: 'abc' }),
+        JSON.stringify({ target_count: true }),
+        JSON.stringify({ start_cursor: 12345 }),
+        JSON.stringify({ params: 'not-an-object' }),
+      ]) {
+        const r = await app.request('/api/streams/my-fav/refresh', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: badBody,
+        })
+        expect(r.status, badBody).toBe(400)
+      }
+      expect(refreshStream).not.toHaveBeenCalled()
+    })
+  })
+
 })
 
 

@@ -231,7 +231,7 @@ export interface ReplayAdapterDeps {
     params: Record<string, string>,
     manifest: SourceManifest,
     signal?: AbortSignal,
-  ) => Promise<unknown[] | undefined>
+  ) => Promise<unknown[] | AdapterFetchResult | undefined>
 }
 
 /**
@@ -531,18 +531,23 @@ export class ReplayAdapter implements Adapter {
       throw new NeedsLoginError(manifest.id, ...facilityOf(manifest))
     }
 
-    let sessionItems: unknown[] | undefined
+    let sessionGot: unknown[] | AdapterFetchResult | undefined
     try {
-      sessionItems = await this.deps.sessionFetch?.(recipe, stringParams, manifest, context?.signal)
+      sessionGot = await this.deps.sessionFetch?.(recipe, stringParams, manifest, context?.signal)
     } catch (e) {
       if (e instanceof ReplayDriftError) {
         this.noteDrift(manifest.id, recipe.version, e.assertDesc)
       }
       throw e
     }
-    if (sessionItems !== undefined) {
+    if (sessionGot !== undefined) {
       this.deps.ledger?.recordSuccess(manifest.id)
-      return stampHarvestOrder(sessionItems as MappedItem[], recipe).map(toDataItem)
+      const rawItems = Array.isArray(sessionGot) ? sessionGot : sessionGot.items
+      const mapped = stampHarvestOrder(rawItems as MappedItem[], recipe).map(toDataItem)
+      if (!Array.isArray(sessionGot) && sessionGot.pagination) {
+        return { ...sessionGot, items: mapped }
+      }
+      return mapped
     }
 
     // 采集环境前置（Chrome 连着中继吗？没连就唤起）。放在 makeLauncher 之前，因为 launcher 一旦
@@ -580,7 +585,8 @@ export class ReplayAdapter implements Adapter {
         throw new ReplayDriftError(reason, 0)
       }
       this.deps.ledger?.recordSuccess(manifest.id)
-      return result.items.map(toDataItem)
+      const mapped = result.items.map(toDataItem)
+      return result.pagination ? { items: mapped, pagination: result.pagination } : mapped
     }
 
     try {

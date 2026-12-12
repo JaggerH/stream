@@ -91,6 +91,29 @@ class EvaluateDriftError extends Error {
  */
 export const INPUT_ERROR_PREFIX = 'input-error: '
 
+/**
+ * Chrome CDP `Runtime.evaluate` 抛回来的异常文本通常带前导错误类型名（例如
+ * `"Error: input-error: ..."` 或 `"Uncaught Error: input-error: ..."`），
+ * 与单测里直接 `new Error('input-error: ...').message` 不同。先剥掉可选前导错误名再匹配
+ * `INPUT_ERROR_PREFIX`，避免现网把输入错误误判为 `EvaluateDriftError` 并在 3 次后隔离完好的源。
+ */
+const CDP_ERROR_PREFIX_RE = /^(?:(?:Uncaught\s+)?[A-Za-z]*Error:\s*)+/
+
+export function extractInputErrorMessage(msg: string): string | null {
+  const stripped = msg.replace(CDP_ERROR_PREFIX_RE, '')
+  return stripped.startsWith(INPUT_ERROR_PREFIX) ? stripped.slice(INPUT_ERROR_PREFIX.length) : null
+}
+
+/** 历史深翻回填（`params.target_count`）的安全上限：防止单次拉取过多页触发站点风控。 */
+export const DYNAMIC_TARGET_COUNT_CAP = 400
+export const DYNAMIC_MAX_PAGES_CAP = 25
+export const DYNAMIC_MAX_TASK_MS_CAP = 300_000
+
+export interface RecipePaginationState {
+  next_cursor: string | null
+  has_more: boolean
+}
+
 class EvaluateInputError extends Error {
   constructor(message: string) {
     super(message)
@@ -166,6 +189,8 @@ export interface RecipeRunOutcome {
   scene?: FailureScene
   /** 只在 `outcome:'siteError'` 时有：站点报了什么、recipe 判它该怎么重试。 */
   siteError?: SiteErrorReport
+  /** 仅当 evaluate step 声明了 `hasMoreField` 时携带：末页的下一页游标与是否还有更多。 */
+  pagination?: RecipePaginationState
 }
 
 export interface RecipeRunnerOptions {
@@ -478,6 +503,14 @@ interface StepContext {
   ) => Promise<unknown>
   /** `locate` 步缺省 `ordered` 时的账本（见 `RecipeRunnerOptions.orderedFor`）。 */
   orderedFor?: (facility: string) => string[]
+  /** 本次运行的目标条数（默认 `recipe.output.targetCount`，传入 `params.target_count` 时按安全上限动态放宽）。 */
+  effectiveTargetCount: number
+  /** 调用方是否显式传了合法的 `params.target_count`。 */
+  hasDynamicTarget: boolean
+  /** 调用方是否传入了非零 `params.start_cursor`（历史分片回填模式：不把首屏无关条目计入翻页停机）。 */
+  isBackfillSlice: boolean
+  /** evaluate 步记录的末页分页状态（仅在声明了 `hasMoreField` 时写入）。 */
+  pagination?: RecipePaginationState
 }
 
 /**
@@ -545,10 +578,16 @@ async function runEvaluateStep(ctx: StepContext, step: EvaluateStep, index: numb
   const { driver, observers, params, probe } = ctx
   if (!driver.evalJson) throw new Error('recipe requires in-page evaluate capability')
   const pageSize = step.pageSize ?? 20
-  const maxPages = step.maxPages ?? 30
+  const baseMaxPages = step.maxPages ?? 30
+  const maxPages = ctx.hasDynamicTarget
+    ? Math.min(Math.max(baseMaxPages, Math.ceil(ctx.effectiveTargetCount / pageSize) + 4), DYNAMIC_MAX_PAGES_CAP)
+    : baseMaxPages
+  // 历史分片回填（传入非零 start_cursor）时，首屏页面自己发的 cursor=0 会被 network observer 拦到；
+  // 停机计数改为只看 evaluate 步自身采到的条数（stepItemCount），保证从 start_cursor 往下翻满所需历史条数。
+  const collectedCount = () => (ctx.isBackfillSlice ? observers.stepItemCount() : observers.items().length)
   let cursor = ''
   let emptyStreak = 0
-  for (let page = 0; page < maxPages && observers.items().length < ctx.recipe.output.targetCount; page++) {
+  for (let page = 0; page < maxPages && collectedCount() < ctx.effectiveTargetCount; page++) {
     if (Date.now() > ctx.deadlineAt) throw new Error('recipe deadline exceeded')
     if (ctx.signal?.aborted) throw new Error('recipe cancelled')
     const expr = `(()=>{const __name=(f)=>f;return (${step.call})(${JSON.stringify(cursor)},${pageSize},${JSON.stringify(params)});})()`
@@ -559,21 +598,29 @@ async function runEvaluateStep(ctx: StepContext, step: EvaluateStep, index: numb
       const msg = e instanceof Error ? e.message : String(e)
       // 输入错误排在 drift 前面：recipe 自报「调用方给的输入不成立」（见 INPUT_ERROR_PREFIX）
       // 就**不许**落到 EvaluateDriftError —— 那一档会记漂移，三次把一份完好的 recipe 关进隔离。
-      if (msg.startsWith(INPUT_ERROR_PREFIX)) throw new EvaluateInputError(msg.slice(INPUT_ERROR_PREFIX.length))
+      const inputErr = extractInputErrorMessage(msg)
+      if (inputErr !== null) throw new EvaluateInputError(inputErr)
       throw new EvaluateDriftError(msg)
     }
     const siteError = step.siteErrorField == null ? undefined : toSiteErrorReport(getPath(body, step.siteErrorField))
     if (siteError) throw new SiteReportedError(siteError)
     const pending = step.pendingField != null && !!getPath(body, step.pendingField)
+    const next = step.cursorField == null ? null : getPath(body, step.cursorField)
+    const nextStr = next == null ? '' : String(next)
     if (!pending) {
       const { fresh } = observers.offer({ items: getPath(body, step.itemsAt) })
+      if (step.hasMoreField != null) {
+        const rawHasMore = getPath(body, step.hasMoreField)
+        const hasMore = Boolean(rawHasMore) && nextStr !== ''
+        ctx.pagination = { next_cursor: hasMore ? nextStr : null, has_more: hasMore }
+      }
       // two consecutive fresh-0 pages = the stream is repeating → stop
       if (fresh === 0 && ++emptyStreak >= 2) break
       if (fresh > 0) emptyStreak = 0
     }
-    const next = step.cursorField == null ? null : getPath(body, step.cursorField)
-    cursor = next == null ? '' : String(next)
+    cursor = nextStr
     if (!cursor) break
+    if (page + 1 >= maxPages || collectedCount() >= ctx.effectiveTargetCount) break
     if (step.pumpFrames && driver.shotViewport) await driver.shotViewport().catch(() => null)   // 后台标签出一帧，见 EvaluateStep.pumpFrames
     await driver.sleep(Math.max(ctx.minInterval, 900 + (page % 3) * 400))
   }
@@ -696,7 +743,7 @@ async function runActionStep(ctx: StepContext, step: RecipeAction, index: number
     await observers.observe('after-step')
   }
   const stepTrace = (await runActions([step], driver, makeRandom(ctx.seed), {
-    get done() { return observers.items().length >= recipe.output.targetCount },
+    get done() { return observers.items().length >= ctx.effectiveTargetCount },
     get size() { return observers.items().length },
   }, {
     cookieDomain: recipe.cookieDomain, params: ctx.params, entryWait: recipe.entryWait, onTick, stepIndex: index,
@@ -799,7 +846,23 @@ export class RecipeRunner {
     // 收集器活在这一次运行的作用域里，运行一结束就随它一起消失——不落盘、不进 items、不进 trace。
     const wantsNetworkSecret = recipe.extract?.from?.network != null
     const capturedBodies: Array<{ url: string; text: string }> = []
-    const observers = new ObserverPipeline(driver, recipe.observers, recipe.output, {
+    // 可选动态回填参数：target_count 按安全硬上限 400 封顶；start_cursor 非空且非 '0' 标记为历史分片回填。
+    const rawTarget = params.target_count
+    const parsedTarget = rawTarget !== undefined && rawTarget !== '' ? Number(rawTarget) : NaN
+    const hasDynamicTarget = Number.isFinite(parsedTarget) && parsedTarget > 0
+    const effectiveTargetCount = hasDynamicTarget
+      ? Math.min(Math.floor(parsedTarget), DYNAMIC_TARGET_COUNT_CAP)
+      : recipe.output.targetCount
+    const startCursor = typeof params.start_cursor === 'string' ? params.start_cursor.trim() : ''
+    const isBackfillSlice = startCursor !== '' && startCursor !== '0'
+    const effectiveOutput = effectiveTargetCount !== recipe.output.targetCount
+      ? { ...recipe.output, targetCount: effectiveTargetCount }
+      : recipe.output
+    const observerTargetCount = isBackfillSlice ? effectiveTargetCount + 20 : effectiveTargetCount
+    const effectiveObservers = (hasDynamicTarget || isBackfillSlice)
+      ? recipe.observers.map((o) => (o.input ? { ...o, input: { ...o.input, targetCount: observerTargetCount } } : o))
+      : recipe.observers
+    const observers = new ObserverPipeline(driver, effectiveObservers, effectiveOutput, {
       ...opts, params,
       onItems: this.onLiveItems ? (items) => this.onLiveItems!(recipe.sourceId, items) : undefined,
       onRawBody: wantsNetworkSecret ? (url, text) => { capturedBodies.push({ url, text }) } : undefined,
@@ -812,7 +875,12 @@ export class RecipeRunner {
     // harvested nothing at all (an empty 推荐 refresh).
     const capturesLoad = recipe.observers?.some((o) => o.kind === 'network') ?? false
     const seed = crypto.randomInt(0, 2 ** 31 - 1)
-    const deadlineAt = recipe.policy?.maxTaskMs != null ? Date.now() + recipe.policy.maxTaskMs : Infinity
+    let effectiveMaxTaskMs = recipe.policy?.maxTaskMs
+    if (effectiveMaxTaskMs != null && effectiveTargetCount > recipe.output.targetCount) {
+      const scaled = Math.ceil((effectiveTargetCount / Math.max(1, recipe.output.targetCount)) * effectiveMaxTaskMs)
+      effectiveMaxTaskMs = Math.min(DYNAMIC_MAX_TASK_MS_CAP, Math.max(effectiveMaxTaskMs, scaled))
+    }
+    const deadlineAt = effectiveMaxTaskMs != null ? Date.now() + effectiveMaxTaskMs : Infinity
     const minInterval = recipe.policy?.minActionIntervalMs ?? 0
     const trace: ActionTrace[] = []
     let restorePending: 'back' | 'entry' | undefined
@@ -920,6 +988,9 @@ export class RecipeRunner {
       driver, recipe, params, probe, observers, trace, deadlineAt, minInterval, signal: opts.signal, seed,
       call: this.call,
       orderedFor: opts.orderedFor,
+      effectiveTargetCount,
+      hasDynamicTarget,
+      isBackfillSlice,
     }
     try {
       await observers.start()
@@ -1073,7 +1144,12 @@ export class RecipeRunner {
         // A probe recipe (allowEmpty) treats "nothing harvested" as a legitimate ok result —
         // a dead/empty share is data, not a source failure. Drift above still wins, so a moved
         // response shape is never masked as an empty target.
-        if (recipe.allowEmpty) return withExtract({ outcome: 'ok', items, trace, timing: probe.timings() })
+        if (recipe.allowEmpty) {
+          return withExtract({
+            outcome: 'ok', items, trace, timing: probe.timings(),
+            ...(ctx.pagination ? { pagination: ctx.pagination } : {}),
+          })
+        }
         // Name WHERE it ended up and WHAT the observers saw — an empty harvest is otherwise
         // indistinguishable from a page that never loaded, a moved shape, or a missing identity.
         const at = driver.currentUrl ? await driver.currentUrl().catch(() => undefined) : undefined
@@ -1082,7 +1158,10 @@ export class RecipeRunner {
         throw new EmptyHarvestError('blocked', `recipe produced no items${detail ? ` (${detail})` : ''}`)
       }
       probe.summary(items.length)
-      return withExtract({ outcome: 'ok', items, trace, timing: probe.timings() })
+      return withExtract({
+        outcome: 'ok', items, trace, timing: probe.timings(),
+        ...(ctx.pagination ? { pagination: ctx.pagination } : {}),
+      })
     } catch (error) {
       let reason = error instanceof Error ? error.message : String(error)
       let outcome: RecipeRunOutcome['outcome'] =

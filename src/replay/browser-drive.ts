@@ -15,6 +15,7 @@ export interface RunBrowserOutcome {
   trace: ActionTrace[]
   seed: number
   driftReason: string | null
+  pagination?: { next_cursor: string | null; has_more: boolean }
 }
 
 /**
@@ -288,6 +289,7 @@ export async function runBrowserRecipe(
     // rendered cards on each scroll tick (onTick). Only one path is armed.
     const domState = { sawAnyCard: false }
     let evalError: string | null = null
+    let evalPagination: { next_cursor: string | null; has_more: boolean } | undefined
     let onTick: (() => Promise<void>) | undefined
     let responseHandler: ((resp: any) => void) | undefined
 
@@ -337,10 +339,15 @@ export async function runBrowserRecipe(
         }
         const batch = getPath(resp, ev.itemsAt)
         const { fresh } = accumulator.offer({ items: batch })
+        const next = getPath(resp, ev.cursorField)
+        const nextStr = next == null ? '' : String(next)
+        if (ev.hasMoreField != null) {
+          const hasMore = Boolean(getPath(resp, ev.hasMoreField)) && nextStr !== ''
+          evalPagination = { next_cursor: hasMore ? nextStr : null, has_more: hasMore }
+        }
         // two consecutive fresh-0 pages = the recommendation stream is repeating → stop
         if (fresh === 0) { if (++emptyStreak >= 2) break } else emptyStreak = 0
-        const next = getPath(resp, ev.cursorField)
-        cursor = next == null ? '' : String(next)
+        cursor = nextStr
         if (!cursor) break
         // human-ish spacing between calls (seeded jitter would need the RNG; a small
         // varied delay is enough — this is a handful of calls, not a scroll loop)
@@ -480,7 +487,8 @@ export async function runBrowserRecipe(
       items: accumulator.items(),
       trace: actionsTrace,
       seed: actualSeed,
-      driftReason: null
+      driftReason: null,
+      ...(evalPagination ? { pagination: evalPagination } : {}),
     }
 
   } finally {

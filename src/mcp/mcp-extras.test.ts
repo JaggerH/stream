@@ -1,5 +1,7 @@
 import { describe, it, expect, vi } from 'vitest'
 import { buildMcpExtras, type McpExtrasDeps } from './mcp-extras.ts'
+import { toolCatalog } from './tool-catalog.ts'
+import type { StreamService } from './tools.ts'
 
 // 收发都用 McpExtrasDeps（不是 `Partial<Boot>`）：`conversions` / `readUrl` 在 deps 上是**必有**
 // 字段，漏接线是 typecheck 错误而不是运行时静默少一个工具——测试的 fake 也得守同一条,
@@ -359,6 +361,151 @@ describe('McpExtras.identify（起补说话人）', () => {
     expect(extras.identify).toBeUndefined() // 还睡着 → 工具不注册
     awake = true
     expect(typeof extras.identify).toBe('function') // 醒了 → 同一份 extras 就已经给得出它
+  })
+})
+
+describe('stream_fetch_url → searchSnapshot → extract 端到端打通', () => {
+  it('抓到抖音视频返回 item_id（fetch:douyin:<vid>），紧接着 extract 直接命中快照并透传 media/url', async () => {
+    const startCalls: Array<{ kind: string; itemId: string; opts: Record<string, unknown> }> = []
+    const videoUrl = 'https://www.douyin.com/video/7301234567890123456'
+    const extras = buildMcpExtras(
+      fakeBoot({
+        links: {
+          normalize: async (raw: string) => ({ url: raw, claimed: true, platform: 'douyin' }),
+          sync: () => ({ platform: 'douyin', package: 'Douyin_TikTok_Download_API' }),
+          emitDebug: () => {},
+        } as never,
+        providerBindings: {
+          dispatch: () => 'douyin-url',
+        } as never,
+        providerExecutor: {
+          invoke: async () => ({
+            strategy: 'sequential',
+            value: {
+              platform: 'douyin',
+              title: '一条未入库抖音视频',
+              author: '抖音作者',
+              media: [{
+                kind: 'video',
+                url: 'https://v3.example/play.mp4',
+                poster: 'https://p3.example/cover.jpg',
+                duration_s: 28,
+                download_url: '/api/media/play?platform=douyin&vid=7301234567890123456&dl=1',
+                provider: 'douyin',
+                vid: '7301234567890123456',
+                page_url: videoUrl,
+              }],
+            },
+            misses: [],
+          }),
+        } as never,
+        conversions: {
+          kinds: () => [{ kind: 'extract', label: '转成文字', stages: [], available: true, options: {} }],
+          list: () => ({ items: [] }),
+          start: (kind: string, itemId: string, opts: Record<string, unknown>) => {
+            startCalls.push({ kind, itemId, opts })
+            return { record: { status: 'done', result: { text: '转写完成', format: 'plain', branch: 'stt' } }, created: true }
+          },
+        } as never,
+      }),
+    )
+
+    const tools = toolCatalog({} as StreamService, extras)
+    const fetchTool = tools.find((t) => t.name === 'stream_fetch_url')!
+    const extractTool = tools.find((t) => t.name === 'extract')!
+
+    const fetched = (await fetchTool.run({ url: videoUrl })) as Record<string, unknown>
+    expect(fetched.platform).toBe('douyin')
+    expect(fetched.title).toBe('一条未入库抖音视频')
+    expect(fetched.item_id).toBe('fetch:douyin:7301234567890123456')
+
+    const extracted = (await extractTool.run({ item: fetched.item_id })) as Record<string, unknown>
+    expect(extracted.status).toBe('done')
+    expect(startCalls).toHaveLength(1)
+    expect(startCalls[0].kind).toBe('extract')
+    expect(startCalls[0].itemId).toBe('fetch:douyin:7301234567890123456')
+    expect(startCalls[0].opts.options).toMatchObject({
+      url: videoUrl,
+      content: { archetype: 'video' },
+      media: [{
+        kind: 'video',
+        url: 'https://v3.example/play.mp4',
+        poster: 'https://p3.example/cover.jpg',
+        duration_s: 28,
+        download_url: '/api/media/play?platform=douyin&vid=7301234567890123456&dl=1',
+        provider: 'douyin',
+        vid: '7301234567890123456',
+        page_url: videoUrl,
+      }],
+    })
+    expect(startCalls[0].opts.snapshot).toEqual({
+      title: '一条未入库抖音视频',
+      source: 'fetch-url',
+      url: videoUrl,
+      poster: 'https://p3.example/cover.jpg',
+    })
+  })
+
+  it('无 provider+vid（如抖音图文 note）使用稳定 fetch:url:<hash> 句柄，同样可供 extract(OCR) 命中；失败不写快照', async () => {
+    const startCalls: Array<{ itemId: string; opts: Record<string, unknown> }> = []
+    const noteUrl = 'https://www.douyin.com/note/7309876543210987654'
+    let fail = false
+    const extras = buildMcpExtras(
+      fakeBoot({
+        links: {
+          normalize: async (raw: string) => ({ url: raw, claimed: true, platform: 'douyin' }),
+          sync: () => ({ platform: 'douyin', package: 'Douyin_TikTok_Download_API' }),
+          emitDebug: () => {},
+        } as never,
+        providerBindings: { dispatch: () => 'douyin-url' } as never,
+        providerExecutor: {
+          invoke: async () => ({
+            strategy: 'sequential',
+            value: fail
+              ? { platform: 'douyin', media: [], error: '作品已删除' }
+              : {
+                  platform: 'douyin',
+                  title: '抖音图文',
+                  media: [
+                    { kind: 'image', url: 'https://p3.example/1.jpg' },
+                    { kind: 'image', url: 'https://p3.example/2.jpg' },
+                  ],
+                },
+            misses: [],
+          }),
+        } as never,
+        conversions: {
+          kinds: () => [{ kind: 'extract', label: '转成文字', stages: [], available: true, options: {} }],
+          list: () => ({ items: [] }),
+          start: (_kind: string, itemId: string, opts: Record<string, unknown>) => {
+            startCalls.push({ itemId, opts })
+            return { record: { status: 'done', result: { text: 'OCR 文本', format: 'markdown', branch: 'ocr' } }, created: true }
+          },
+        } as never,
+      }),
+    )
+
+    const tools = toolCatalog({} as StreamService, extras)
+    const fetchTool = tools.find((t) => t.name === 'stream_fetch_url')!
+    const extractTool = tools.find((t) => t.name === 'extract')!
+
+    const okRes = (await fetchTool.run({ url: noteUrl })) as Record<string, unknown>
+    expect(String(okRes.item_id)).toMatch(/^fetch:url:[0-9a-f]{16}$/)
+    const extRes = (await extractTool.run({ item: okRes.item_id })) as Record<string, unknown>
+    expect(extRes.status).toBe('done')
+    expect(startCalls[0].opts.options).toMatchObject({
+      url: noteUrl,
+      content: { archetype: 'gallery' },
+      media: [
+        { kind: 'image', url: 'https://p3.example/1.jpg' },
+        { kind: 'image', url: 'https://p3.example/2.jpg' },
+      ],
+    })
+
+    fail = true
+    const errRes = (await fetchTool.run({ url: noteUrl })) as Record<string, unknown>
+    expect(errRes.error).toBe('作品已删除')
+    expect(errRes.item_id).toBeUndefined()
   })
 })
 

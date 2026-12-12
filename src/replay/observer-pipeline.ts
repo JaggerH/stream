@@ -391,6 +391,11 @@ export class ObserverPipeline {
     return offerAndDrain(this.stepFed, body, this.onItems)
   }
 
+  /** Number of deduped items collected directly by steps (e.g. evaluate), excluding network/DOM observers. */
+  stepItemCount(): number {
+    return this.stepFed.size
+  }
+
   async observe(trigger: 'entry' | 'after-step' | 'final'): Promise<void> {
     for (const [observer, accumulator] of this.local) {
       if (observer.trigger !== trigger) continue

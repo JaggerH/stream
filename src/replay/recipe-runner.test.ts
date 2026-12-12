@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest'
-import { RecipeRunner } from './recipe-runner.ts'
+import {
+  RecipeRunner,
+  extractInputErrorMessage,
+  DYNAMIC_TARGET_COUNT_CAP,
+} from './recipe-runner.ts'
 import { RunProbe } from './recipe-probe.ts'
 import type { PageDriver } from './actions.ts'
 import type { CanonicalBrowserRecipe } from './recipe.ts'
@@ -787,6 +791,143 @@ describe('RecipeRunner', () => {
     expect(out.reason).toMatch(/这不是一条抖音作品链接/)
     // 前缀已剥掉——消息是说给人的，不该把合同常量漏出去。
     expect(out.reason).not.toMatch(/input-error:/)
+  })
+
+  // 现网 Chrome CDP Runtime.evaluate 抛回来的异常消息带 "Error: " 前缀（"Error: input-error: ..."），
+  // 必须同样识别为 inputError 并剥离前缀，绝不落入 drift 导致 3 次后静默隔离整个源。
+  it('CDP 异常带 Error: 前缀的 input-error: 同样判 inputError，不进 drift', async () => {
+    expect(extractInputErrorMessage('input-error: bad link')).toBe('bad link')
+    expect(extractInputErrorMessage('Error: input-error: 这不是一条抖音作品链接')).toBe('这不是一条抖音作品链接')
+    expect(extractInputErrorMessage('Uncaught Error: input-error: invalid id')).toBe('invalid id')
+    expect(extractInputErrorMessage('Error: douyin-detail: 5 轮都没取到')).toBeNull()
+
+    const paged = {
+      ...recipe,
+      steps: [{ kind: 'evaluate' as const, call: '(c,n)=>c', itemsAt: 'items' }],
+      observers: [],
+      output: { itemsAt: 'items', dedupeBy: 'id', targetCount: 2, mapping: { guid: 'id' } },
+    }
+    const out = await new RecipeRunner().run(paged, {}, fakeDriver({
+      evalJson: async (expr) => {
+        if (!expr.includes('(c,n)=>c')) return null
+        throw new Error('Error: input-error: 这不是一条抖音作品链接——落地页不是 /video/<id> 或 /note/<id>')
+      },
+    }))
+    expect(out.outcome).toBe('inputError')
+    expect(out.reason).toBe('这不是一条抖音作品链接——落地页不是 /video/<id> 或 /note/<id>')
+  })
+
+  it('hasMoreField 透出末页分页游标（提前停机 has_more:true / 自然见底 has_more:false），未声明时不出现', async () => {
+    const baseEval: CanonicalBrowserRecipe = {
+      ...recipe,
+      steps: [{
+        kind: 'evaluate',
+        call: '(c,n)=>c',
+        itemsAt: 'items',
+        cursorField: 'cursor',
+        hasMoreField: 'has_more',
+        pageSize: 2,
+        maxPages: 5,
+      }],
+      observers: [],
+      output: { itemsAt: 'items', dedupeBy: 'id', targetCount: 4, mapping: { guid: 'id' } },
+    }
+    const partial = await new RecipeRunner().run(baseEval, {}, fakeDriver({
+      evalJson: async (expr) => {
+        const cur = expr.match(/\)\((""|"[^"]*")/)![1]
+        if (cur === '""') return { items: [{ id: '1' }, { id: '2' }], cursor: 'c1', has_more: true }
+        return { items: [{ id: '3' }, { id: '4' }], cursor: 'c2', has_more: true }
+      },
+    }))
+    expect(partial.outcome).toBe('ok')
+    expect(partial.items).toHaveLength(4)
+    expect(partial.pagination).toEqual({ next_cursor: 'c2', has_more: true })
+
+    const exhausted = await new RecipeRunner().run(baseEval, {}, fakeDriver({
+      evalJson: async () => ({ items: [{ id: '1' }], cursor: '', has_more: false }),
+    }))
+    expect(exhausted.outcome).toBe('ok')
+    expect(exhausted.pagination).toEqual({ next_cursor: null, has_more: false })
+
+    const withoutHasMore: CanonicalBrowserRecipe = {
+      ...recipe,
+      steps: [{ kind: 'evaluate', call: '(c,n)=>c', itemsAt: 'items', cursorField: 'cursor', pageSize: 2, maxPages: 5 }],
+      observers: [],
+      output: { itemsAt: 'items', dedupeBy: 'id', targetCount: 2, mapping: { guid: 'id' } },
+    }
+    const plain = await new RecipeRunner().run(withoutHasMore, {}, fakeDriver({
+      evalJson: async () => ({ items: [{ id: '1' }, { id: '2' }], cursor: 'c1' }),
+    }))
+    expect(plain.outcome).toBe('ok')
+    expect(plain.pagination).toBeUndefined()
+  })
+
+  it('params.target_count 动态放宽目标条数与页数并受硬上限 400 封顶；start_cursor 历史分片不被首屏观察者提前吃满', async () => {
+    // 1) target_count=500 被硬封顶到 DYNAMIC_TARGET_COUNT_CAP (400)
+    const paged: CanonicalBrowserRecipe = {
+      ...recipe,
+      steps: [{
+        kind: 'evaluate',
+        call: '(c,n)=>c',
+        itemsAt: 'items',
+        cursorField: 'cursor',
+        hasMoreField: 'has_more',
+        pageSize: 20,
+        maxPages: 6,
+      }],
+      observers: [],
+      output: { itemsAt: 'items', dedupeBy: 'id', targetCount: 100, mapping: { guid: 'id' } },
+    }
+    let idx = 0
+    const capped = await new RecipeRunner().run(paged, { target_count: '999' }, fakeDriver({
+      evalJson: async () => {
+        const batch = Array.from({ length: 20 }, (_, i) => ({ id: `item-${idx * 20 + i}` }))
+        idx++
+        return { items: batch, cursor: `c${idx}`, has_more: true }
+      },
+    }))
+    expect(capped.outcome).toBe('ok')
+    expect(capped.items).toHaveLength(DYNAMIC_TARGET_COUNT_CAP)
+    expect(capped.pagination).toEqual({ next_cursor: 'c20', has_more: true })
+
+    // 2) start_cursor 非零回填：即使 entry observer 先收了 20 条首屏条目，evaluate 仍翻满请求的 40 条历史条目
+    const withEntryObserver: CanonicalBrowserRecipe = {
+      ...recipe,
+      steps: [{
+        kind: 'evaluate',
+        call: '(c,n)=>c',
+        itemsAt: 'items',
+        cursorField: 'cursor',
+        hasMoreField: 'has_more',
+        pageSize: 20,
+        maxPages: 6,
+      }],
+      observers: [{
+        kind: 'dom',
+        trigger: 'entry',
+        itemSelector: '.card',
+        fields: { id: {} },
+        input: { itemsAt: 'items', dedupeBy: 'id', targetCount: 100, mapping: { guid: 'id' } },
+      }],
+      output: { itemsAt: 'items', dedupeBy: 'id', targetCount: 100, mapping: { guid: 'id' } },
+    }
+    let slicePage = 0
+    const slice = await new RecipeRunner().run(
+      withEntryObserver,
+      { target_count: '40', start_cursor: '1787688605516703' },
+      fakeDriver({
+        readItems: async () => Array.from({ length: 20 }, (_, i) => ({ id: `first-${i}` })),
+        evalJson: async () => {
+          const batch = Array.from({ length: 20 }, (_, i) => ({ id: `hist-${slicePage * 20 + i}` }))
+          slicePage++
+          return { items: batch, cursor: `next-${slicePage}`, has_more: true }
+        },
+      }),
+    )
+    expect(slice.outcome).toBe('ok')
+    expect(slicePage).toBe(2) // 翻满 2 页 × 20 = 40 条历史条目，没有被首屏 20 条提前截停
+    expect(slice.items.filter((it) => String(it.guid).startsWith('hist-'))).toHaveLength(40)
+    expect(slice.pagination).toEqual({ next_cursor: 'next-2', has_more: true })
   })
 
   it('挑战优先于墙：验证码遮罩底下压着登录入口时，判的是 challenged 不是 needsLogin', async () => {

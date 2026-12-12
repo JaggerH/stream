@@ -914,6 +914,9 @@ export type RecipeStep = RecipeAction | {
   itemsAt: string
   /** dot-path to the next-page cursor; empty/absent stops paging */
   cursorField?: string
+  /** 可选 dot-path 到「还有下一页」布尔标记（如 `has_more`）；声明后 runner 会在结果中透传
+   *  `pagination: { next_cursor, has_more }`，便于上层按游标分片接力回填。 */
+  hasMoreField?: string
   pageSize?: number
   maxPages?: number
   /**
@@ -1108,6 +1111,8 @@ export interface EvalHarvest {
   itemsAt: string
   /** dot-path to the next-page cursor within the return value (e.g. "cursor"); empty/absent stops paging */
   cursorField: string
+  /** 可选 dot-path 到「还有下一页」布尔标记（声明后在 RunBrowserOutcome 中透传 pagination）。 */
+  hasMoreField?: string
   /** dot-path to a stable per-item id used for dedupe (e.g. "id") */
   dedupeBy: string
   /** stop once this many DEDUPED items are collected */

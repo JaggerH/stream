@@ -695,6 +695,8 @@ const SHARE_SAVE_KEYS = [...SHARE_VERIFY_KEYS, 'dest', 'subdir', 'bind'] as cons
 const EVENTS_READ_KEYS = ['ids', 'all'] as const
 /** `POST /api/sources/preview` 认识的字段。 */
 const SOURCE_PREVIEW_KEYS = ['sourceId', 'params'] as const
+/** `POST /api/streams/:id/refresh` 认识的顶层字段（空 body 也允许，向后兼容）。 */
+const STREAM_REFRESH_KEYS = ['params', 'target_count', 'start_cursor'] as const
 /** Provider 行的字段。`POST /api/providers` 与 `PATCH /api/providers/:id` 同吃一份：
  *  PATCH 里 `id` 被显式解构丢弃（路径段才是身份），所以它是"认识"的键，不该被闸挡。
  *  与 `providerValidationError` 逐项同源。 */
@@ -1573,11 +1575,64 @@ export function createHttpApp(deps: HttpDeps): Hono {
   })
 
   // Manual re-harvest — a real persisted tick, for verifying re-fetch on demand (vs
-  // preview, which never persists). Returns { fetched, written }. Unknown stream → 404.
+  // preview, which never persists). Optional JSON body supports `{ params?: { target_count?, start_cursor? } }`
+  // or top-level `{ target_count?, start_cursor? }` for historical backfill slices.
+  // Returns { fetched, written, next_cursor?, has_more? }. Unknown stream → 404.
   app.post('/api/streams/:id/refresh', async (c) => {
+    const rawText = await c.req.text().catch(() => '')
+    let refreshParams: Record<string, unknown> | undefined
+    if (rawText.trim() !== '') {
+      let body: unknown
+      try {
+        body = JSON.parse(rawText)
+      } catch {
+        return c.json(errorBody('validation_error', 'invalid JSON body'), 400)
+      }
+      if (!isObject(body)) {
+        return c.json(errorBody('validation_error', 'body must be an object'), 400)
+      }
+      const gate = strictBody(c, body, STREAM_REFRESH_KEYS)
+      if (gate) return gate
+      const merged: Record<string, unknown> = {}
+      if (body.params !== undefined) {
+        if (!isObject(body.params)) {
+          return c.json(errorBody('validation_error', 'params must be an object'), 400)
+        }
+        Object.assign(merged, body.params)
+      }
+      if (body.target_count !== undefined) merged.target_count = body.target_count
+      if (body.start_cursor !== undefined) merged.start_cursor = body.start_cursor
+
+      if (merged.target_count !== undefined) {
+        const tc = merged.target_count
+        if (typeof tc === 'number') {
+          if (!Number.isInteger(tc) || tc <= 0) {
+            return c.json(errorBody('validation_error', 'target_count must be a positive integer'), 400)
+          }
+          merged.target_count = tc
+        } else if (typeof tc === 'string') {
+          const trimmed = tc.trim()
+          const n = /^\d+$/.test(trimmed) ? Number(trimmed) : NaN
+          if (!Number.isSafeInteger(n) || n <= 0) {
+            return c.json(errorBody('validation_error', 'target_count must be a positive integer'), 400)
+          }
+          merged.target_count = n
+        } else {
+          return c.json(errorBody('validation_error', 'target_count must be a positive integer or numeric string'), 400)
+        }
+      }
+      if (merged.start_cursor !== undefined) {
+        if (typeof merged.start_cursor !== 'string') {
+          return c.json(errorBody('validation_error', 'start_cursor must be a string'), 400)
+        }
+      }
+      if (Object.keys(merged).length > 0) refreshParams = merged
+    }
     try {
       const streamId = c.req.param('id')
-      const refreshed = await deps.service.refreshStream(streamId)
+      const refreshed = refreshParams
+        ? await deps.service.refreshStream(streamId, refreshParams)
+        : await deps.service.refreshStream(streamId)
       return c.json(refreshed)
     } catch (e) {
       return c.json(errorBody('not_found', (e as Error).message), 404)

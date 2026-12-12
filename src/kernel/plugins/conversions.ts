@@ -32,6 +32,7 @@ import { parseLadderLit } from '../../conversions/parse-availability.ts'
 import { imageUrls, resolveSourceBytes } from '../../docparse/media.ts'
 import { resolveMineruUrl } from '../../docparse/client.ts'
 import { safeFetchResponse } from '../../adapters/safe-fetch.ts'
+import { fetchUrl, makeResolveByLink } from '../../http/fetch-url.ts'
 import { ocrArticleImages, type OcrImagesDeps } from '../../content/images/ocr-images.ts'
 import { withImageOcrCache } from '../../content/images/ocr-cache.ts'
 import { makeParseOcrDep } from '../../content/images/parse-ocr-dep.ts'
@@ -465,6 +466,12 @@ export const conversionsPlugin = {
     // 判据只有一份：src/conversions/parse-availability.ts 的 parseLadderLit（两个消费方共用）。
     const parseLadderAvailable = () =>
       parseLadderLit((channels.getProvider('parse')?.members ?? []) as ReadonlyArray<Record<string, unknown>>, { mineruInstalled: mineruInstalled() })
+    const resolveByLink = makeResolveByLink(
+      ctx.provider.providerBindings,
+      ctx.provider.providerExecutor,
+      undefined,
+      ctx.sources.links,
+    )
     const ocrBranch = makeParseConverter({
         available: parseLadderAvailable,
         parse: async (bytes, mime) => {
@@ -487,6 +494,27 @@ export const conversionsPlugin = {
         // （safe-fetch + parse 行 + 按图缓存，见下 articleImageOcrDeps）。
         resolveImages: (media) => imageUrls(media),
         ocrImages: articleImageOcrDeps,
+        // 过期图床（403/404/410）一次性回退重拉：按原链接走 fetchUrl 拿新鲜 media（parse.ts 最多调 1 次）。
+        refreshMediaByUrl: async (url) => {
+          const norm = await ctx.sources.links.normalize(url)
+          const target = norm.error ? url : norm.url
+          const fetched = await fetchUrl(target, { resolveByLink })
+          if (fetched.error || !fetched.media.length) return null
+          return fetched.media.map((m): Media =>
+            m.kind === 'video'
+              ? {
+                  kind: 'video',
+                  url: m.url,
+                  ...(m.poster !== undefined ? { poster: m.poster } : {}),
+                  ...(m.duration_s !== undefined ? { duration_s: m.duration_s } : {}),
+                  ...(m.download_url !== undefined ? { download_url: m.download_url } : {}),
+                  ...(m.provider !== undefined ? { provider: m.provider } : {}),
+                  ...(m.vid !== undefined ? { vid: m.vid } : {}),
+                  ...(m.page_url !== undefined ? { page_url: m.page_url } : {}),
+                }
+              : { kind: 'image', url: m.url },
+          )
+        },
       })
 
     // 「把一个网页读成正文」这一份能力**只有这一处实现**，两个消费方：extract 的 article 分支

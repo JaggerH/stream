@@ -1,8 +1,10 @@
+import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import type { StreamServiceLike } from './tools.ts'
 import type { VideoSearchResult } from '../video/types.ts'
 import type { LaneAction, ActionSpec, ActionKind, ActionIntent, ActResult } from '../replay/interactive-gate.ts'
-import { fetchUrl, type FetchUrlDeps } from '../http/fetch-url.ts'
+import { fetchUrl, type FetchUrlDeps, type FetchUrlResult } from '../http/fetch-url.ts'
+import type { Archetype, Media } from '../content/types.ts'
 // caller-fetch-guard（openspec/changes/private-fetch-guard）：三个「调用方给什么抓什么」的
 // 工具包进守卫作用域——开关打开时这些调用里的出站连接按实际要连的 IP 逐跳判；订阅采集等
 // 可信配置路径从不进作用域，不受影响。开关关闭（缺省）时 withCallerFetchGuard 原样透传。
@@ -352,6 +354,66 @@ const NETDISK_SPEC_DOC =
   '• { "by": "title", "titleStrip": string[], "threshold": 0..1 (keep high, ~0.85, to avoid mis-match), "margin": 0..1 } — pure title similarity, rescues no-episode-number items (e.g. year specials).\n' +
   'Usually keep a trailing title stage. Regexes must compile. Invalid specs are rejected server-side.'
 
+/**
+ * 把 `stream_fetch_url` 抓到的媒体/文本构造成符合 `StoredItem` 最小契约的瞬时条目，写入
+ * `searchSnapshot`（经 `extras.rememberItems` 单一咽喉），让紧接着调用 `extract({ item: item_id })`
+ * 可以直接命中转写/OCR/正文提取而无需先入库。
+ * 失败（有 error）或无任何可提取媒体/文本时返回 `null`。
+ */
+export function fetchUrlResultToStoredItem(targetUrl: string, result: FetchUrlResult): StoredItem | null {
+  if (result.error) return null
+  const list = Array.isArray(result.media) ? result.media : []
+  const text = typeof result.text === 'string' && result.text.trim() ? result.text.trim() : undefined
+  if (list.length === 0 && !text) return null
+
+  const keyed = list.find((m) => m.provider && m.vid)
+  const id = keyed
+    ? `fetch:${keyed.provider}:${keyed.vid}`
+    : `fetch:url:${createHash('sha256').update(targetUrl).digest('hex').slice(0, 16)}`
+
+  const media: Media[] = list.map((m) =>
+    m.kind === 'video'
+      ? {
+          kind: 'video' as const,
+          url: m.url,
+          ...(m.poster !== undefined ? { poster: m.poster } : {}),
+          ...(m.duration_s !== undefined ? { duration_s: m.duration_s } : {}),
+          ...(m.download_url !== undefined ? { download_url: m.download_url } : {}),
+          ...(m.provider !== undefined ? { provider: m.provider } : {}),
+          ...(m.vid !== undefined ? { vid: m.vid } : {}),
+          ...(m.page_url !== undefined ? { page_url: m.page_url } : {}),
+        }
+      : { kind: 'image' as const, url: m.url },
+  )
+
+  const hasVideo = media.some((m) => m.kind === 'video')
+  const hasImage = media.some((m) => m.kind === 'image')
+  const archetype: Archetype = hasVideo ? 'video' : hasImage ? 'gallery' : 'text'
+  const nowIso = new Date().toISOString()
+
+  return {
+    id,
+    stream_id: 'fetch-url',
+    source_type: 'rsshub-bridge',
+    source_route: targetUrl,
+    fetched_at: nowIso,
+    timestamp: nowIso,
+    title: result.title || targetUrl,
+    url: targetUrl,
+    ...(result.author !== undefined ? { author: result.author } : {}),
+    ...(result.author_avatar !== undefined ? { author_avatar: result.author_avatar } : {}),
+    ...(text !== undefined ? { body_text: text } : {}),
+    content: {
+      archetype,
+      ...(result.title ? { title: result.title } : {}),
+      ...(text !== undefined ? { text } : {}),
+      ...(media.length > 0 ? { media } : {}),
+    },
+    raw: result.raw ?? result,
+    type: 'post',
+  }
+}
+
 /** Build the gated tool catalog for a live `service`/`extras`. Entries whose backing
  *  capability is absent from `extras` are simply not pushed (mirrors the old `if (extras.x)`
  *  registration guards), so the returned list is already the set of tools that can run. */
@@ -463,7 +525,7 @@ export function toolCatalog(service: StreamServiceLike, extras: McpExtras): Tool
       name: 'stream_fetch_url',
       annotations: RO,
       description:
-        'Fetch a URL and return normalized content (title, author, media list with download links, text). Handles the platforms the installed packages claim (their declared links) plus direct image/video links. Returns structured media for downstream transcoding/OCR.',
+        'Fetch a URL and return normalized content (title, author, media list with download links, text). Handles the platforms the installed packages claim (their declared links) plus direct image/video links. Returns structured media and a temporary `item_id` handle (valid for ~30 minutes) that can be passed directly to `extract({ item: item_id })` for downstream transcoding/OCR.',
       schema: { url: z.string().describe('The URL to fetch (a supported platform page, or a direct image/video link)') },
       // resolveByLink 现读（getter 透传，别拍成死值）：extras 那一格本身是每次调用现派发的闭包，
       // 装/卸包、改绑定都跟得上。
@@ -477,9 +539,15 @@ export function toolCatalog(service: StreamServiceLike, extras: McpExtras): Tool
           const target = norm.url
           try {
             await assertCallerUrlAllowed(target)
-            return await fetchUrl(target, {
+            const res = await fetchUrl(target, {
               get resolveByLink() { return extras.resolveByLink },
             })
+            const snapshotItem = fetchUrlResultToStoredItem(target, res)
+            if (snapshotItem) {
+              extras.rememberItems?.([snapshotItem])
+              return { ...res, item_id: snapshotItem.id }
+            }
+            return res
           } catch (e) {
             // 守卫的拒绝是一条工具回执（error 字段带原因），不是未处理异常；其余照旧上抛
             // （SlotBrokenError 由门面映 422 的语义不变）。

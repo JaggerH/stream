@@ -2,7 +2,7 @@ import { join } from 'path'
 import { LOCAL_DEVICE, runOnDevice, type RunPlacement } from './devices/run-context.ts'
 import type { Registry } from './registry/registry.ts'
 import type { Stream, StreamMember } from './streams/types.ts'
-import type { Adapter } from './adapters/types.ts'
+import type { Adapter, AdapterPagination } from './adapters/types.ts'
 import type { AuthSpec, SourceManifest, SourceType } from './manifest/types.ts'
 import type { DedupStore } from './dedup-store.ts'
 import type { ItemStore, StoredItem } from './item-store.ts'
@@ -197,6 +197,9 @@ export interface HarvestTimingReport {
 export interface TickResult {
   fetched: number
   written: number
+  /** 仅当源上报了分页游标状态时附带；普通源不出现此字段。 */
+  next_cursor?: string | null
+  has_more?: boolean
 }
 
 /** Verbatim composite key. Hashing (djb2, historically) bought nothing for an in-process
@@ -474,9 +477,9 @@ export class Scheduler {
    */
   private async fetchSource(
     src: StreamMember,
-    fetchOpts: { recordHealth?: boolean; ttlCapMs?: number; fresh?: boolean; probe?: HarvestProbe; signal?: AbortSignal; userInitiated?: boolean } = {}
-  ): Promise<{ manifest: SourceManifest; route: string; items: unknown[]; title?: string; cacheHit: boolean; authoritative: boolean }> {
-    const { recordHealth = false, ttlCapMs, fresh, probe, signal, userInitiated } = fetchOpts
+    fetchOpts: { recordHealth?: boolean; ttlCapMs?: number; fresh?: boolean; noCache?: boolean; probe?: HarvestProbe; signal?: AbortSignal; userInitiated?: boolean } = {}
+  ): Promise<{ manifest: SourceManifest; route: string; items: unknown[]; title?: string; pagination?: AdapterPagination; cacheHit: boolean; authoritative: boolean }> {
+    const { recordHealth = false, ttlCapMs, fresh, noCache, probe, signal, userInitiated } = fetchOpts
     const sourceId = this.getSourceId(src)
     const manifest = this.opts.registry.get(sourceId)
     if (!manifest) throw new Error(`Unknown source: ${sourceId}`)
@@ -501,6 +504,7 @@ export class Scheduler {
     // `title` is captured only on a cache MISS (the callback runs only then). That is the
     // intended path: a cache hit means the stream was already harvested, so its name is set.
     let title: string | undefined
+    let pagination: AdapterPagination | undefined
     // The freshness callback runs only on a cache MISS — `ranFetch` is therefore the hit/miss
     // fact for the timing report (a ~0ms `fetch` phase on a hit is real, not a fast source).
     let ranFetch = false
@@ -525,6 +529,7 @@ export class Scheduler {
         if (!Array.isArray(got)) {
           title = got.title
           authoritative = got.authoritative !== false
+          pagination = got.pagination
         }
         // 本轮**没采**（环境缺席 / 主动 decline / 隔离中）→ health 三样都不动，但出声。
         // 和 isEnvironmentUnavailable 那条同一个道理：记失败 = 用户关一晚电脑第二天全红；
@@ -587,10 +592,10 @@ export class Scheduler {
     // 下一次调用者。顺带把动作闸的裂缝一起补了——闸只在 `adapter.fetch` 真的被调用时才生效
     // （见 ActionRecipeBlockedError 头注），缓存命中会绕开这次调用；不缓存动作结果 = 没有
     // 命中可言，闸永远跑得到。
-    }, { fresh: fresh || userInitiated, cacheable: () => authoritative && !userInitiated })
+    }, { fresh: fresh || userInitiated || noCache, cacheable: () => authoritative && !userInitiated && !noCache })
     probe?.mark(ranFetch ? 'fetch' : 'fetch(cache)')
     const route = manifest.route ?? (src.params.route as string | undefined) ?? manifest.id
-    return { manifest, route, items, title, cacheHit: !ranFetch, authoritative }
+    return { manifest, route, items, title, pagination, cacheHit: !ranFetch, authoritative }
   }
 
   /** Persist one source's harvest into dedup/vault/item-store. Returns counts.
@@ -611,6 +616,8 @@ export class Scheduler {
     probe?: HarvestProbe,
     /** 采集侧的成功指针；缺省 true（裸数组 / 老调用点） */
     authoritative = true,
+    /** 手动带参回填（如 start_cursor 历史分片）时强制只追加/去重合并，严禁 replaceStream 删旧条目。 */
+    appendOnly = false,
   ): Promise<TickResult> {
     const sourceId = this.getSourceId(src)
     const adRules = this.effectiveAdRules(stream)
@@ -624,7 +631,7 @@ export class Scheduler {
     // reflects add/remove, preserves upstream order in `seq`, and (unlike the append path)
     // is NOT gated by the dedup store — so a re-harvest always repopulates instead of being
     // skipped as "seen".
-    if (this.modeOf(streamId) === 'collection' && this.opts.itemStore) {
+    if (this.modeOf(streamId) === 'collection' && this.opts.itemStore && !appendOnly) {
       const ordered = sync(`normalize:${sourceId}`, () => items.map((raw) => {
         const it = makeStreamItem(streamId, route, raw, adRules, sourceId, stream.title_include, src.season)
         it.content = this.normalize(it.raw as RawItem, manifest)
@@ -745,13 +752,17 @@ export class Scheduler {
   }
 
   /** Bind the policy limit below the member's own params — an explicitly bound limit wins. */
-  private bindLimit(src: StreamMember, limit: number | undefined): StreamMember {
-    return limit == null ? src : { ...src, params: { limit, ...src.params } }
+  private bindLimit(src: StreamMember, limit: number | undefined, overrideParams?: Record<string, unknown>): StreamMember {
+    const base = limit == null ? src : { ...src, params: { limit, ...src.params } }
+    if (!overrideParams || Object.keys(overrideParams).length === 0) return base
+    return { ...base, params: { ...base.params, ...overrideParams } }
   }
 
   /** `scheduled: true` marks a cadence-timer tick — only those advance/honor the failure
-   *  backoff, so a user's manual refresh always attempts every source immediately. */
-  async tick(streamId: string, tickOpts: { scheduled?: boolean } = {}): Promise<TickResult> {
+   *  backoff, so a user's manual refresh always attempts every source immediately.
+   *  `params` (manual backfill overrides such as `target_count`/`start_cursor`) forces `fresh: true`
+   *  and disables collection `replaceStream` so historical slices only append/dedup without wiping stored items. */
+  async tick(streamId: string, tickOpts: { scheduled?: boolean; params?: Record<string, unknown> } = {}): Promise<TickResult> {
     // 动手之前给登录态一个补新鲜的机会（今天接的是 cookie-puller：快照太旧就去浏览器取一次）。
     // 位置刻意选在这里而不是取 cookie 的地方：这是**每轮采集一次**，而 `cookieString()` 是
     // 每个请求一次。绝不因此挡住采集——它自己吞掉失败，浏览器不在是常态不是故障。
@@ -760,16 +771,17 @@ export class Scheduler {
     return this.opts.track ? this.opts.track(`harvest:${streamId}`, run) : run()
   }
 
-  private async tickInner(streamId: string, tickOpts: { scheduled?: boolean }): Promise<TickResult> {
+  private async tickInner(streamId: string, tickOpts: { scheduled?: boolean; params?: Record<string, unknown> }): Promise<TickResult> {
     const stream = this.streams.get(streamId)
     if (!stream) throw new Error(`Unknown stream: ${streamId}`)
 
     const vaultDir = this.opts.vaultEnabled === false ? undefined : join(this.opts.vaultRoot, stream.vault_subdir)
+    const manualParams = tickOpts.params && Object.keys(tickOpts.params).length > 0 ? tickOpts.params : undefined
     try {
       const result =
         stream.strategy === 'exclusive'
-          ? await this.tickExclusive(stream, vaultDir, tickOpts.scheduled === true)
-          : await this.tickFanout(stream, vaultDir, tickOpts.scheduled === true)
+          ? await this.tickExclusive(stream, vaultDir, tickOpts.scheduled === true, manualParams)
+          : await this.tickFanout(stream, vaultDir, tickOpts.scheduled === true, manualParams)
 
       // A non-throwing tick confirms the stream is up to date (even written:0) — advance the
       // persisted lastHarvestAt so a subsequent restart does not needlessly re-catch-up.
@@ -799,9 +811,15 @@ export class Scheduler {
    * scheduled ticks a repeatedly-failing member backs off exponentially (skip 0,1,3,… ticks,
    * capped) instead of being re-hit at full cadence.
    */
-  private async tickFanout(stream: Stream, vaultDir: string | undefined, scheduled: boolean): Promise<TickResult> {
+  private async tickFanout(
+    stream: Stream,
+    vaultDir: string | undefined,
+    scheduled: boolean,
+    manualParams?: Record<string, unknown>,
+  ): Promise<TickResult> {
     const limit = this.harvestLimit(stream)
     const ttlCapMs = stream.cadence_seconds * 1000
+    const hasManualParams = manualParams != null
 
     const due = stream.sources.filter((member) => {
       if (!scheduled) return true
@@ -814,13 +832,25 @@ export class Scheduler {
     })
 
     const outcomes = await Promise.all(due.map(async (member) => {
-      const src = this.bindLimit(member, limit)
+      const src = this.bindLimit(member, limit, manualParams)
       // One probe per (stream, source) harvest — created at fetch start so `creds`/`fetch` land
       // on it; carried alongside the outcome to the sequential persist below. Failed fetches
       // just drop theirs (failures report through the source-health ledger, not the timing one).
       const probe = this.opts.harvestTiming?.newProbe(this.getSourceId(src))
       try {
-        return { member, src, probe, ok: await this.fetchSource(src, { recordHealth: true, ttlCapMs, probe }), error: undefined }
+        return {
+          member,
+          src,
+          probe,
+          ok: await this.fetchSource(src, {
+            recordHealth: true,
+            ttlCapMs,
+            fresh: hasManualParams,
+            noCache: hasManualParams,
+            probe,
+          }),
+          error: undefined,
+        }
       } catch (e) {
         return { member, src, probe, ok: undefined, error: e as Error }
       }
@@ -829,6 +859,7 @@ export class Scheduler {
     let fetched = 0
     let written = 0
     let firstTitle: string | undefined
+    let pagination: AdapterPagination | undefined
     // adapter 没报 title 时的兜底素材（见循环末尾的 inferFeedTitle）。
     const rawForInference: unknown[] = []
     const errors: Error[] = []
@@ -843,10 +874,13 @@ export class Scheduler {
         continue
       }
       this.backoff.delete(key)
-      const { manifest, route, items, title, cacheHit, authoritative } = o.ok!
+      const { manifest, route, items, title, pagination: memberPagination, cacheHit, authoritative } = o.ok!
       if (firstTitle === undefined && title) firstTitle = title
       else if (firstTitle === undefined) rawForInference.push(...items)
-      const res = await this.persistHarvest(stream.id, stream, o.src, manifest, route, items, vaultDir, o.probe, authoritative)
+      if (memberPagination !== undefined) pagination = memberPagination
+      const res = await this.persistHarvest(
+        stream.id, stream, o.src, manifest, route, items, vaultDir, o.probe, authoritative, hasManualParams,
+      )
       fetched += res.fetched
       written += res.written
       this.opts.harvestTiming?.onTiming({
@@ -874,7 +908,9 @@ export class Scheduler {
       if (o.error && classifyError(o.error).category !== 'config') console.error(`[scheduler] ${stream.id} 来源 ${this.getSourceId(o.src)} 失败（其余来源照常入库）:`, o.error.message)
     }
     this.reportFeedTitle(stream.id, firstTitle, rawForInference)
-    return { fetched, written }
+    return pagination
+      ? { fetched, written, next_cursor: pagination.next_cursor, has_more: pagination.has_more }
+      : { fetched, written }
   }
 
   /**
@@ -896,11 +932,17 @@ export class Scheduler {
    * healthy source — falling through to the next on a HARD error within the same tick so the
    * worst case still attempts retrieval (the last rung is typically a browser source).
    */
-  private async tickExclusive(stream: Stream, vaultDir: string | undefined, scheduled: boolean): Promise<TickResult> {
+  private async tickExclusive(
+    stream: Stream,
+    vaultDir: string | undefined,
+    scheduled: boolean,
+    manualParams?: Record<string, unknown>,
+  ): Promise<TickResult> {
     const n = (this.tickCount.get(stream.id) ?? 0) + 1
     this.tickCount.set(stream.id, n)
     const limit = this.harvestLimit(stream)
     const ttlCapMs = stream.cadence_seconds * 1000
+    const hasManualParams = manualParams != null
 
     // Re-probe: give a recovered backend a chance to be promoted back to healthy.
     if (this.opts.health && n % this.reprobeCadence === 0) {
@@ -923,11 +965,19 @@ export class Scheduler {
     // Try from the selected rung downward; advance only on a hard error.
     let lastError: Error | undefined
     for (let i = idx; i < stream.sources.length; i++) {
-      const src = this.bindLimit(stream.sources[i], limit)
+      const src = this.bindLimit(stream.sources[i], limit, manualParams)
       const probe = this.opts.harvestTiming?.newProbe(this.getSourceId(src))
       try {
-        const { manifest, route, items, title, cacheHit, authoritative } = await this.fetchSource(src, { recordHealth: true, ttlCapMs, probe })
-        const res = await this.persistHarvest(stream.id, stream, src, manifest, route, items, vaultDir, probe, authoritative)
+        const { manifest, route, items, title, pagination, cacheHit, authoritative } = await this.fetchSource(src, {
+          recordHealth: true,
+          ttlCapMs,
+          fresh: hasManualParams,
+          noCache: hasManualParams,
+          probe,
+        })
+        const res = await this.persistHarvest(
+          stream.id, stream, src, manifest, route, items, vaultDir, probe, authoritative, hasManualParams,
+        )
         this.reportFeedTitle(stream.id, title, items)
         this.opts.harvestTiming?.onTiming({
           streamId: stream.id,
@@ -939,7 +989,9 @@ export class Scheduler {
           written: res.written,
           timing: probe?.timings() ?? [],
         })
-        return res
+        return pagination
+          ? { ...res, next_cursor: pagination.next_cursor, has_more: pagination.has_more }
+          : res
       } catch (e) {
         // hard error already recorded by fetchSource; fall through to the next rung
         // (the failed rung's probe is dropped with it — failures report through health)
