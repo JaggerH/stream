@@ -918,6 +918,75 @@ describe('Scheduler', () => {
 
     store.close()
   })
+
+  it('tick(id, { params }) 透传手动参数、跳过缓存、透出 pagination，且 collection 流严禁 replaceStream 抹旧条目', async () => {
+    const seenParams: Array<Record<string, unknown>> = []
+    let fetchCount = 0
+    const backfillAdapter: Adapter = {
+      id: 'fake',
+      init: async () => {},
+      fetch: async (params) => {
+        fetchCount++
+        seenParams.push({ ...params })
+        if (!params.start_cursor) {
+          return {
+            items: [
+              { guid: 'top-1', title: '最新 1' },
+              { guid: 'top-2', title: '最新 2' },
+            ],
+            pagination: { next_cursor: 'cursor-page-2', has_more: true },
+          }
+        }
+        return {
+          items: [
+            { guid: 'top-1', title: '最新 1' }, // 首屏重叠，应幂等去重
+            { guid: 'old-1', title: '历史 1' },
+            { guid: 'old-2', title: '历史 2' },
+          ],
+          pagination: { next_cursor: null, has_more: false },
+        }
+      },
+    }
+    const store = new ItemStore(join(dir, 'items-backfill.db'))
+    const collStream: Stream = {
+      id: 'dy-fav',
+      description: '我的收藏',
+      mode: 'collection',
+      sources: [{ source_id: 'src-a', params: {} }],
+      cadence_seconds: 3600,
+      vault_subdir: 'dy-fav',
+    }
+    const sched = new Scheduler({
+      registry: new Registry([mk('src-a')]),
+      streams: [collStream],
+      adapters: new Map([['fake', backfillAdapter]]),
+      resolveCreds: async () => ({}),
+      vaultRoot: join(dir, 'vault-backfill'),
+      dedup,
+      itemStore: store,
+    })
+
+    // 1. 普通刷新：透出 next_cursor / has_more，存下 top-1 & top-2
+    const first = await sched.tick('dy-fav')
+    expect(first).toEqual({ fetched: 2, written: 2, next_cursor: 'cursor-page-2', has_more: true })
+    expect(store.recent({ stream: 'dy-fav' }).map((i) => i.title).sort()).toEqual(['最新 1', '最新 2'])
+
+    // 2. 带 start_cursor / target_count 的历史分片回填：
+    //    - 强制 fresh（跳过缓存）
+    //    - 绝不触发 replaceStream 删掉 top-2，只追加去重写入 old-1 & old-2
+    //    - 透出末页 has_more: false, next_cursor: null
+    const second = await sched.tick('dy-fav', { params: { target_count: 200, start_cursor: 'cursor-page-2' } })
+    expect(second).toEqual({ fetched: 3, written: 2, next_cursor: null, has_more: false })
+    expect(seenParams[1]).toMatchObject({ target_count: 200, start_cursor: 'cursor-page-2' })
+    expect(store.recent({ stream: 'dy-fav' }).map((i) => i.title).sort()).toEqual(['历史 1', '历史 2', '最新 1', '最新 2'])
+
+    // 3. 同一组手动参数再刷一次也强制 fresh（绝不命中缓存）
+    await sched.tick('dy-fav', { params: { target_count: 200, start_cursor: 'cursor-page-2' } })
+    expect(fetchCount).toBe(3)
+    // 原 stream member 的 params 未被污染
+    expect(collStream.sources[0].params).toEqual({})
+    store.close()
+  })
 })
 
 describe('CacheLayer', () => {

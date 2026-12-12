@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { isUnavailable } from '../../shared/package-sdk/errors.ts'
 import { loadPlugins } from '../../src/plugins/loader.ts'
 import { DOUYIN_DETAIL_SOURCE, DETAIL_UNAVAILABLE_FIELD, readDouyinAweme } from './douyin-detail.ts'
+import { fetchUrlFor } from './fetch-url.ts'
 
 const RECIPE = JSON.parse(
   readFileSync(fileURLToPath(new URL('./douyin-detail.recipe.json', import.meta.url)), 'utf8'),
@@ -48,8 +49,22 @@ describe('douyin-detail — recipe 与代码之间那两条对得上', () => {
     const marked = call.indexOf("why.indexOf('落地页不是') === 0")
     expect(marked, 'recipe 里找不到落地页判据——again 的输入错误分支被挪走或改名了').toBeGreaterThan(-1)
     expect(call.slice(marked)).toContain("'input-error: 这不是一条抖音作品链接——'")
+    expect(call).toContain('落地页不是 /video/<id> 或 /note/<id>')
     // 其余失败（风控、模块搬家）仍是普通抛错——那才是 drift 该管的事。
     expect(call).toContain("throw new Error('douyin-detail: ' + ATTEMPTS")
+  })
+
+  it('version 已升至 >= 8，且 pathname 兼容 /video/<id> 与 /note/<id> 图文落地页', () => {
+    const version = (RECIPE as unknown as { version: number }).version
+    expect(version).toBeGreaterThanOrEqual(8)
+    const src = RECIPE.steps[0].call
+    const m = src.match(/const aid = \(location\.pathname\.match\((\/.+?\/)\) \|\| \[\]\)\[1\];/)
+    expect(m, 'recipe 里找不到 aid pathname 正则').toBeTruthy()
+    const matchAid = new Function('pathname', `return (pathname.match(${m![1]}) || [])[1];`) as (p: string) => string | undefined
+    expect(matchAid('/video/7301234567890123456')).toBe('7301234567890123456')
+    expect(matchAid('/note/7309876543210987654')).toBe('7309876543210987654')
+    expect(matchAid('/user/MS4wLjABAAAA')).toBeUndefined()
+    expect(matchAid('/video/123')).toBeUndefined()
   })
 
   // 验证码墙（活体：用户第一次粘贴时页面出了验证码）：loginCheck 必须声明 challenge 选择器，
@@ -150,5 +165,30 @@ describe('readDouyinAweme', () => {
     }, 'https://www.douyin.com/video/1').catch((e: unknown) => e)
     expect(isUnavailable(err)).toBe(false)
     expect((err as Error).message).toMatch(/webpackChunk/)
+  })
+
+  it('/note/<id> 图文作品：readDouyinAweme 返回含 images[].url_list 的 aweme，经 fetchUrlFor 正确映射成 image media', async () => {
+    const noteUrl = 'https://www.douyin.com/note/7309876543210987654'
+    const noteAweme = {
+      aweme_id: '7309876543210987654',
+      desc: '一条抖音图文笔记',
+      author: { nickname: '图文作者' },
+      images: [
+        { url_list: ['https://p3.example/note-1.jpg'] },
+        { url_list: ['https://p3.example/note-2.jpg'] },
+      ],
+    }
+    const client = {
+      hybridVideoData: (url: string) =>
+        readDouyinAweme(async () => [{ guid: noteAweme.aweme_id, douyin: noteAweme }], url),
+    }
+    const res = await fetchUrlFor(client, 'douyin', noteUrl)
+    expect(res.error).toBeUndefined()
+    expect(res.platform).toBe('douyin')
+    expect(res.title).toBe('一条抖音图文笔记')
+    expect(res.media).toEqual([
+      { kind: 'image', url: 'https://p3.example/note-1.jpg' },
+      { kind: 'image', url: 'https://p3.example/note-2.jpg' },
+    ])
   })
 })

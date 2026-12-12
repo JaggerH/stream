@@ -205,7 +205,7 @@ export interface StreamServiceLike {
   /** 同上，但**保持来源自己的顺序**、不截断——歌单导出要的是歌单顺序，不是时间序。 */
   readStreamInSourceOrder(streamId: string): Promise<PreviewResult>
   previewSource(sourceId: string, params?: Record<string, unknown>): Promise<PreviewResult>
-  refreshStream(streamId: string): Promise<TickResult>
+  refreshStream(streamId: string, params?: Record<string, unknown>): Promise<TickResult>
   sources(): SourceInfo[]
   subscribe(stream: Stream, channelId?: string): void
   ensureChannel(c: { id: string; label: string; present: ChannelPresent }): void
@@ -520,9 +520,9 @@ export class StreamService implements StreamServiceLike {
   }
 
   /** Manually harvest a stream NOW (a real tick — persists + dedups), so the user can
-   *  verify re-harvest from the UI without waiting for the cadence. Returns {fetched, written}. */
-  refreshStream(streamId: string): Promise<TickResult> {
-    return this.deps.scheduler.tick(streamId)
+   *  verify re-harvest from the UI without waiting for the cadence. Returns {fetched, written, next_cursor?, has_more?}. */
+  refreshStream(streamId: string, params?: Record<string, unknown>): Promise<TickResult> {
+    return this.deps.scheduler.tick(streamId, params && Object.keys(params).length > 0 ? { params } : {})
   }
 
   /** Featured (curated) sources — small default list for the channel browser.

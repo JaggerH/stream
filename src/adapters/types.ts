@@ -25,6 +25,11 @@ export interface SourceExecutionContext {
   userInitiated?: boolean
 }
 
+export interface AdapterPagination {
+  next_cursor: string | null
+  has_more: boolean
+}
+
 /** The rich form of an adapter fetch result (the bare array stays legal — see `Adapter.fetch`). */
 export interface AdapterFetchResult {
   items: unknown[]
@@ -46,6 +51,8 @@ export interface AdapterFetchResult {
    * 覆盖的是"既不是错误、也不是成功"的第三种情况。见 2026-07-30 collection-empty-snapshot-guard。
    */
   authoritative?: boolean
+  /** 可选分页游标状态（由支持游标回填的源返回，供上层按游标分片接力翻页）。 */
+  pagination?: AdapterPagination
 }
 
 /**

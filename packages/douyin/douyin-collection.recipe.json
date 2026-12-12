@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "kind": "browser",
   "sourceId": "douyin-collection",
   "cookieDomain": "douyin.com",
@@ -25,13 +25,15 @@
       "_why": "在已登录的页面里调站点自己的签名客户端往后翻页。零滚动、零帧、零 dwell —— 这是 Tier-A，用户的窗口显不显示与本 recipe 无关。**别改成 scroll + dwell 那种形状**：抖音在 search 那条线上钉死过「下一批必须有真帧才来」（摘掉逼帧 13 轮里 11 轮少一整批，而且 outcome=ok 不报错），改走站内直调正是为了让这个缺口不存在。",
       "_why_no_reverse_engineering": "签名一行都不在我们这儿：a_bogus / msToken / verifyFp / X-Argus 那一套由站点自己的 axios 拦截器在页面里现算，我们只是调用页面已经加载好的那个函数。判据是「我们有没有实现签名算法」——没有。**永远不要**把任何签名逻辑抄进这个文件或仓库任何地方。",
       "_why_calibrated_params": "两条都是活体 2026-08-29 逐个试出来的，改任一条就回到 403/-404，且**失败长得像「没抓到」而不是「被拒了」**：\n\n① **必须 POST。** 站点那个 send 函数源码里写死 `method:\"GET\"`，但它把第 3 个参数整个并进 axios config，所以 `{ method: 'POST' }` 能盖掉它。实测：POST → `status_code:0` + 10 条 + `has_more:1` + `cursor:1787688605516703`；GET → `status_code:-404` 且带 `isRiskManagementVerifyError`。（douyin-search 那条走 GET，所以它的 call 里没有这个参数——两条 recipe 在这一格是不一样的，别互相照抄。）\n\n② **`timestamp` 和 `x-secsdk-web-signature` 必须从抄来的模板里删掉**，它们是**每请求一次性**的值。留着它们：POST 也变成 `-404` risk-verify；GET 更糟——回来的东西连 `status_code` 都没有，只有 `bdturing_parameters`/`whaleDecisionCustom` 这一套挑战信封，也就是说**读 status_code 的代码会读到 undefined 然后一路静默产 0 条**。所以下面显式判了 `status_code !== 0` 就抛错：宁可响，不可静。",
-      "_why_wait_for_first_request": "入口那一发不是同步的，得等它——但等待必须在页外，页内一个 setTimeout 都不许有（后台标签的 setTimeout 被浏览器钳到约 1 秒一跳，写 250ms 实际睡 5.3s，然后 `Detached while handling command.`）。落法：模板不在就立刻返回空 + `cursor:'wait'` 把这一轮让掉，真正的等待由 runner 在页外做（吃 `policy.minActionIntervalMs`）。**只让一次**——连着两页 fresh=0 runner 就收手，所以第二轮还等不到就显式抛错（drift，响的），不会静默变成半批。",
+      "_why_wait_for_first_request": "入口那一发不是同步的，得等它——但等待必须在页外，页内一个 setTimeout 都不许有（后台标签的 setTimeout 被浏览器钳到约 1 秒一跳，写 250ms 实际睡 5.3s，然后 `Detached while handling command.`）。落法：模板不在就立刻返回空 + `cursor:'wait:<n>', pending: true` 把这一轮让掉，真正的等待由 runner 在页外做（吃 `policy.minActionIntervalMs: 2500`）。声明 `pendingField: \"pending\"` 后，等待轮次不进 `observers.offer`、不计 `emptyStreak`；最多等待 3 轮（`''` → `'wait:1'` → `'wait:2'` → `'wait:3'`，累计覆盖约 7.5–10s 首屏加载），第 4 轮仍未见到 `listcollection` 时才显式抛错（drift，响的），不会静默变成半批。",
       "kind": "evaluate",
       "itemsAt": "items",
       "cursorField": "cursor",
+      "hasMoreField": "has_more",
+      "pendingField": "pending",
       "pageSize": 20,
-      "maxPages": 6,
-      "call": "async (cursor, num, params) => { const P = '/aweme/v1/web/aweme/listcollection/'; const url = performance.getEntriesByType('resource').map(x => x.name).filter(n => n.indexOf(P) > -1)[0]; if (!url) { if (!cursor) return { items: [], cursor: 'wait' }; throw new Error('douyin: page never fired its own listcollection request by the second evaluate round — no params to copy'); } let mod = null; for (const ck of Object.keys(window)) { if (ck.indexOf('webpackChunk') !== 0) continue; const chunk = window[ck]; if (!chunk || typeof chunk.push !== 'function') continue; let req; try { chunk.push([[Math.random()], {}, r => req = r]); } catch (e) { continue; } if (!req || !req.m) continue; for (const id of Object.keys(req.m)) { let s; try { s = req.m[id].toString(); } catch (e) { continue; } if (s.includes('window.axiosInstance=') && s.includes('skipCheckCode')) { mod = req(id); break; } } if (mod) break; } if (!mod) throw new Error('douyin: signed-request module not found in any webpackChunk global (webpack layout moved)'); const send = Object.keys(mod).map(k => mod[k]).find(f => { try { return typeof f === 'function' && f.toString().includes('window.axiosInstance='); } catch (e) { return false; } }); if (!send) throw new Error('douyin: signed-request fn not found in module'); const q = new URLSearchParams(url.split('?')[1]); const drop = ['a_bogus', 'msToken', 'verifyFp', 'fp', 'X-Bogus', '_signature', 'timestamp', 'x-secsdk-web-signature']; const base = {}; q.forEach((v, k) => { if (drop.indexOf(k) < 0) base[k] = v; }); const at = (cursor && cursor !== 'wait') ? cursor : '0'; const body = await Promise.race([send(P, Object.assign({}, base, { cursor: at, count: String(num) }), { method: 'POST' }), new Promise((_, rej) => setTimeout(() => rej(new Error('douyin: listcollection did not settle in 5s — risk-control challenge (captcha overlay) swallows the promise')), 5000))]); if (!body || body.status_code !== 0) throw new Error('douyin: listcollection refused (status_code=' + (body && body.status_code) + ') — see the recipe _why_calibrated_params'); const rows = body.aweme_list || []; const items = rows.filter(a => a && a.aweme_id).map(a => { const av = a.author || {}; const th = (av.avatar_thumb && av.avatar_thumb.url_list) || []; return { guid: a.aweme_id, title: a.desc, link: 'https://www.douyin.com/video/' + a.aweme_id, author: av.nickname, author_avatar: th[0], pubDate: a.create_time, douyin: a }; }); return { items: items, cursor: (body.has_more && rows.length && body.cursor != null) ? String(body.cursor) : '' }; }"
+      "maxPages": 9,
+      "call": "async (cursor, num, params) => { const P = '/aweme/v1/web/aweme/listcollection/'; const url = performance.getEntriesByType('resource').map(x => x.name).filter(n => n.indexOf(P) > -1)[0]; if (!url) { const w = cursor && cursor.indexOf('wait:') === 0 ? Number(cursor.slice(5)) : (cursor === 'wait' ? 1 : 0); if (w < 3) return { items: [], cursor: 'wait:' + (w + 1), pending: true }; throw new Error('douyin: page never fired its own listcollection request after 3 wait rounds — no params to copy'); } let mod = null; for (const ck of Object.keys(window)) { if (ck.indexOf('webpackChunk') !== 0) continue; const chunk = window[ck]; if (!chunk || typeof chunk.push !== 'function') continue; let req; try { chunk.push([[Math.random()], {}, r => req = r]); } catch (e) { continue; } if (!req || !req.m) continue; for (const id of Object.keys(req.m)) { let s; try { s = req.m[id].toString(); } catch (e) { continue; } if (s.includes('window.axiosInstance=') && s.includes('skipCheckCode')) { mod = req(id); break; } } if (mod) break; } if (!mod) throw new Error('douyin: signed-request module not found in any webpackChunk global (webpack layout moved)'); const send = Object.keys(mod).map(k => mod[k]).find(f => { try { return typeof f === 'function' && f.toString().includes('window.axiosInstance='); } catch (e) { return false; } }); if (!send) throw new Error('douyin: signed-request fn not found in module'); const q = new URLSearchParams(url.split('?')[1]); const drop = ['a_bogus', 'msToken', 'verifyFp', 'fp', 'X-Bogus', '_signature', 'timestamp', 'x-secsdk-web-signature']; const base = {}; q.forEach((v, k) => { if (drop.indexOf(k) < 0) base[k] = v; }); const isInitial = !cursor || cursor === 'wait' || cursor.indexOf('wait:') === 0; const startCursor = (params && params.start_cursor != null && String(params.start_cursor).trim()) || '0'; const at = isInitial ? startCursor : cursor; const body = await Promise.race([send(P, Object.assign({}, base, { cursor: at, count: String(num) }), { method: 'POST' }), new Promise((_, rej) => setTimeout(() => rej(new Error('douyin: listcollection did not settle in 5s — risk-control challenge (captcha overlay) swallows the promise')), 5000))]); if (!body || body.status_code !== 0) throw new Error('douyin: listcollection refused (status_code=' + (body && body.status_code) + ') — see the recipe _why_calibrated_params'); const rows = body.aweme_list || []; const items = rows.filter(a => a && a.aweme_id).map(a => { const av = a.author || {}; const th = (av.avatar_thumb && av.avatar_thumb.url_list) || []; return { guid: a.aweme_id, title: a.desc, link: 'https://www.douyin.com/video/' + a.aweme_id, author: av.nickname, author_avatar: th[0], pubDate: a.create_time, douyin: a }; }); const hasMore = Boolean(body.has_more && rows.length && body.cursor != null); return { items: items, cursor: hasMore ? String(body.cursor) : '', has_more: hasMore }; }"
     }
   ],
   "observers": [
@@ -124,6 +126,17 @@
       "douyin 收藏夹"
     ],
     "homepage": "douyin.com",
-    "params_schema": {}
+    "params_schema": {
+      "target_count": {
+        "type": "number",
+        "required": false,
+        "description": "可选正整数：本次最多采集条数（默认 100，硬上限 400）"
+      },
+      "start_cursor": {
+        "type": "string",
+        "required": false,
+        "description": "可选字符串：历史分片回填起始游标（接力上次返回的 next_cursor，默认 \"0\"）"
+      }
+    }
   }
 }

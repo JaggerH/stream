@@ -204,7 +204,7 @@ export const adaptersPlugin = {
           // 的唯一必经处——不管这次是 HTTP 搜索、MCP、还是定时采集触发的，账本都跟着页面走。
           const ids = ledgerIdsFrom(recipe, items as Array<Record<string, unknown>>)
           if (ids) feedLedger.record(recipe.session.facility, ids, recipe.session.laneKey)
-          return items
+          return outcome.pagination ? { items, pagination: outcome.pagination } : items
         },
       })],
     ])

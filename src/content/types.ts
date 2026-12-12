@@ -12,6 +12,8 @@ export type Media =
       kind: 'video'
       /** directly-playable video file (including same-origin resolve endpoints) */
       url?: string
+      /** direct-download URL (e.g. from fetchUrl / stream_fetch_url) */
+      download_url?: string
       embed?: string
       poster?: string
       duration_s?: number
