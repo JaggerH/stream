@@ -360,4 +360,34 @@ describe('harvestPlugin —— device:<id>/chrome 档（openspec embeddable-devi
     expect(h.deviceChrome('linux:nas')).toBe(nas)
     await quiesceKernel(kernel)
   })
+
+  it('deviceChrome.chromeOpen 保留 opts（foreground:true 透传给 relay.openTab，缺省/false 不强制前台）', async () => {
+    const { kernel } = await mount({ bindings: { 'ext:d1': 'linux:nas' } })
+    const h = kernel.harvest
+    const frames: Array<Record<string, unknown>> = []
+    h.extRelays.connect('ext:d1', {
+      send: (raw: string) => {
+        const m = JSON.parse(raw) as Record<string, unknown>
+        frames.push(m)
+        queueMicrotask(() =>
+          h.extRelays.handleMessage(
+            'ext:d1',
+            JSON.stringify({ id: m.id, result: { tabId: 9, title: 'T', url: m.url, created: true } }),
+          ),
+        )
+      },
+    })
+
+    const nas = h.deviceChrome('linux:nas')
+    await nas.chromeOpen('https://example.com/a', { foreground: true })
+    await nas.chromeOpen('https://example.com/b', { foreground: false })
+    await nas.chromeOpen('https://example.com/c')
+
+    expect(frames[0]).toMatchObject({ op: 'openTab', url: 'https://example.com/a', foreground: true })
+    expect(frames[1]).toMatchObject({ op: 'openTab', url: 'https://example.com/b' })
+    expect(frames[1]).not.toHaveProperty('foreground')
+    expect(frames[2]).toMatchObject({ op: 'openTab', url: 'https://example.com/c' })
+    expect(frames[2]).not.toHaveProperty('foreground')
+    await quiesceKernel(kernel)
+  })
 })

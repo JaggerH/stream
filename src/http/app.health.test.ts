@@ -40,7 +40,7 @@ describe('GET /api/health', () => {
     rmSync(dir, { recursive: true, force: true })
   })
 
-  function makeApp() {
+  function makeApp(extra?: { extHealth?: () => { connected: boolean; extVersion: string | null; extBuildCommit: string | null } }) {
     const scheduler = new Scheduler({
       registry: new Registry([]),
       streams: [],
@@ -50,7 +50,7 @@ describe('GET /api/health', () => {
       dedup,
     })
     const service = new StreamService({ registry: new Registry([]), scheduler, channels })
-    return createHttpApp({ service, itemStore, health })
+    return createHttpApp({ service, itemStore, health, ...extra })
   }
 
   it('回 commit / started_at / dirty_since_start,好让人核对活体跑的是哪一份代码', async () => {
@@ -74,5 +74,79 @@ describe('GET /api/health', () => {
     const body = (await res.json()) as Record<string, unknown>
     expect(body.ok).toBe(true)
     expect(body.commit).toBeUndefined()
+  })
+
+  it('extension 漂移摘要：匹配 commit → stale:false，不匹配 / 缺失 build_commit → stale:true，未连 → stale:false', async () => {
+    const serverCommit = readCommit(repoRoot) ?? '489538d'
+    const mod = await import('./build-identity.ts')
+    vi.spyOn(mod, 'buildIdentity').mockReturnValue({
+      started_at: '2026-12-14T15:00:00.000Z',
+      commit: serverCommit,
+      dirty_since_start: 0,
+    })
+
+    // 1. 匹配 commit → stale: false
+    const matching = await makeApp({
+      extHealth: () => ({ connected: true, extVersion: '0.2.0', extBuildCommit: serverCommit }),
+    }).request('/api/health')
+    expect((await matching.json() as { extension: unknown }).extension).toEqual({
+      connected: true,
+      version: '0.2.0',
+      build_commit: serverCommit,
+      stale: false,
+    })
+
+    // 2. 不匹配 commit → stale: true
+    const mismatched = await makeApp({
+      extHealth: () => ({ connected: true, extVersion: '0.2.0', extBuildCommit: '0000000' }),
+    }).request('/api/health')
+    expect((await mismatched.json() as { extension: unknown }).extension).toEqual({
+      connected: true,
+      version: '0.2.0',
+      build_commit: '0000000',
+      stale: true,
+    })
+
+    // 3. 老扩展缺 build_commit → stale: true
+    const legacy = await makeApp({
+      extHealth: () => ({ connected: true, extVersion: null, extBuildCommit: null }),
+    }).request('/api/health')
+    expect((await legacy.json() as { extension: unknown }).extension).toEqual({
+      connected: true,
+      version: null,
+      build_commit: null,
+      stale: true,
+    })
+
+    // 4. build_commit === 'unknown' → stale: true
+    const unknownBuild = await makeApp({
+      extHealth: () => ({ connected: true, extVersion: '0.2.0', extBuildCommit: 'unknown' }),
+    }).request('/api/health')
+    expect((await unknownBuild.json() as { extension: unknown }).extension).toEqual({
+      connected: true,
+      version: '0.2.0',
+      build_commit: 'unknown',
+      stale: true,
+    })
+
+    // 5. 未连接 → stale: false
+    const disconnected = await makeApp({
+      extHealth: () => ({ connected: false, extVersion: null, extBuildCommit: null }),
+    }).request('/api/health')
+    expect((await disconnected.json() as { extension: unknown }).extension).toEqual({
+      connected: false,
+      version: null,
+      build_commit: null,
+      stale: false,
+    })
+
+    // 6. extHealth 抛错不影响 /api/health 200
+    const broken = await makeApp({
+      extHealth: () => { throw new Error('ext boom') },
+    }).request('/api/health')
+    expect(broken.status).toBe(200)
+    const brokenBody = (await broken.json()) as Record<string, unknown>
+    expect(brokenBody.ok).toBe(true)
+    expect(brokenBody.extension).toBeUndefined()
   })
 })

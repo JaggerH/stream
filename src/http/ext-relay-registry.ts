@@ -279,6 +279,12 @@ export class ExtRelayRegistry {
       connectedAt: this.connectedAt.get(bindingId) ?? null,
     }))
   }
+
+  /** 某条绑定（缺省 = 本机当前解析到的绑定）已连扩展的自报版本/构建提交。 */
+  extensionInfo(bindingId?: string): ReturnType<ExtRelay['extensionInfo']> {
+    if (bindingId === undefined) return this.local.extensionInfo()
+    return this.relays.get(bindingId)?.extensionInfo() ?? { extVersion: null, extBuildCommit: null }
+  }
 }
 
 /**
@@ -315,6 +321,10 @@ export class LocalExtRelay {
     return this.r.status()
   }
 
+  extensionInfo(): ReturnType<ExtRelay['extensionInfo']> {
+    return this.r.extensionInfo()
+  }
+
   onConnected(fn: () => void): void {
     this.reg.eachLocalRelay((r) => r.onConnected(fn))
   }
@@ -338,6 +348,7 @@ export class LocalExtRelay {
   cookiePull(...a: Parameters<ExtRelay['cookiePull']>): ReturnType<ExtRelay['cookiePull']> { return this.r.cookiePull(...a) }
   activeTab(): ReturnType<ExtRelay['activeTab']> { return this.r.activeTab() }
   activateTab(...a: Parameters<ExtRelay['activateTab']>): ReturnType<ExtRelay['activateTab']> { return this.r.activateTab(...a) }
+  promoteTab(...a: Parameters<ExtRelay['promoteTab']>): ReturnType<ExtRelay['promoteTab']> { return this.r.promoteTab(...a) }
 
   async subscribe(tabId: number, domains: string[]): Promise<number> {
     const r = this.r

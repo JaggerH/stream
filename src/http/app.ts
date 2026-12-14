@@ -2,6 +2,7 @@ import { Hono, type Context, type MiddlewareHandler } from 'hono'
 import { randomUUID } from 'node:crypto'
 import type { CookieHealth } from '../credentials/pushed-cookie-store.ts'
 import { buildIdentity, type BuildIdentity } from './build-identity.ts'
+import { summarizeExtensionHealth, type ExtensionHealthSummary } from './ext-relay.ts'
 import { registerResolveRoutes } from './resolve-routes.ts'
 import { registerLinkRoutes } from './links-routes.ts'
 import { trackRefFromUrl } from '../audio/track-url.ts'
@@ -319,6 +320,8 @@ export interface HttpDeps {
   /** ext-relay 的只读连接快照（`GET /api/ext/relay-status`）：扩展现在连着吗、从什么时候起。
    *  absent → 端点 404（后端根本没接 relay，别伪装成"扩展没连"）。 */
   extRelayStatus?: () => { connected: boolean; since: string | null }
+  /** 本机扩展连接与构建信息（给 `/api/health` 组装 `extension` 漂移摘要用）。缺席则 `/api/health` 省略 `extension`。 */
+  extHealth?: () => { connected: boolean; extVersion: string | null; extBuildCommit: string | null }
   /** 后端此刻真正骑着的浏览器标签 id（`GET /api/ext/claimed-tabs`）。扩展拿它对账、
    *  回收后端重启后留在用户 Chrome 里的孤儿采集标签。 */
   claimedTabs?: (bindingId?: string) => number[]
@@ -1252,11 +1255,25 @@ export function createHttpApp(deps: HttpDeps): Hono {
     } catch {
       pendingRestart = undefined
     }
+    let extension: ExtensionHealthSummary | undefined
+    try {
+      const ext = deps.extHealth?.()
+      if (ext) {
+        extension = summarizeExtensionHealth(
+          ext.connected,
+          { extVersion: ext.extVersion, extBuildCommit: ext.extBuildCommit },
+          identity.commit,
+        )
+      }
+    } catch {
+      extension = undefined
+    }
     return c.json({
       ok: true,
       ...identity,
       ...(lastHarvestAt ? { last_harvest_at: lastHarvestAt } : {}),
       ...(pendingRestart === undefined ? {} : { pending_restart: pendingRestart }),
+      ...(extension ? { extension } : {}),
     })
   })
 

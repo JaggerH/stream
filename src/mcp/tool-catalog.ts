@@ -1401,6 +1401,7 @@ export function toolCatalog(service: StreamServiceLike, extras: McpExtras): Tool
       description: cdpToolSpec('cdp_act').description,
       schema: cdpSchema('cdp_act'),
       run: ({ target, kind, domain, ref, frame, selector, text, targetUrl, exe, args, x, y, px, paths, expression, expect, intent, confirmed,
+        foreground,
         secret, usernameSelector, passwordSelector, totpSelector, submitSelector, waitMs }) =>
         cdpAct({
           target: target as string,
@@ -1421,6 +1422,7 @@ export function toolCatalog(service: StreamServiceLike, extras: McpExtras): Tool
           expect: expect as string | undefined,
           intent: intent as ActionIntent | undefined,
           confirmed: confirmed as boolean | undefined,
+          foreground: foreground as boolean | undefined,
           secret: secret as string | undefined,
           usernameSelector: usernameSelector as string | undefined,
           passwordSelector: passwordSelector as string | undefined,

@@ -368,6 +368,11 @@ export async function routes(io: RouteIo): Promise<Hono> {
     },
     // 只读诊断探针 GET /api/ext/relay-status 的数据源（下方 attachExtRelay 挂的是同一个 relay 实例）。
     extRelayStatus: () => harvest.extRelay.status(),
+    // `/api/health` 的 `extension` 漂移摘要：一眼核对 Chrome 里跑的扩展是不是旧构建。
+    extHealth: () => ({
+      connected: harvest.extRelay.connected,
+      ...harvest.extRelay.extensionInfo(),
+    }),
     claimedTabs: harvest.claimedTabs,
     // GET /api/browser-capability 的数据源：relay 现状 + 落盘的 everSeen 缓存，纯读、不探测。
     browserCapability: () => summarizeCapability(harvest.extRelay.status(), harvest.browserCapability.get()),

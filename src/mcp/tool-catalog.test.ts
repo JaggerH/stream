@@ -556,4 +556,25 @@ describe('B2 旧调用形状回归（只增字段，不改旧语义）', () => {
     await tools.find((t) => t.name === 'cdp_act')!.run({ target: 'chrome:1', kind: 'click', domain: 'x.test', ref: 12 })
     expect(seen[0]).toMatchObject({ ref: 12 })
   })
+
+  it('cdp_act 透传 foreground:true，缺省或 foreground:false 不强制抬到前台', async () => {
+    const seen: Array<Record<string, unknown>> = []
+    const act = catalog({
+      cdpLook: async () => ({ value: null }),
+      cdpShot: async () => ({ shot: null }),
+      cdpAct: async (a: import('./cdp-router.ts').ActArgs) => {
+        seen.push(a as unknown as Record<string, unknown>)
+        return { status: 'done' as const }
+      },
+      cdpPages: async () => ({ pages: [] }),
+    }).find((t) => t.name === 'cdp_act')!
+
+    await act.run({ target: 'chrome', kind: 'open', domain: 'x.test', targetUrl: 'https://x.test', foreground: true })
+    await act.run({ target: 'chrome', kind: 'open', domain: 'x.test', targetUrl: 'https://x.test', foreground: false })
+    await act.run({ target: 'chrome', kind: 'open', domain: 'x.test', targetUrl: 'https://x.test' })
+
+    expect(seen[0]?.foreground).toBe(true)
+    expect(seen[1]?.foreground).toBe(false)
+    expect(seen[2]?.foreground).toBeUndefined()
+  })
 })

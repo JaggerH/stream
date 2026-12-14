@@ -431,3 +431,62 @@ describe('attachExtRelay 心跳', () => {
     }
   })
 })
+
+describe('ExtRelay hello 与构建漂移告警', () => {
+  it('hello 带 extVersion / extBuildCommit 时更新 extensionInfo；断开后清空', () => {
+    const relay = new ExtRelay()
+    const { sock } = fakeSocket()
+    expect(relay.extensionInfo()).toEqual({ extVersion: null, extBuildCommit: null })
+
+    relay.connect(sock)
+    expect(relay.extensionInfo()).toEqual({ extVersion: null, extBuildCommit: null })
+
+    relay.handleMessage(JSON.stringify({ type: 'hello', extVersion: '0.2.0', extBuildCommit: 'abc1234' }))
+    expect(relay.extensionInfo()).toEqual({ extVersion: '0.2.0', extBuildCommit: 'abc1234' })
+
+    relay.disconnect(sock)
+    expect(relay.extensionInfo()).toEqual({ extVersion: null, extBuildCommit: null })
+  })
+
+  it('老扩展发不带版本/提交的 hello → extensionInfo 保持 { extVersion: null, extBuildCommit: null }', () => {
+    const relay = new ExtRelay()
+    const { sock } = fakeSocket()
+    relay.connect(sock)
+    relay.handleMessage(JSON.stringify({ type: 'hello' }))
+    expect(relay.extensionInfo()).toEqual({ extVersion: null, extBuildCommit: null })
+  })
+
+  it('hello 与后端 commit 不一致时只打一条清晰的单行告警（含重建/物化/重载指令）', () => {
+    const warnings: string[] = []
+    const relay = new ExtRelay({ serverCommit: '489538d', warn: (l) => warnings.push(l) })
+    const { sock } = fakeSocket()
+
+    relay.connect(sock)
+    relay.handleMessage(JSON.stringify({ type: 'hello', extVersion: '0.2.0', extBuildCommit: '016abd6' }))
+    relay.handleMessage(JSON.stringify({ type: 'hello', extVersion: '0.2.0', extBuildCommit: '016abd6' }))
+
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0]).not.toContain('\n')
+    expect(warnings[0]).toContain('016abd6')
+    expect(warnings[0]).toContain('489538d')
+    expect(warnings[0]).toContain('pnpm --dir extension build')
+    expect(warnings[0]).toContain('POST /api/extension/materialize')
+    expect(warnings[0]).toContain('chrome://extensions')
+  })
+
+  it('老扩展 hello 缺少 extBuildCommit 时同样打过期告警；匹配 commit 时不告警', () => {
+    const warnings: string[] = []
+    const relay = new ExtRelay({ serverCommit: '489538d', warn: (l) => warnings.push(l) })
+    const a = fakeSocket().sock
+    const b = fakeSocket().sock
+
+    relay.connect(a)
+    relay.handleMessage(JSON.stringify({ type: 'hello', extVersion: '0.2.0', extBuildCommit: '489538D3' }))
+    expect(warnings).toEqual([])
+
+    relay.connect(b)
+    relay.handleMessage(JSON.stringify({ type: 'hello' }))
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0]).toContain('chrome://extensions')
+  })
+})
