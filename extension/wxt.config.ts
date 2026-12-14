@@ -1,6 +1,24 @@
 import { defineConfig } from 'wxt'
 import tailwindcss from '@tailwindcss/vite'
 import path from 'path'
+import { execSync } from 'node:child_process'
+
+function resolveBuildCommit(): string {
+  const fromEnv = process.env.STREAM_EXT_BUILD_COMMIT?.trim()
+  if (fromEnv) return fromEnv
+  try {
+    const sha = execSync('git rev-parse --short=7 HEAD', {
+      cwd: __dirname,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim()
+    return sha || 'unknown'
+  } catch {
+    return 'unknown'
+  }
+}
+
+const extBuildCommit = resolveBuildCommit()
 
 // WXT config. Entry points live under src/entrypoints (srcDir: 'src').
 export default defineConfig({
@@ -29,6 +47,9 @@ export default defineConfig({
   // 彻底绕开 `localhost` 的解析顺序。
   dev: { server: { host: '0.0.0.0', port: 5279, origin: 'http://127.0.0.1:5279' } },
   vite: () => ({
+    define: {
+      __STREAM_EXT_BUILD_COMMIT__: JSON.stringify(extBuildCommit),
+    },
     plugins: [tailwindcss()],
     // Shared pure-TS subscribe logic lives at the repo root; WXT/Vite inlines it at build,
     // so the same logic is shared with the web app without a workspace package.

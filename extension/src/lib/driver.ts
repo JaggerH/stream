@@ -16,6 +16,20 @@ import { handleClaimReply } from './claim.ts'
 import { findPairedPeer } from './pairing.ts'
 import { RELAY_PROTOCOL as EXT_RELAY_PROTOCOL } from '@browser-relay/wire.ts'
 
+/** 构建期由 `wxt.config.ts` 的 Vite `define` 注入（7 位 git commit 或 `'unknown'`）。测试环境可能未定义。 */
+declare const __STREAM_EXT_BUILD_COMMIT__: string | undefined
+
+function extensionMeta(): { extVersion?: string; extBuildCommit?: string } {
+  const rawVersion = typeof chrome !== 'undefined' ? chrome.runtime?.getManifest?.()?.version : undefined
+  const extVersion = typeof rawVersion === 'string' && rawVersion.trim() ? rawVersion.trim() : undefined
+  const rawCommit = typeof __STREAM_EXT_BUILD_COMMIT__ === 'string' ? __STREAM_EXT_BUILD_COMMIT__.trim() : undefined
+  const extBuildCommit = rawCommit || undefined
+  return {
+    ...(extVersion ? { extVersion } : {}),
+    ...(extBuildCommit ? { extBuildCommit } : {}),
+  }
+}
+
 /** 中继线协议（与 shared/browser-relay/wire.ts 一致——两侧唯一真相源）。 */
 export type Inbound =
   // CDP 命令。expectDomain：动作发起时 captured 的域名——执行前若 tab 已导航到别的域名则拒
@@ -2617,11 +2631,16 @@ async function connect(wsUrl: string, baseUrl: string, rt: BindingRuntime = runt
     scheduleRetry(() => void connect(wsUrl, baseUrl, rt, binding), rt)
     return
   }
-  // 握手带上节点 id（browser-identity D1）：本机 Stream 据此给每个 profile 各一条中继、互不顶替；
-  // 配对实例据此认出 token 是不是被拷到了别的 profile。存储读不出来就不带——退回兼容槽，照旧能连。
+  // 握手带上节点 id（browser-identity D1）与扩展版本/构建 commit：本机 Stream 据此给每个 profile
+  // 各一条中继、并在 /api/health 里暴露构建漂移。存储读不出来就不带 nodeId——退回兼容槽，照旧能连。
   const node = await getNode().catch(() => undefined)
+  const meta = extensionMeta()
+  const qs = new URLSearchParams(node ? nodeQuery(node) : '')
+  if (meta.extVersion) qs.set('extVersion', meta.extVersion)
+  if (meta.extBuildCommit) qs.set('extBuildCommit', meta.extBuildCommit)
+  const query = qs.toString()
   // token 走 Sec-WebSocket-Protocol（不进 URL/日志）；服务端只回选协议名
-  const sock = new WebSocket(node ? `${wsUrl}?${nodeQuery(node)}` : wsUrl, [EXT_RELAY_PROTOCOL, token])
+  const sock = new WebSocket(query ? `${wsUrl}?${query}` : wsUrl, [EXT_RELAY_PROTOCOL, token])
   let hb: ReturnType<typeof setInterval> | null = null
   let settled = false // error 与 close 会双发 —— 保证只重连一次、只清一次心跳
 
@@ -2657,6 +2676,12 @@ async function connect(wsUrl: string, baseUrl: string, rt: BindingRuntime = runt
   sock.addEventListener('open', () => {
     rt.relayUp = true
     rt.eventSocket = sock
+    // 建连后立刻发 hello 握手帧上报扩展版本与构建 commit（老后端会按无 id 帧静默忽略，完全兼容）。
+    try {
+      sock.send(JSON.stringify({ type: 'hello', ...meta }))
+    } catch {
+      /* 关闭中，close 处理器会重连 */
+    }
     // 「cookie 变了」那条通知也从这条连接走（见 relay-notify.ts），按绑定各走各的。
     if (rt.id === LOCAL_BINDING) setNotifySocket(sock)
     else setNotifySocket(sock, rt.id)

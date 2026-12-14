@@ -8,6 +8,7 @@ import type { InterventionService } from './intervention.ts'
 import type { DebugEntry } from '../../debug.ts'
 import type { EventInput } from '../../events/store.ts'
 import { ExtRelay, ExtRelayDisconnected } from '../../http/ext-relay.ts'
+import { buildIdentity } from '../../http/build-identity.ts'
 import { INTERACTIVE_SESSION_WAIT_MS } from '../../http/host-relay.ts'
 import { HostRelayRegistry } from '../../http/host-registry.ts'
 import { ExtRelayRegistry, isLocalBinding, type LocalExtRelay } from '../../http/ext-relay-registry.ts'
@@ -255,6 +256,8 @@ export const harvestPlugin = {
       ...(config.onDebug && { onDebug: config.onDebug }),
       // 超时那一档另外进通知中心（debug ring 会被冲掉，而症状是用户先感知到的）。
       ...(config.notify && { onNotify: config.notify }),
+      // 启动时的后端 commit：扩展连上 / 发 hello 时对照它，第一时间告警构建漂移。
+      serverCommit: () => buildIdentity().commit,
     })
     // 每条扩展绑定一条 relay（device-execution D7）。本机按节点各一条（browser-identity D2）：不带 nodeId 的
     // 老扩展落兼容槽 `local`（构造时交进去的这条）；节点与配对绑定的 relay 在它第一次连上时建。
@@ -373,7 +376,7 @@ export const harvestPlugin = {
         },
         chromeAct: (action, confirmed) => lane.act(action, { confirmed }),
         chromeLogin: (action: LaneAction, confirmed) => lane.login(action, config.secretSource, { confirmed }),
-        chromeOpen: (url) => relay.openTab(url),
+        chromeOpen: (url, opts) => relay.openTab(url, opts),
         chromeTabs: () => relay.list(),
         chromeCloseTab: (tabId) => relay.closeTab(tabId),
       }

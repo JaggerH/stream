@@ -17,6 +17,8 @@
  */
 export interface ExtHandshake {
   extVersion?: string
+  /** 扩展构建时写入的 7 位 git commit（或 'unknown'）。老扩展不带。 */
+  extBuildCommit?: string
   browser?: string
   platform?: string
   /**
@@ -27,6 +29,67 @@ export interface ExtHandshake {
   /** profile 目录名 / 显示名：认领（计划 2）之后扩展才有，有就带上。 */
   profileDir?: string
   profileName?: string
+}
+
+/** 已连扩展自报的版本与构建提交；未连或老扩展未报时为 null。 */
+export interface ExtensionInfo {
+  extVersion: string | null
+  extBuildCommit: string | null
+}
+
+/** `/api/health` 的 `extension` 漂移摘要。 */
+export interface ExtensionHealthSummary {
+  connected: boolean
+  version: string | null
+  build_commit: string | null
+  stale: boolean
+}
+
+/**
+ * 判定当前已连扩展是否相对后端构建过期：
+ * - 未连接 → false（掉线不是构建漂移）
+ * - 已连接但未报 build_commit 或为 'unknown'（老扩展 / 无法识别构建） → true
+ * - 后端与扩展 commit 都已知时，小写短 SHA 互不前缀匹配 → true
+ */
+export function isExtensionBuildStale(
+  connected: boolean,
+  buildCommit: string | null | undefined,
+  serverCommit: string | null | undefined,
+): boolean {
+  if (!connected) return false
+  const ext = typeof buildCommit === 'string' ? buildCommit.trim().toLowerCase() : ''
+  if (!ext || ext === 'unknown') return true
+  const srv = typeof serverCommit === 'string' ? serverCommit.trim().toLowerCase() : ''
+  if (!srv || srv === 'unknown') return false
+  return !ext.startsWith(srv) && !srv.startsWith(ext)
+}
+
+export function summarizeExtensionHealth(
+  connected: boolean,
+  info: ExtensionInfo,
+  serverCommit?: string | null,
+): ExtensionHealthSummary {
+  const version = connected ? (info.extVersion ?? null) : null
+  const buildCommit = connected ? (info.extBuildCommit ?? null) : null
+  return {
+    connected,
+    version,
+    build_commit: buildCommit,
+    stale: isExtensionBuildStale(connected, buildCommit, serverCommit),
+  }
+}
+
+export function formatStaleExtensionWarning(
+  info: ExtensionInfo,
+  serverCommit?: string | null,
+): string {
+  const extVer = info.extVersion ?? 'unknown'
+  const extSha = info.extBuildCommit ?? 'unknown'
+  const srvSha = serverCommit ?? 'unknown'
+  return (
+    `[ext-relay] WARNING: connected extension is stale (extVersion=${extVer}, extBuildCommit=${extSha}, serverCommit=${srvSha})` +
+    ' — rebuild with `pnpm --dir extension build`, materialize via `POST /api/extension/materialize`, and reload the extension in chrome://extensions'
+  )
 }
 
 /**
@@ -89,8 +152,10 @@ export function parseExtHandshake(url: string | undefined): ExtHandshake {
     return {}
   }
   const get = (k: string) => params.get(k) ?? undefined
+  const extBuildCommit = cleanField(get('extBuildCommit'))
   return {
     ...sanitizeHandshake({ extVersion: get('extVersion'), browser: get('browser'), platform: get('platform') }),
+    ...(extBuildCommit ? { extBuildCommit } : {}),
     ...sanitizeNodeFields({ nodeId: get('nodeId'), profileDir: get('profileDir'), profileName: get('profileName') }),
   }
 }

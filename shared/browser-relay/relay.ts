@@ -16,7 +16,21 @@ import { WebSocketServer, type WebSocket } from 'ws'
 import type { IncomingMessage, Server } from 'node:http'
 import { tokenEqual } from './token.ts'
 import { EnvironmentUnavailableError } from '../failure/environment.ts'
-import { parseExtHandshake, type ExtHandshake } from './handshake.ts'
+import {
+  cleanField,
+  formatStaleExtensionWarning,
+  isExtensionBuildStale,
+  parseExtHandshake,
+  type ExtHandshake,
+  type ExtensionInfo,
+} from './handshake.ts'
+export {
+  formatStaleExtensionWarning,
+  isExtensionBuildStale,
+  summarizeExtensionHealth,
+  type ExtensionHealthSummary,
+  type ExtensionInfo,
+} from './handshake.ts'
 import type { DebugEntry } from '../../src/debug.ts'
 import type { EventInput } from '../../src/events/store.ts'
 import { RELAY_PROTOCOL } from './wire.ts'
@@ -124,6 +138,11 @@ export class ExtRelay {
   private socket: ExtSocket | null = null
   /** 当前这条连接的建立时刻（epoch ms）；没连时 null。只服务诊断（status()）。 */
   private connectedAt: number | null = null
+  /** 当前这条连接上扩展自报的版本与构建提交；未连或老扩展未报时为 null。 */
+  private extVersion: string | null = null
+  private extBuildCommit: string | null = null
+  /** 当前连接是否已打过一次过期告警（避免 query + hello 重复刷屏）。 */
+  private staleWarned = false
   private readonly pending = new Map<number, Pending>()
   private nextId = 1
   private readonly timeoutMs: number
@@ -142,16 +161,27 @@ export class ExtRelay {
    */
   private readonly onNotify: ((input: EventInput) => void) | null
 
+  /** 后端当前运行的 commit（静态值或 thunk），用于检测连上来的扩展是否过期。 */
+  private readonly serverCommit: (() => string | undefined) | null
+  private readonly warn: (line: string) => void
+  private readonly checkStale: boolean
+
   constructor(opts?: {
     timeoutMs?: number
     capability?: CapabilitySink
     onDebug?: (entry: DebugEntry) => void
     onNotify?: (input: EventInput) => void
+    serverCommit?: string | (() => string | undefined)
+    warn?: (line: string) => void
   }) {
     this.timeoutMs = opts?.timeoutMs ?? 30_000
     this.capability = opts?.capability ?? null
     this.onDebug = opts?.onDebug ?? null
     this.onNotify = opts?.onNotify ?? null
+    const sc = opts?.serverCommit
+    this.serverCommit = typeof sc === 'function' ? sc : typeof sc === 'string' ? () => sc : null
+    this.warn = opts?.warn ?? ((line) => console.warn(line))
+    this.checkStale = opts?.serverCommit !== undefined || opts?.warn !== undefined
   }
 
   /**
@@ -247,6 +277,31 @@ export class ExtRelay {
     }
   }
 
+  /** 当前已连扩展自报的版本与构建提交；未连或老扩展未报时为 null。 */
+  extensionInfo(): ExtensionInfo {
+    return {
+      extVersion: this.socket != null ? this.extVersion : null,
+      extBuildCommit: this.socket != null ? this.extBuildCommit : null,
+    }
+  }
+
+  private maybeWarnStale(): void {
+    if (!this.checkStale || this.staleWarned || this.socket == null) return
+    let srv: string | undefined
+    try {
+      srv = this.serverCommit?.()
+    } catch {
+      srv = undefined
+    }
+    if (!isExtensionBuildStale(true, this.extBuildCommit, srv)) return
+    this.staleWarned = true
+    try {
+      this.warn(formatStaleExtensionWarning(this.extensionInfo(), srv))
+    } catch {
+      /* 告警通道没资格掀翻中继 */
+    }
+  }
+
   /**
    * 新连接接入：以最新为准 —— 顶替旧 socket，旧连接在途命令全 reject（fail-fast）。
    *
@@ -259,6 +314,10 @@ export class ExtRelay {
     if (this.socket && this.socket !== socket) this.rejectAll(new ExtRelayDisconnected())
     this.socket = socket
     this.connectedAt = Date.now()
+    this.extVersion = cleanField(info?.extVersion) ?? null
+    this.extBuildCommit = cleanField(info?.extBuildCommit) ?? null
+    this.staleWarned = false
+    if (this.extBuildCommit !== null) this.maybeWarnStale()
     try {
       this.capability?.markSeen(info)
     } catch {
@@ -293,6 +352,9 @@ export class ExtRelay {
     if (this.socket !== socket) return // 已被更新的连接顶替，旧 close 不影响现状
     this.socket = null
     this.connectedAt = null
+    this.extVersion = null
+    this.extBuildCommit = null
+    this.staleWarned = false
     this.rejectAll(new ExtRelayDisconnected())
   }
 
@@ -302,6 +364,24 @@ export class ExtRelay {
     try {
       msg = JSON.parse(raw)
     } catch {
+      return
+    }
+    // 扩展在连接建立后发的握手帧（可选）：上报版本号与构建 commit，便于 /api/health 与日志
+    // 立刻暴露「Chrome 里跑的是旧产物」这类静默漂移。老扩展不发或不带这两个字段，完全兼容。
+    if (msg.type === 'hello') {
+      const m = msg as unknown as { extVersion?: unknown; extBuildCommit?: unknown }
+      const extVersion = cleanField(m.extVersion)
+      const extBuildCommit = cleanField(m.extBuildCommit)
+      if (extVersion !== undefined) this.extVersion = extVersion
+      if (extBuildCommit !== undefined) this.extBuildCommit = extBuildCommit
+      if (extVersion !== undefined) {
+        try {
+          this.capability?.markSeen({ extVersion })
+        } catch {
+          /* 诊断缓存没资格影响握手 */
+        }
+      }
+      this.maybeWarnStale()
       return
     }
     // 扩展主动报「同步域里的 cookie 变了」。**只报事、不带值**——真要取还是这边发 cookiePull，

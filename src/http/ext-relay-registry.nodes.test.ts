@@ -168,4 +168,28 @@ describe('registry.local 门面', () => {
     reg.handleMessage('local:node_a', JSON.stringify({ id: sent.id, result: { tabs: [{ title: '"claim"' }] } }))
     await expect(p).resolves.toEqual([{ title: '"claim"' }])
   })
+
+  it('promoteTab 透传到当前解析到的本机节点 relay', async () => {
+    const { reg } = makeLocal()
+    const sent: Array<Record<string, unknown>> = []
+    reg.connect('local:node_a', {
+      send: (raw: string) => {
+        const m = JSON.parse(raw) as Record<string, unknown>
+        sent.push(m)
+        queueMicrotask(() => reg.handleMessage('local:node_a', JSON.stringify({ id: m.id, result: { promoted: true } })))
+      },
+    }, { nodeId: 'node_a' })
+    await expect(reg.local.promoteTab(42)).resolves.toBe(true)
+    expect(sent).toEqual([expect.objectContaining({ op: 'promoteTab', tabId: 42 })])
+  })
+
+  it('extensionInfo 跟着解析到的本机节点走，并支持按绑定查询', () => {
+    const { reg } = makeLocal()
+    expect(reg.local.extensionInfo()).toEqual({ extVersion: null, extBuildCommit: null })
+    expect(reg.extensionInfo('local:unknown')).toEqual({ extVersion: null, extBuildCommit: null })
+    reg.connect('local:node_a', sock(), { nodeId: 'node_a', extVersion: '0.2.0', extBuildCommit: 'abc1234' })
+    expect(reg.local.extensionInfo()).toEqual({ extVersion: '0.2.0', extBuildCommit: 'abc1234' })
+    expect(reg.extensionInfo()).toEqual({ extVersion: '0.2.0', extBuildCommit: 'abc1234' })
+    expect(reg.extensionInfo('local:node_a')).toEqual({ extVersion: '0.2.0', extBuildCommit: 'abc1234' })
+  })
 })
