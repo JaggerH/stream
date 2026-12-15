@@ -10,7 +10,6 @@ import './load-env.ts' // make .env the backend secret source (RSSHub telegram s
 // owned-outbound.sentinel.test.ts 锁死的是「捕获机制本身」（import 后再 patch，已存引用不受影响）。
 // 别把它挪到其他 facility import 之后。
 import './http/owned-outbound.ts'
-import { serve } from '@hono/node-server'
 import type { Server } from 'node:http'
 import { existsSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -18,6 +17,7 @@ import { join, dirname } from 'node:path'
 import { routes, attachRelayServers } from './engine/routes.ts'
 import { deviceGateway } from './engine/device-gateway.ts'
 import { isLoopbackAddress, peerAddress, lanBaseUrls } from './http/access-guard.ts'
+import { resolveServeHost, formatListenUrl, startServeHttpServer } from './http/serve-host.ts'
 import { createStream, createRuntime, type Stream } from './engine/index.ts'
 import { loadConfig } from './config-env.ts'
 import { type HttpDeps } from './http/app.ts'
@@ -48,6 +48,7 @@ const LOCK_FILE = join(process.env.STREAM_DATA_DIR ?? tmpdir(), 'stream-serve.pi
 // pidStartTime 保持从这里 re-export——serve.lock.test.ts 按旧路径引它。
 import { pidAlive, pidStartTime } from './proc-identity.ts'
 export { pidStartTime }
+export { resolveServeHost, formatListenUrl }
 
 /**
  * Sidequest 的 job 类要**从这里再导出一次**。
@@ -230,9 +231,16 @@ async function main() {
   }
   const app = await routes(io)
 
-  const server = serve({ fetch: app.fetch, port: PORT, hostname: '0.0.0.0' }, (info) =>
-    console.log(`[stream] HTTP+WS on http://0.0.0.0:${info.port} (ws: /ws)`)
-  )
+  const host = resolveServeHost(process.env)
+  const server = startServeHttpServer({
+    fetch: app.fetch,
+    port: PORT,
+    env: process.env,
+    onListening: (info) =>
+      console.log(`[stream] HTTP+WS on ${formatListenUrl(info.address || host, info.port)} (ws: /ws)`),
+    onIpv4Fallback: (code) =>
+      console.warn(`[stream] IPv6 dual-stack bind (${host}) unavailable (${code}); falling back to 0.0.0.0`),
+  })
   kernel.effect(() => () => { server.close() })
   attachRelayServers(server as unknown as Server, io)
   const streams = kernel.scheduling.scheduler.list()
