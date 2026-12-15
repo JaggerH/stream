@@ -61,6 +61,36 @@ describe('/api/* 的门 —— 来源维度（本机免密 / 外来要 token）'
     expect(q.status).toBe(200)
   })
 
+  it('双栈监听下 ::1 与 ::ffff:127.0.0.1 按本机放行；Tailscale IPv6 按外来鉴权且接受方括号 Host', async () => {
+    const app = build()
+    expect((await req(app, '/api/__probe', { address: '::1', host: '[::1]:8900' })).status).toBe(200)
+    expect((await req(app, '/api/__probe', { address: '::ffff:127.0.0.1', host: '127.0.0.1:8900' })).status).toBe(200)
+
+    const tsIp = 'fd7a:115c:a1e0::3033:8e6b'
+    const tsHost = `[${tsIp}]:8900`
+    // 无 token → 401（Host 检查通过、未误判为 loopback）
+    expect((await req(app, '/api/__probe', { address: tsIp, host: tsHost })).status).toBe(401)
+    // 同源浏览器 + 正确 token → 200
+    expect((await req(app, '/api/__probe', {
+      address: tsIp,
+      host: tsHost,
+      origin: `http://${tsHost}`,
+      bearer: TOKEN,
+    })).status).toBe(200)
+    // 外来 IPv6 即便持 token 也不能读 /api/access-token
+    expect((await req(app, '/api/access-token', {
+      address: tsIp,
+      host: tsHost,
+      bearer: TOKEN,
+    })).status).toBe(403)
+    // 本机 IPv6 读 /api/access-token 正常返回且保留方括号 Host 里的非默认端口
+    const localV6 = await req(app, '/api/access-token', { address: '::1', host: '[::1]:9100' })
+    expect(localV6.status).toBe(200)
+    const body = (await localV6.json()) as { token: string; urls: string[] }
+    expect(body.token).toBe(TOKEN)
+    for (const u of body.urls) expect(u).toContain(':9100/?token=')
+  })
+
   it('取不到对端地址时按外来处理（fail-closed）', async () => {
     expect((await req(build(), '/api/__probe')).status).toBe(401)
   })

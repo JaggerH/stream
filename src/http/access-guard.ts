@@ -1,3 +1,4 @@
+import { isIP } from 'node:net'
 import { networkInterfaces } from 'node:os'
 import { getConnInfo } from '@hono/node-server/conninfo'
 import { tokenEqual } from './secrets.ts'
@@ -5,8 +6,8 @@ import { tokenEqual } from './secrets.ts'
 /**
  * 「这次请求准不准进 /api/*」——**本机免密，外来要 token**。
  *
- * 为什么不是"要么全开、要么全要 token"：后端绑 `0.0.0.0`（用户要从手机/局域网访问，这是
- * 有意的），可它同时也是自己机器上一切东西的邻居——浏览器里**任意一个网页**都能 fetch
+ * 为什么不是"要么全开、要么全要 token"：后端默认双栈绑 `::`（同时接 IPv6 与 IPv4，用户要从
+ * 手机/局域网/Tailscale 访问，这是有意的），可它同时也是自己机器上一切东西的邻居——浏览器里**任意一个网页**都能 fetch
  * `127.0.0.1:8900`。两类请求的信任度天差地别，用一个开关一起管，只能二选一地错：
  * 全开 = 任何网页都能驱动你的登录态浏览器；全要 token = 自己机器上用还得先配凭证。
  *
@@ -53,8 +54,25 @@ export function peerAddress(c: unknown): string | undefined {
 const isLocalhostName = (h: string) => h === 'localhost' || h.endsWith('.localhost')
 
 /** IPv4/IPv6 字面量。DNS rebinding 必须借域名，所以字面量地址天然免疫。 */
-const isIpLiteral = (h: string) =>
-  /^\d{1,3}(\.\d{1,3}){3}$/.test(h) || (h.startsWith('[') && h.endsWith(']')) || h.includes(':')
+const isIpLiteral = (h: string): boolean => {
+  const bare = h.startsWith('[') && h.endsWith(']') ? h.slice(1, -1) : h
+  return isIP(bare) !== 0
+}
+
+/** 剥离 HTTP `Host` 头末尾的可选 `:port`（保留 IPv6 方括号，且不误伤裸 IPv6 尾段）。 */
+function stripHostPort(raw: string): string {
+  if (raw.startsWith('[')) return raw.replace(/\]:\d+$/, ']')
+  if (isIP(raw) === 6) return raw
+  return raw.replace(/:\d+$/, '')
+}
+
+/** 从 HTTP `Host` 头提取端口号（兼容 `127.0.0.1:8900` 与 `[::1]:8900`），缺失时返回 `fallback`。 */
+export function hostHeaderPort(hostHeader: string | undefined | null, fallback = '8900'): string {
+  const raw = (hostHeader ?? '').trim()
+  if (!raw) return fallback
+  const m = raw.startsWith('[') ? /^\[[^\]]+\]:(\d+)$/.exec(raw) : /^[^:]+:(\d+)$/.exec(raw)
+  return m?.[1] || fallback
+}
 
 /**
  * `Host` 头可不可信 —— **防 DNS rebinding**。
@@ -66,9 +84,9 @@ const isIpLiteral = (h: string) =>
 export function isTrustedHost(hostHeader: string | undefined | null, trustedHosts: string[] = []): boolean {
   const raw = (hostHeader ?? '').trim().toLowerCase()
   if (!raw) return false
-  const host = raw.replace(/:\d+$/, '') // 去端口（IPv6 是 [::1]:8900，方括号保留）
+  const host = stripHostPort(raw)
   if (isLocalhostName(host) || isIpLiteral(host)) return true
-  return trustedHosts.some((h) => h.trim().toLowerCase().replace(/:\d+$/, '') === host)
+  return trustedHosts.some((h) => stripHostPort(h.trim().toLowerCase()) === host)
 }
 
 /**

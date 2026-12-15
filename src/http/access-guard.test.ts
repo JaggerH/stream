@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { lanBaseUrls, lanUrls, isLanReachable, isLoopbackAddress, authorizeAccess, isTrustedHost, isTrustedOrigin, parseTrustedOrigins } from './access-guard.ts'
+import { lanBaseUrls, lanUrls, isLanReachable, isLoopbackAddress, authorizeAccess, isTrustedHost, isTrustedOrigin, hostHeaderPort, parseTrustedOrigins } from './access-guard.ts'
 
 const TOKEN = 'a'.repeat(64)
 
@@ -18,6 +18,8 @@ describe('isLoopbackAddress', () => {
     expect(isLoopbackAddress('192.168.1.5')).toBe(false)
     expect(isLoopbackAddress('::ffff:10.9.8.21')).toBe(false)
     expect(isLoopbackAddress('fe80::1')).toBe(false)
+    expect(isLoopbackAddress('fd7a:115c:a1e0::3033:8e6b')).toBe(false) // Tailscale IPv6 属于外来
+    expect(isLoopbackAddress('[fd7a:115c:a1e0::3033:8e6b]')).toBe(false)
     expect(isLoopbackAddress('127.0.0.999')).toBe(false) // 越界八位组不是地址
     expect(isLoopbackAddress('127.0.0.1.evil.com')).toBe(false)
   })
@@ -36,16 +38,33 @@ describe('isTrustedHost（防 DNS rebinding）', () => {
     expect(isTrustedHost('10.9.8.21:8900')).toBe(true) // 手机从局域网访问的形状
     expect(isTrustedHost('localhost:8900')).toBe(true)
     expect(isTrustedHost('[::1]:8900')).toBe(true)
+    expect(isTrustedHost('[fd7a:115c:a1e0::3033:8e6b]:8900')).toBe(true) // Tailscale IPv6 Host 头
+    expect(isTrustedHost('[fd7a:115c:a1e0::3033:8e6b]')).toBe(true)
+    expect(isTrustedHost('fd7a:115c:a1e0::3033:8e6b')).toBe(true)
+    expect(isTrustedHost('fd7a:115c:a1e0::8900')).toBe(true) // 裸 IPv6 尾段全数字也不误剥
   })
 
   it('默认拒一切域名，登记过的才放行', () => {
     // evil.com 解析到 127.0.0.1 时，Origin 和 Host 都是它、同源判据照样成立，
     // 认得出它的只有"这个名字我们没登记过"。
     expect(isTrustedHost('evil.com')).toBe(false)
+    expect(isTrustedHost('[evil.com]:8900')).toBe(false) // 伪装成 IPv6 方括号的域名同样拒
+    expect(isTrustedHost('evil.com:notaport')).toBe(false)
     expect(isTrustedHost('stream.example.com', ['stream.example.com'])).toBe(true)
     expect(isTrustedHost('stream.example.com', ['other.example.com'])).toBe(false)
     expect(isTrustedHost('evil.com', ['stream.example.com'])).toBe(false)
     expect(isTrustedHost(undefined)).toBe(false)
+  })
+})
+
+describe('hostHeaderPort', () => {
+  it('提取 IPv4 / 域名 / 方括号 IPv6 Host 头里的端口，缺失时回退默认值', () => {
+    expect(hostHeaderPort('127.0.0.1:9100')).toBe('9100')
+    expect(hostHeaderPort('[::1]:9100')).toBe('9100')
+    expect(hostHeaderPort('[fd7a:115c:a1e0::3033:8e6b]:9100')).toBe('9100')
+    expect(hostHeaderPort('[::1]')).toBe('8900')
+    expect(hostHeaderPort('localhost')).toBe('8900')
+    expect(hostHeaderPort(undefined)).toBe('8900')
   })
 })
 
@@ -60,11 +79,16 @@ describe('isTrustedOrigin（防本机上的恶意网页）', () => {
   it('同源（我们自己的前端）放行', () => {
     expect(isTrustedOrigin({ origin: 'http://127.0.0.1:8900', hostHeader: host })).toBe(true)
     expect(isTrustedOrigin({ origin: 'http://10.9.8.21:8900', hostHeader: '10.9.8.21:8900' })).toBe(true)
+    expect(isTrustedOrigin({
+      origin: 'http://[fd7a:115c:a1e0::3033:8e6b]:8900',
+      hostHeader: '[fd7a:115c:a1e0::3033:8e6b]:8900',
+    })).toBe(true)
   })
 
   it('拦住任意网页 —— 这正是"本机免密"挡不住的那一类', () => {
     expect(isTrustedOrigin({ origin: 'https://evil.com', hostHeader: host })).toBe(false)
     expect(isTrustedOrigin({ origin: 'http://10.0.0.5:3000', hostHeader: host })).toBe(false) // 局域网别的机器
+    expect(isTrustedOrigin({ origin: 'http://[fd7a:115c:a1e0::3033:8e6b]:3000', hostHeader: host })).toBe(false) // 非本机 IPv6 跨源
     expect(isTrustedOrigin({ origin: 'null', hostHeader: host })).toBe(false) // sandboxed iframe
   })
 
@@ -106,6 +130,15 @@ describe('isTrustedOrigin（防本机上的恶意网页）', () => {
 describe('authorizeAccess', () => {
   it('lets loopback through with no credential at all', () => {
     expect(authorizeAccess({ remoteAddress: '127.0.0.1', token: TOKEN })).toBe('local')
+    expect(authorizeAccess({ remoteAddress: '::1', token: TOKEN })).toBe('local')
+    expect(authorizeAccess({ remoteAddress: '::ffff:127.0.0.1', token: TOKEN })).toBe('local')
+  })
+
+  it('requires a matching token from a Tailscale IPv6 peer', () => {
+    const tsIp = 'fd7a:115c:a1e0::3033:8e6b'
+    expect(authorizeAccess({ remoteAddress: tsIp, token: TOKEN })).toBe('denied')
+    expect(authorizeAccess({ remoteAddress: tsIp, bearer: `Bearer ${TOKEN}`, token: TOKEN })).toBe('token')
+    expect(authorizeAccess({ remoteAddress: tsIp, queryToken: TOKEN, token: TOKEN })).toBe('token')
   })
 
   it('requires a matching token from a LAN peer', () => {

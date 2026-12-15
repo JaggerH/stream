@@ -112,7 +112,7 @@ import { fetchUrl, makeResolveByLink, scrubUrlQuery, type FetchUrlDeps } from '.
 import { toClientItem, sortKeyOf, encodeCursor, decodeCursor, isAfterCursor } from './client-item.ts'
 import { attachStoryGroups } from '../story-fold/project.ts'
 import type { StoryFoldStore } from '../story-fold/store.ts'
-import { authorizeAccess, peerAddress, isLoopbackAddress, isTrustedHost, isTrustedOrigin, lanUrls } from './access-guard.ts'
+import { authorizeAccess, peerAddress, isLoopbackAddress, isTrustedHost, isTrustedOrigin, hostHeaderPort, lanUrls } from './access-guard.ts'
 import { tokenEqual } from './secrets.ts'
 import { TOKEN_EXEMPT_ROUTES } from './device-routes.ts'
 import { mountExtPublicRoutes } from './ext-public-routes.ts'
@@ -1422,8 +1422,8 @@ export function createHttpApp(deps: HttpDeps): Hono {
         return c.json(errorBody('unauthorized', '访问令牌只能在运行 Stream 的那台机器上查看'), 403)
       }
       // 连 URL 一起给：手机上要用的是"一条能点开的链接"，不是让人手抄 64 位十六进制。
-      // 端口取自本次请求的 Host（就是用户实际访问的那个口），地址取本机的非 loopback 网卡。
-      const port = (c.req.header('Host') ?? '').split(':')[1] || '8900'
+      // 端口取自本次请求的 Host（就是用户实际访问的那个口，兼容 IPv6 `[::1]:8900`），地址取本机的非 loopback 网卡。
+      const port = hostHeaderPort(c.req.header('Host'))
       return c.json({ token: guardToken, urls: lanUrls(port, guardToken) })
     })
   }
