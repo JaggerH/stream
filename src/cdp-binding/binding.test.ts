@@ -160,9 +160,11 @@ describe('CDP 绑定的生命周期', () => {
       expect(state.token).toBe(TOKEN)
       expect(state.nodeId).toMatch(/^node_/)
       // 中继连上了，握手子协议是 [协议名, token]
-      await vi.waitFor(() => expect(relay.connections()).toBe(1))
+      await vi.waitFor(() => {
+        expect(relay.connections()).toBe(1)
+        expect(b.online).toBe(true)
+      })
       expect(relay.tokens[0]).toBe(TOKEN)
-      expect(b.online).toBe(true)
 
       // 中继推一条命令：绑定的 ops 收到、处理、把回执发回来
       const reply = await new Promise<Record<string, unknown>>((resolve) => {
@@ -227,14 +229,22 @@ describe('CDP 绑定的生命周期', () => {
         now: () => clock,
       })
       bindings.push(b)
-      await vi.waitFor(() => expect(relay.connections()).toBe(1))
+      await vi.waitFor(() => {
+        expect(relay.connections()).toBe(1)
+        expect(b.online).toBe(true)
+      })
       // 对端什么都不做：不关连接、照常回 pong。只有墙钟跳变能把这条连接判掉。
       clock += 60_000
-      await vi.waitFor(() => expect(relay.connections()).toBe(2), { timeout: 2_000 })
+      await vi.waitFor(
+        () => {
+          expect(relay.connections()).toBe(2)
+          expect(b.online).toBe(true)
+        },
+        { timeout: 2_000 },
+      )
       // 浏览器那条 WS 醒来后同样是可疑的（它那一侧的定时器也补跑了）：一并丢掉重连，
       // 不能带着一条死管道去连中继——那会让每条命令都等到超时。
       await vi.waitFor(() => expect(cdp.connections()).toBe(1), { timeout: 2_000 })
-      expect(b.online).toBe(true)
     } finally {
       await relay.close()
       await cdp.close()
@@ -352,9 +362,11 @@ describe('CDP 绑定的生命周期', () => {
       bindings.push(b)
       await vi.waitFor(() => expect(relay.connections()).toBe(1))
       relay.last()!.terminate() // 服务端毫无征兆地消失（客户端看到 1006）
-      await vi.waitFor(() => expect(relay.connections()).toBe(2))
+      await vi.waitFor(() => {
+        expect(relay.connections()).toBe(2)
+        expect(b.online).toBe(true)
+      })
       expect(relay.verifies.length).toBe(2)
-      expect(b.online).toBe(true)
     } finally {
       await relay.close()
       await cdp.close()
@@ -398,12 +410,19 @@ describe('CDP 绑定的生命周期', () => {
       const first = relay.last()!
       // 浏览器退出：CDP 连接断掉，绑定必须主动断开中继（而不是留一条对着死浏览器的连接）
       cdp.drop()
-      await vi.waitFor(() => expect(first.readyState).toBe(WebSocket.CLOSED))
-      expect(b.online).toBe(false)
+      await vi.waitFor(() => {
+        expect(first.readyState).toBe(WebSocket.CLOSED)
+        expect(b.online).toBe(false)
+      })
       // 浏览器回来（假 CDP 还在听）→ 重新连 CDP、verify、连中继
-      await vi.waitFor(() => expect(relay.connections()).toBe(2), { timeout: 5_000 })
+      await vi.waitFor(
+        () => {
+          expect(relay.connections()).toBe(2)
+          expect(b.online).toBe(true)
+        },
+        { timeout: 5_000 },
+      )
       expect(cdp.connections()).toBe(1)
-      expect(b.online).toBe(true)
     } finally {
       await relay.close()
       await cdp.close()
@@ -417,7 +436,10 @@ describe('CDP 绑定的生命周期', () => {
       const file = stateFile()
       writeCdpBindingState(file, { token: TOKEN, nodeId: 'node_11111111-2222-4333-8444-555555555555', bindingId: BINDING })
       const b = await startCdpBinding({ cdpUrl: cdp.url, serverUrl: relay.url, stateFile: file, log: () => {}, reconnectMs: 20, cdpRetryMs: 20 })
-      await vi.waitFor(() => expect(relay.connections()).toBe(1))
+      await vi.waitFor(() => {
+        expect(relay.connections()).toBe(1)
+        expect(b.online).toBe(true)
+      })
       await b.close()
       await b.close()
       expect(b.online).toBe(false)
@@ -444,7 +466,10 @@ describe('CDP 绑定的生命周期', () => {
         reconnectMs: 20,
         cdpRetryMs: 20,
       })
-      await vi.waitFor(() => expect(relay.connections()).toBe(1))
+      await vi.waitFor(() => {
+        expect(relay.connections()).toBe(1)
+        expect(b.online).toBe(true)
+      })
       await b.close()
       const all = lines.join('\n')
       expect(all).not.toContain(TOKEN)
