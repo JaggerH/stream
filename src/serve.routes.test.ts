@@ -45,8 +45,8 @@ const BOOT_TIMEOUT_MS = 90_000
 /** 端口已经连得上之后，health 不该再慢——它不查库。留 10s 只给机器卡顿。 */
 const HEALTH_TIMEOUT_MS = 10_000
 
-/** 子进程自己宣告「已经在听了」的那一行（`src/serve.ts` 的 listen 回调）。 */
-const LISTEN_RE = /\[stream\] HTTP\+WS on http:\/\/0\.0\.0\.0:(\d+)/
+/** 子进程自己宣告「已经在听了」的那一行（`src/serve.ts` 的 listen 回调，兼容双栈 `[::]` 与 IPv4）。 */
+const LISTEN_RE = /\[stream\] HTTP\+WS on http:\/\/(?:\[[^\]]+\]|[^:\s/]+):(\d+)/
 
 let child: ChildProcess | undefined
 
