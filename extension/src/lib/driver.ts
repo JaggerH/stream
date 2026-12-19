@@ -2328,11 +2328,16 @@ async function dispatchInner(msg: Inbound, marks: HopMarks = {}, rt: BindingRunt
           // 造窗时**直接开在目标地址上**，用它自带的那张标签，不再另建一张——否则那张
           // about:blank 会留在组外没人管（见 createUnfocusedFullscreenWindow 头注释）。
           // 落点由 `mode` 显式决定，旧客户端仍可用 `background`（解析见 tab-mode.ts）。
-          // B1-T2：`agent-window` = 非聚焦 Agent 窗口（出帧、不抢焦点）；`background-tab` = 后台标签。
+          // 2026-12-19 修订：扩展默认 `background.agent_window = 'off'`，交互请求的 `agent-window`
+          // 统一落入当前窗口 Stream 标签组的 `background-tab`（active:false，零新建窗口）；
+          // 用户在扩展 Popup 打开「独立 Agent 窗口」（`agent_window = 'auto'`）时再切到独立非聚焦窗口。
           const requested = resolveNewTabMode(msg)
           const background = await getBackgroundSettings()
           let effective: TabMode = requested
-          if (requested === 'agent-window' && background.agent_window === 'off') effective = 'background-tab'
+          if (requested === 'agent-window') {
+            if (background.agent_lane_placement === 'foreground') effective = 'foreground'
+            else if (background.agent_window === 'off') effective = 'background-tab'
+          }
           let tabId: number | null = null
           let placedWindow: number | null = null
           if (effective === 'agent-window') {
@@ -2360,9 +2365,10 @@ async function dispatchInner(msg: Inbound, marks: HopMarks = {}, rt: BindingRunt
           if (rt.id === LOCAL_BINDING) await withOwned((o) => o.add(tabId))
           // 入会话组：现在"可操作"的判据是组成员（inGroup），自建 tab 不入组会被自己的
           // ensureAttached 拒、且 list 看不到它。
-          // 落点同时决定生命周期轴：后台档没人看着（probe，SW 醒来兜底回收），
-          // 前台/Agent 窗口是给人看的（created，SW 醒来不动，只由 close 命令或用户亲手关）。
-          await addTabToGroup(tabId, effective === 'background-tab' ? 'probe' : 'created', rt)
+          // 生命周期轴按请求意图分流：被动后台探针（requested === 'background-tab'）没人看，
+          // 记 probe 由 SW 醒来兜底回收；交互/前台标签（foreground / agent-window，哪怕因
+          // agent_window='off' 落进当前窗口 Stream 标签组）记 created，由 close 命令或用户亲手关。
+          await addTabToGroup(tabId, requested === 'background-tab' ? 'probe' : 'created', rt)
           try {
             await ensureAttached(tabId, rt) // attach 先于 waitForNav（readyState 走 debugger 通道）
           } catch (err) {
@@ -2385,7 +2391,9 @@ async function dispatchInner(msg: Inbound, marks: HopMarks = {}, rt: BindingRunt
           // find-or-open：先在**所有**窗口里找同一个页面，找到就复用；没有才建。查全体 tab 而不是
           // 会话组：用户自己早就开着的那一份也算数——"打开 chrome://extensions" 的正解就是切过去。
           //
-          // **默认后台**（B1）：命中的用户标签不激活、新建的标签 `active:false`、窗口不抬前台。
+          // **默认后台**（B1 + 2026-12-19 修订）：命中的用户标签不激活、新建的标签默认
+          // `background-tab`（当前窗口 `active:false` 并入 Stream 标签组，不新建独立窗口）；
+          // 用户在 Popup 打开「独立 Agent 窗口」（`agent_window='auto'`）后切到非聚焦 Agent 窗口。
           // 只有 `foreground:true`（或回滚开关 `background.open_tab=false`）才恢复旧的「切过去 +
           // 抬窗口」。回执仍是 {tabId,title,url,created}，只多 mode / windowId。
           //

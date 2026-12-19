@@ -138,13 +138,34 @@ describe('newTab 落点：mode 优先，background 保持旧语义', () => {
     expect(calls.focused).toEqual([])
   })
 
-  it('mode:agent-window → 非聚焦 Agent 窗口，用窗口自带的初始标签', async () => {
-    const { dispatch, calls } = await load()
+  it('mode:agent-window（默认开关关闭）→ 当前窗口后台标签，零 windows.create', async () => {
+    const { dispatch, calls, chrome } = await load()
+    const res = await dispatch({ id: 1, op: 'newTab', url: 'https://a.test/', waitUntil: 'load', mode: 'agent-window' })
+    expect(res.error).toBeUndefined()
+    expect(chrome.windows.create).not.toHaveBeenCalled()
+    expect(calls.created.at(-1)).toMatchObject({ url: 'https://a.test/', active: false })
+    expect((res.result as { mode: string }).mode).toBe('background-tab')
+    expect((res.result as { windowId?: number }).windowId).toBe(1)
+  })
+
+  it('mode:agent-window（开启 background.agent_window=auto）→ 非聚焦 Agent 窗口，用窗口自带的初始标签', async () => {
+    const { dispatch, calls, chrome } = await load()
+    await chrome.storage.local.set({ config: { background: { agent_window: 'auto' } } })
     const res = await dispatch({ id: 1, op: 'newTab', url: 'https://a.test/', waitUntil: 'load', mode: 'agent-window' })
     expect(res.error).toBeUndefined()
     expect(calls.windowOpts[0]).toMatchObject({ focused: false, url: 'https://a.test/' })
     expect(calls.created).toEqual([])
     expect((res.result as { mode: string }).mode).toBe('agent-window')
     expect((res.result as { windowId?: number }).windowId).toBe(2)
+  })
+
+  it('mode:agent-window + 回滚开关 agent_lane_placement=foreground → 恢复前台标签', async () => {
+    const { dispatch, calls, chrome } = await load()
+    await chrome.storage.local.set({ config: { background: { agent_lane_placement: 'foreground' } } })
+    const res = await dispatch({ id: 1, op: 'newTab', url: 'https://a.test/', waitUntil: 'load', mode: 'agent-window' })
+    expect(res.error).toBeUndefined()
+    expect(chrome.windows.create).not.toHaveBeenCalled()
+    expect(calls.created.at(-1)?.active).toBe(true)
+    expect((res.result as { mode: string }).mode).toBe('foreground')
   })
 })

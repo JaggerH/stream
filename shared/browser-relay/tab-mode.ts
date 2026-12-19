@@ -35,9 +35,9 @@ export function resolveNewTabMode(msg: { mode?: unknown; background?: unknown })
 /**
  * `openTab` / `cdp_act({kind:'open'})` 的落点。
  *
- * `foreground:true` 是唯一的显式前台入口。除此之外走 `defaultMode`（B1-T1 是
- * `background-tab`，B1-T2 起是 `agent-window`）；`background.open_tab=false` 让整条命令
- * 回到旧的前台语义（回滚开关，§7.2）。
+ * `foreground:true` 是唯一的显式前台入口。除此之外走 `defaultMode`（默认 `background-tab`，
+ * 即当前窗口 Chrome Tab Group；用户可在扩展 Popup 开启独立 Agent 窗口切为 `agent-window`）；
+ * `background.open_tab=false` 让整条命令回到旧的前台语义（回滚开关，§7.2）。
  */
 export function resolveOpenTabMode(
   msg: { foreground?: unknown },

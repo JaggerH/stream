@@ -70,10 +70,11 @@ export function makeExtensionLauncher(relay: ExtRelayLike, deps: ExtDriveDeps = 
       //   告警推出来的口传，不是实测。Playwright 给每个页面默认开这条。
       // - **真正的封号治理是限速，不是撒谎与否**（见 facility rate limit）：那次登录墙是高频
       //   打 detail 打出来的，和这个开关无关。
-      // 落点（B1）：
+      // 落点（B1 + 2026-12-19 修订）：
       // - 显式 placement 说了算（recipe 的 visibility 由 session-manager 显式传 foreground）；
-      // - 没给时：interactive（AI 交互 lane）→ agent-window（不抢焦点、能出帧），
-      //   其余 → background-tab。
+      // - 没给时：interactive（AI 交互 lane）发 `agent-window`，由扩展按用户的「独立 Agent 窗口」
+      //   开关落点（默认关闭 → 当前窗口 Stream 标签组 `background-tab`；开启 → 非聚焦独立窗口），
+      //   其余被动采集 → `background-tab`。
       // 旧 `background` 布尔仍然一并传下去，老扩展不认识 `mode` 时行为不变。
       const placement = opts?.placement ?? (opts?.interactive === true ? 'agent-window' : 'background-tab')
       const tabId = await openDrivenTab(relay, entryUrl, {

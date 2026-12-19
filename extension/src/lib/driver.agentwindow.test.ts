@@ -140,8 +140,11 @@ function makeChrome() {
   return { chrome, calls, windows, tabs, groups, local, nextTabId: () => nextTab }
 }
 
-async function load() {
+async function load(opts: { agentWindow?: 'auto' | 'off' } = {}) {
   const m = makeChrome()
+  if (opts.agentWindow !== undefined) {
+    m.local.config = { baseUrl: '', domains: [], autoSync: true, background: { agent_window: opts.agentWindow } }
+  }
   vi.stubGlobal('chrome', m.chrome)
   vi.resetModules()
   const mod = await import('./driver.ts')
@@ -150,9 +153,82 @@ async function load() {
 
 const agentTab = (res: { result?: unknown }) => res.result as { tabId: number; mode: string; windowId?: number }
 
-describe('Agent Window：非聚焦、可复用、可重建', () => {
+describe('默认关闭独立 Agent 窗口（当前窗口 Stream Tab Group）与开关动态切换', () => {
+  it('默认配置下（未设置 storage）：newTab mode=agent-window 与 openTab 均在当前窗口建 background-tab 并入主窗 Stream 组，零 windows.create', async () => {
+    const { dispatch, calls, tabs, groups, mod } = await load()
+
+    const interactiveRes = await dispatch({
+      id: 1,
+      op: 'newTab',
+      url: 'https://a.test/',
+      waitUntil: 'load',
+      mode: 'agent-window',
+    })
+    expect(interactiveRes.error).toBeUndefined()
+    const interactive = agentTab(interactiveRes)
+    expect(interactive.mode).toBe('background-tab')
+    expect(interactive.windowId).toBe(1)
+
+    const openRes = await dispatch({ id: 2, op: 'openTab', url: 'https://b.test/' })
+    expect(openRes.error).toBeUndefined()
+    const opened = agentTab(openRes)
+    expect(opened.mode).toBe('background-tab')
+    expect(opened.windowId).toBe(1)
+
+    // 硬门禁：零 windows.create、零抬窗、不切用户活动标签
+    expect(calls.windowsCreated).toEqual([])
+    expect(calls.focused).toEqual([])
+    expect(tabs.get(5)!.active).toBe(true)
+    expect(calls.tabsCreated).toEqual([
+      { url: 'https://a.test/', active: false },
+      { url: 'https://b.test/', active: false },
+    ])
+
+    // 均归入主窗（window 1）的 Stream 标签组，且 interactive lane 记为 created（不因 SW 重启被当 probe 回收）
+    const gidA = tabs.get(interactive.tabId)!.groupId
+    const gidB = tabs.get(opened.tabId)!.groupId
+    expect(gidA).toBeGreaterThan(0)
+    expect(gidB).toBe(gidA)
+    expect(groups.get(gidA)).toMatchObject({ windowId: 1, title: 'Stream' })
+    expect(await mod.tabOrigin(interactive.tabId)).toBe('created')
+    expect(await mod.tabOrigin(opened.tabId)).toBe('created')
+  })
+
+  it('在 storage 切换 agent_window=auto → openTab 与 interactive newTab 立即切到独立非聚焦窗口；关回 off 立即恢复单窗', async () => {
+    const { dispatch, calls, chrome } = await load()
+
+    // 开启独立 Agent 窗口（等价于 Popup 开关点击开启）
+    await chrome.storage.local.set({
+      config: { baseUrl: '', domains: [], autoSync: true, background: { agent_window: 'auto', agent_lane_placement: 'agent-window' } },
+    })
+    const openOn = agentTab(await dispatch({ id: 1, op: 'openTab', url: 'https://open-on.test/' }))
+    const laneOn = agentTab(await dispatch({ id: 2, op: 'newTab', url: 'https://lane-on.test/', waitUntil: 'load', mode: 'agent-window' }))
+    expect(openOn.mode).toBe('agent-window')
+    expect(laneOn.mode).toBe('agent-window')
+    expect(openOn.windowId).toBeGreaterThan(1)
+    expect(laneOn.windowId).toBe(openOn.windowId)
+    expect(calls.windowsCreated).toHaveLength(1)
+    expect(calls.windowsCreated[0]).toMatchObject({ focused: false })
+
+    // 关闭独立 Agent 窗口（等价于 Popup 开关点击关闭）
+    await chrome.storage.local.set({
+      config: { baseUrl: '', domains: [], autoSync: true, background: { agent_window: 'off', agent_lane_placement: 'background-tab' } },
+    })
+    const openOff = agentTab(await dispatch({ id: 3, op: 'openTab', url: 'https://open-off.test/' }))
+    const laneOff = agentTab(await dispatch({ id: 4, op: 'newTab', url: 'https://lane-off.test/', waitUntil: 'load', mode: 'agent-window' }))
+    expect(openOff.mode).toBe('background-tab')
+    expect(laneOff.mode).toBe('background-tab')
+    expect(openOff.windowId).toBe(1)
+    expect(laneOff.windowId).toBe(1)
+    // 没有再新建任何窗口
+    expect(calls.windowsCreated).toHaveLength(1)
+    expect(calls.focused).toEqual([])
+  })
+})
+
+describe('Agent Window（开启开关后）：非聚焦、可复用、可重建', () => {
   it('第一次 agent-window：windows.create({focused:false})，不抬窗、不改用户活动标签', async () => {
-    const { dispatch, calls, tabs } = await load()
+    const { dispatch, calls, tabs } = await load({ agentWindow: 'auto' })
     const res = await dispatch({ id: 1, op: 'newTab', url: 'https://a.test/', waitUntil: 'load', mode: 'agent-window' })
     expect(res.error).toBeUndefined()
     expect(calls.windowsCreated).toEqual([expect.objectContaining({ focused: false, url: 'https://a.test/' })])
@@ -167,7 +243,7 @@ describe('Agent Window：非聚焦、可复用、可重建', () => {
   })
 
   it('第二次复用同一扇窗：tabs.create({windowId, active:true})，不再造窗', async () => {
-    const { dispatch, calls } = await load()
+    const { dispatch, calls } = await load({ agentWindow: 'auto' })
     const first = agentTab(await dispatch({ id: 1, op: 'newTab', url: 'https://a.test/', waitUntil: 'load', mode: 'agent-window' }))
     const second = agentTab(await dispatch({ id: 2, op: 'newTab', url: 'https://b.test/', waitUntil: 'load', mode: 'agent-window' }))
     expect(second.windowId).toBe(first.windowId)
@@ -177,7 +253,7 @@ describe('Agent Window：非聚焦、可复用、可重建', () => {
   })
 
   it('窗口被用户关掉 → 下一条命令重建', async () => {
-    const { dispatch, calls, windows } = await load()
+    const { dispatch, calls, windows } = await load({ agentWindow: 'auto' })
     const first = agentTab(await dispatch({ id: 1, op: 'newTab', url: 'https://a.test/', waitUntil: 'load', mode: 'agent-window' }))
     await windows.delete(first.windowId!)
     // 用户关窗：标签也没了
@@ -187,7 +263,7 @@ describe('Agent Window：非聚焦、可复用、可重建', () => {
   })
 
   it('每个绑定各自一扇，互不复用', async () => {
-    const { dispatch, calls, runtime } = await load()
+    const { dispatch, calls, runtime } = await load({ agentWindow: 'auto' })
     const other = runtime('paired:test', 'Other')
     const a = agentTab(await dispatch({ id: 1, op: 'newTab', url: 'https://a.test/', waitUntil: 'load', mode: 'agent-window' }))
     const b = agentTab(await dispatch({ id: 2, op: 'newTab', url: 'https://b.test/', waitUntil: 'load', mode: 'agent-window' }, other))
@@ -196,7 +272,7 @@ describe('Agent Window：非聚焦、可复用、可重建', () => {
   })
 
   it('releaseProfile 关掉只装着我们的标签的 Agent Window，用户窗口保留', async () => {
-    const { dispatch, calls, windows } = await load()
+    const { dispatch, calls, windows } = await load({ agentWindow: 'auto' })
     const r = agentTab(await dispatch({ id: 1, op: 'newTab', url: 'https://a.test/', waitUntil: 'load', mode: 'agent-window' }))
     const out = await dispatch({ id: 2, op: 'releaseProfile' })
     expect(out.error).toBeUndefined()
@@ -207,7 +283,7 @@ describe('Agent Window：非聚焦、可复用、可重建', () => {
   })
 
   it('造窗失败 → 退回后台标签，回执 mode:background-tab（绝不静默变前台）', async () => {
-    const { dispatch, chrome, calls } = await load()
+    const { dispatch, chrome, calls } = await load({ agentWindow: 'auto' })
     chrome.windows.create = vi.fn(async () => {
       throw new Error('nope')
     }) as unknown as typeof chrome.windows.create
@@ -219,7 +295,7 @@ describe('Agent Window：非聚焦、可复用、可重建', () => {
   })
 })
 
-describe('多窗口标签组账本：每扇窗至多一个 Stream 组', () => {
+describe('多窗口标签组账本（开启开关后）：每扇窗至多一个 Stream 组', () => {
   /** 模拟用户把一张标签拖出组（真 chrome 触发 onUpdated 的 changeInfo.groupId）。 */
   async function dragOut(chrome: ReturnType<typeof makeChrome>['chrome'], tabId: number) {
     const listener = chrome.tabs.onUpdated.addListener.mock.calls[0]![0] as (
@@ -230,7 +306,7 @@ describe('多窗口标签组账本：每扇窗至多一个 Stream 组', () => {
   }
 
   it('Agent Window 的标签进那扇窗自己的组；用户主组一个都不多、不搬窗', async () => {
-    const { dispatch, groups, tabs, mod } = await load()
+    const { dispatch, groups, tabs, mod } = await load({ agentWindow: 'auto' })
     await mod.addTabToGroup(5, 'created') // 用户窗口里的主组成员
     const agent = agentTab(await dispatch({ id: 1, op: 'newTab', url: 'https://a.test/', waitUntil: 'load', mode: 'agent-window' }))
     const main = tabs.get(5)!.groupId
@@ -246,7 +322,7 @@ describe('多窗口标签组账本：每扇窗至多一个 Stream 组', () => {
   })
 
   it('从任一组的成员拖出 = 撤销，另一组不受影响', async () => {
-    const m = await load()
+    const m = await load({ agentWindow: 'auto' })
     await m.mod.addTabToGroup(5, 'created')
     const agent = agentTab(await m.dispatch({ id: 1, op: 'newTab', url: 'https://a.test/', waitUntil: 'load', mode: 'agent-window' }))
     await dragOut(m.chrome, agent.tabId!)
@@ -260,7 +336,7 @@ describe('多窗口标签组账本：每扇窗至多一个 Stream 组', () => {
   })
 
   it('用户关掉 Agent Window → 它的组与成员从账本清掉，主组不动', async () => {
-    const m = await load()
+    const m = await load({ agentWindow: 'auto' })
     await m.mod.addTabToGroup(5, 'created')
     const main = m.tabs.get(5)!.groupId
     const agent = agentTab(await m.dispatch({ id: 1, op: 'newTab', url: 'https://a.test/', waitUntil: 'load', mode: 'agent-window' }))
@@ -273,7 +349,7 @@ describe('多窗口标签组账本：每扇窗至多一个 Stream 组', () => {
   })
 
   it('账本丢了但两扇窗里各有一个同名组 → 按窗口归属分别认领', async () => {
-    const m = await load()
+    const m = await load({ agentWindow: 'auto' })
     await m.mod.addTabToGroup(5, 'created')
     const agent = agentTab(await m.dispatch({ id: 1, op: 'newTab', url: 'https://a.test/', waitUntil: 'load', mode: 'agent-window' }))
     const main = m.tabs.get(5)!.groupId

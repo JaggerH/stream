@@ -17,6 +17,7 @@ import { verifyBackend } from '../../lib/backend-identity.ts'
 import { CookiePanel } from './CookiePanel.tsx'
 import { BindingsPanel } from './BindingsPanel.tsx'
 import { CookieGapBanner } from './CookieGapBanner.tsx'
+import { AgentWindowToggle } from './AgentWindowToggle.tsx'
 import { readProfileLine, type ProfileLine } from '../../lib/profile-line.ts'
 import { Backdrop } from '@/components/acrylic/backdrop.tsx'
 import { Card } from '@/components/acrylic/card.tsx'
@@ -443,6 +444,9 @@ export default function App() {
             <BindingsPanel hostStatus={hostStatus} onSaveUrl={saveUrl} />
           </>
         )}
+
+        <Separator />
+        <AgentWindowToggle cfg={cfg} onConfig={applyConfig} />
 
         {msg && (
           <>

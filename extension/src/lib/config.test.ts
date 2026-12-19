@@ -5,9 +5,13 @@ import {
   parseDomainInput,
   syncableDomains,
   PROBE_CANDIDATES,
+  getConfig,
+  setConfig,
   getBackgroundSettings,
   getDebuggerSettings,
   focusEmulationEnabled,
+  isAgentWindowEnabled,
+  withAgentWindow,
 } from './config.ts'
 
 describe('PROBE_CANDIDATES', () => {
@@ -107,9 +111,33 @@ function stubConfig(config: Record<string, unknown>) {
 }
 afterEach(() => vi.unstubAllGlobals())
 
-describe('B1 回滚开关（§7.2）', () => {
-  it('后台落点默认值：open_tab=true / agent_lane_placement=agent-window / agent_window=auto', async () => {
+describe('B1 后台落点与回滚开关（§7.2 + 2026-12-19 修订）', () => {
+  it('后台落点默认值：open_tab=true / agent_lane_placement=background-tab / agent_window=off', async () => {
     stubConfig({ baseUrl: '', domains: [], autoSync: true })
+    expect(await getBackgroundSettings()).toEqual({
+      open_tab: true,
+      agent_lane_placement: 'background-tab',
+      agent_window: 'off',
+    })
+  })
+
+  it('既有未写过 background 的旧配置升级后自动生效新默认值（不落盘旧默认）', async () => {
+    const local = stubConfig({ baseUrl: 'http://127.0.0.1:8900', domains: ['x.com'], autoSync: true })
+    await setConfig({ lastSync: 12345 })
+    expect((local.config as Record<string, unknown>).background).toBeUndefined()
+    expect(await getBackgroundSettings()).toEqual({
+      open_tab: true,
+      agent_lane_placement: 'background-tab',
+      agent_window: 'off',
+    })
+    expect(isAgentWindowEnabled(await getConfig())).toBe(false)
+  })
+
+  it('开启 agent_window=auto 时未显式覆盖的 agent_lane_placement 自动联动为 agent-window', async () => {
+    stubConfig({
+      baseUrl: '', domains: [], autoSync: true,
+      background: { agent_window: 'auto' },
+    })
     expect(await getBackgroundSettings()).toEqual({
       open_tab: true,
       agent_lane_placement: 'agent-window',
@@ -117,13 +145,35 @@ describe('B1 回滚开关（§7.2）', () => {
     })
   })
 
-  it('background.open_tab=false / agent_lane_placement=foreground / agent_window=off 都生效', async () => {
+  it('background.open_tab=false / agent_lane_placement=foreground / agent_window=auto 显式覆盖都生效', async () => {
     stubConfig({
       baseUrl: '', domains: [], autoSync: true,
-      background: { open_tab: false, agent_lane_placement: 'foreground', agent_window: 'off' },
+      background: { open_tab: false, agent_lane_placement: 'foreground', agent_window: 'auto' },
     })
     expect(await getBackgroundSettings()).toEqual({
       open_tab: false,
+      agent_lane_placement: 'foreground',
+      agent_window: 'auto',
+    })
+  })
+
+  it('withAgentWindow 切换开关并保留其它 background 字段', () => {
+    expect(withAgentWindow(undefined, true)).toEqual({
+      agent_window: 'auto',
+      agent_lane_placement: 'agent-window',
+    })
+    expect(withAgentWindow({ open_tab: false }, true)).toEqual({
+      open_tab: false,
+      agent_window: 'auto',
+      agent_lane_placement: 'agent-window',
+    })
+    expect(withAgentWindow({ open_tab: false, agent_window: 'auto', agent_lane_placement: 'agent-window' }, false)).toEqual({
+      open_tab: false,
+      agent_window: 'off',
+      agent_lane_placement: 'background-tab',
+    })
+    // 显式钉死 foreground 时不被误改
+    expect(withAgentWindow({ agent_lane_placement: 'foreground' }, false)).toEqual({
       agent_lane_placement: 'foreground',
       agent_window: 'off',
     })

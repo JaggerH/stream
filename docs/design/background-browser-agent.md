@@ -1,5 +1,11 @@
 # Browser Agent：默认全后台、零抢焦点的设计与升级（Stage B0）
 
+> **修订记录（2026-12-19，默认落点回归单窗 Tab Group + Popup 可选开关）**：
+> - 扩展默认 `background.agent_window` 从 `'auto'` 改为 `'off'`（`agent_lane_placement` 默认 `'background-tab'`）；
+> - 默认情况下，`openTab`（未传 `foreground:true`）与交互 lane（`newTab { mode: 'agent-window' }`）均在**当前窗口内以 `active:false` 创建 `background-tab` 并归入当前窗口的 `Stream` Tab Group**，不再新建独立 Agent 窗口（仅 Chrome 零窗口时兜底建窗）；
+> - 独立非聚焦 `agent-window` 保留为扩展 Popup 的可视化开关「独立 Agent 窗口」（默认关闭），用户开启后 `openTab` 与交互 lane 立即切到独立非聚焦窗口以隔离主窗顶部调试黄条；
+> - 显式 `foreground:true` / `mode:'foreground'` 行为保持不变。
+>
 > **状态：设计稿（B0），不改产品代码。** 行号与行为以 `origin/main` 的
 > `1daf6ff`（2026-12-08）为准；B1/B2 落地时若代码已漂移，以符号名为锚重新核对。
 >
@@ -704,8 +710,8 @@ B2 落地时：
 | 开关 | 侧 | 默认 | 作用 |
 |---|---|---|---|
 | `background.open_tab` | 扩展 | `true` | `false` = `openTab` 恢复前台（旧行为） |
-| `background.agent_lane_placement` | 扩展 | `'agent-window'` | 可设 `'foreground'` / `'background-tab'` |
-| `background.agent_window` | 扩展 | `'auto'` | `'off'` = 不建窗口，退回后台标签 + beyond-viewport 截图 |
+| `background.agent_lane_placement` | 扩展 | `'background-tab'`（2026-12-19 修订；开独立窗时 `'agent-window'`） | 可设 `'foreground'` / `'agent-window'` / `'background-tab'` |
+| `background.agent_window` | 扩展 | `'off'`（2026-12-19 修订；可在 Popup 切换） | `'off'` = 不建窗口，留在当前窗口 `Stream` 标签组；`'auto'` = 独立非聚焦 Agent 窗口 |
 | `debugger.soft_detach` | 扩展 | `true` | `false` = 常驻 attach（旧行为） |
 | `debugger.idle_ms` | 扩展 | `60000..75000` 随机 | 调大以排查重连相关问题 |
 | `actionability.process_hit_test` | 后端（共享层入参） | `true`（B2 上线后） | `false` = 只用页内命中（旧行为） |
