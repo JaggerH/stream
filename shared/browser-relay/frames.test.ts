@@ -1,5 +1,14 @@
 import { describe, it, expect } from 'vitest'
-import { listFrames, resolveFrame, frameOffset, makeFrameRawPage, inventoryAcrossFrames, frameOfRef, type FrameRelay } from './frames.ts'
+import {
+  listFrames,
+  resolveFrame,
+  frameOffset,
+  makeFrameRawPage,
+  inventoryAcrossFrames,
+  frameOfRef,
+  isRestrictedSubframeUrl,
+  type FrameRelay,
+} from './frames.ts'
 
 /**
  * 一张假标签：顶层 TOP（主会话），里面一个同站 iframe SAME（同进程，主会话的树里），
@@ -143,5 +152,157 @@ describe('frameOfRef', () => {
     expect((await frameOfRef(relay, 1, frames, 9)).id).toBe('OOP')
     expect((await frameOfRef(relay, 1, frames, 1)).id).toBe('TOP')
     expect((await frameOfRef(relay, 1, frames, 42)).id).toBe('TOP')
+  })
+
+  it('防御性跳过手动传入的 chrome-extension:// 子帧，不向其发求值命令', async () => {
+    const calls: Array<{ method: string; params: any; sessionId?: string }> = []
+    const relay: FrameRelay = {
+      frameSessions: async () => [],
+      sendCommand: async (_tab, method, params: any, _d, sessionId) => {
+        calls.push({ method, params, ...(sessionId ? { sessionId } : {}) })
+        return { result: { value: false } }
+      },
+    }
+    const frames = [
+      { id: 'TOP', url: 'https://bugs.immunefi.com/', root: true },
+      { id: 'EXT', url: 'chrome-extension://abcdef/popup.html', parentId: 'TOP', sessionId: 'SEXT', root: true },
+    ]
+    const hit = await frameOfRef(relay, 1, frames, 7)
+    expect(hit.id).toBe('TOP')
+    expect(calls.some((c) => c.sessionId === 'SEXT')).toBe(false)
+  })
+})
+
+describe('第三方扩展 / 受限子帧过滤与降级', () => {
+  it('isRestrictedSubframeUrl 准确识别扩展与浏览器内置受限协议，不误伤普通网页', () => {
+    expect(isRestrictedSubframeUrl('chrome-extension://abcdefghijklmnop/autofill.html')).toBe(true)
+    expect(isRestrictedSubframeUrl('CHROME-EXTENSION://abc/x')).toBe(true)
+    expect(isRestrictedSubframeUrl('chrome://settings')).toBe(true)
+    expect(isRestrictedSubframeUrl('devtools://devtools/bundled/inspector.html')).toBe(true)
+    expect(isRestrictedSubframeUrl('chrome-untrusted://print/')).toBe(true)
+    expect(isRestrictedSubframeUrl('edge://settings')).toBe(true)
+    expect(isRestrictedSubframeUrl('https://bugs.immunefi.com/')).toBe(false)
+    expect(isRestrictedSubframeUrl('about:blank')).toBe(false)
+    expect(isRestrictedSubframeUrl('about:srcdoc')).toBe(false)
+    expect(isRestrictedSubframeUrl('')).toBe(false)
+    expect(isRestrictedSubframeUrl(undefined)).toBe(false)
+  })
+
+  it('listFrames / inventoryAcrossFrames 跳过 chrome-extension:// 子帧及其子会话与后代，不发任何 CDP 命令', async () => {
+    const calls: Array<{ method: string; params: any; sessionId?: string }> = []
+    const relay: FrameRelay = {
+      frameSessions: async () => [
+        { sessionId: 'S_EXT', targetId: 'EXT_OOP', url: 'chrome-extension://otherext/iframe.html' },
+        { sessionId: 'S_LATE', targetId: 'LATE_EXT', url: '' },
+        { sessionId: 'S_OK', targetId: 'WEB_OOP', url: 'https://widget.test/box' },
+      ],
+      sendCommand: async (_tab, method, params: any, _d, sessionId) => {
+        calls.push({ method, params, ...(sessionId ? { sessionId } : {}) })
+        if (method === 'Page.getFrameTree') {
+          if (sessionId === 'S_EXT') throw new Error('should never query chrome-extension:// child session')
+          if (sessionId === 'S_LATE') {
+            return { frameTree: { frame: { id: 'LATE_EXT', url: 'chrome-extension://lateext/frame.html' } } }
+          }
+          if (sessionId === 'S_OK') {
+            return { frameTree: { frame: { id: 'WEB_OOP', url: 'https://widget.test/box' } } }
+          }
+          return {
+            frameTree: {
+              frame: { id: 'TOP', url: 'https://bugs.immunefi.com/?redirect_to=%2Fdashboard%2Fnew-submission' },
+              childFrames: [
+                {
+                  frame: { id: 'EXT_SAME', parentId: 'TOP', url: 'chrome-extension://pwmanager/overlay.html' },
+                  childFrames: [{ frame: { id: 'EXT_CHILD', parentId: 'EXT_SAME', url: 'about:blank' } }],
+                },
+                { frame: { id: 'EXT_OOP', parentId: 'TOP', url: 'chrome-extension://otherext/iframe.html' } },
+                { frame: { id: 'LATE_EXT', parentId: 'TOP', url: '' } },
+                { frame: { id: 'WEB_OOP', parentId: 'TOP', url: 'https://widget.test/box' } },
+              ],
+            },
+          }
+        }
+        if (method === 'Page.createIsolatedWorld') {
+          throw new Error(`should never create isolated world for restricted frame ${params.frameId}`)
+        }
+        if (method === 'DOM.getFrameOwner') return { backendNodeId: 21 }
+        if (method === 'DOM.getBoxModel') return { model: { content: [50, 60, 0, 0] } }
+        if (method === 'Runtime.evaluate') {
+          const e: string = params.expression
+          if (e.includes('Math.max(a, w)')) return { result: { value: 0 } }
+          if (e.includes('__streamInvSeq')) {
+            const doc = sessionId === 'S_OK' ? 'WEB_OOP' : 'TOP'
+            return {
+              result: {
+                value: {
+                  url: doc === 'TOP' ? 'https://bugs.immunefi.com/' : 'https://widget.test/box',
+                  title: doc,
+                  items: [{ n: doc === 'TOP' ? 1 : 2, tag: 'button', name: doc, rect: { x: 1, y: 2, w: 3, h: 4 } }],
+                  truncated: false,
+                  seq: doc === 'TOP' ? 1 : 2,
+                },
+              },
+            }
+          }
+          return { result: { value: 'doc-tok-1' } }
+        }
+        return {}
+      },
+    }
+
+    const frames = await listFrames(relay, 1)
+    expect(frames.map((f) => f.id)).toEqual(['TOP', 'WEB_OOP'])
+    expect(calls.some((c) => c.sessionId === 'S_EXT')).toBe(false)
+
+    const inv = (await inventoryAcrossFrames(relay, 1)) as any
+    expect(inv.items.map((i: any) => i.name)).toEqual(['TOP', 'WEB_OOP'])
+    expect(inv.frames.map((f: any) => f.id)).toEqual(['TOP', 'WEB_OOP'])
+    expect(calls.some((c) => c.sessionId === 'S_EXT')).toBe(false)
+    expect(calls.some((c) => c.method === 'Runtime.evaluate' && c.sessionId === 'S_LATE')).toBe(false)
+  })
+
+  it('inventoryAcrossFrames：Page.getFrameTree 失败但顶层 Runtime.evaluate 可用 → 降级为仅顶层清单并附 frameWarning', async () => {
+    const relay: FrameRelay = {
+      frameSessions: async () => [],
+      sendCommand: async (_tab, method, params: any) => {
+        if (method === 'Page.getFrameTree') throw new Error('Page.getFrameTree transient error')
+        if (method === 'Runtime.evaluate') {
+          const e: string = params.expression
+          if (e.includes('__streamInvSeq')) {
+            return {
+              result: {
+                value: {
+                  url: 'https://bugs.immunefi.com/',
+                  title: 'Immunefi',
+                  items: [{ n: 1, tag: 'button', name: 'Log in', rect: { x: 10, y: 20, w: 80, h: 32 } }],
+                  truncated: false,
+                  seq: 1,
+                },
+              },
+            }
+          }
+          return { result: { value: 'tok-top' } }
+        }
+        return {}
+      },
+    }
+
+    const inv = (await inventoryAcrossFrames(relay, 1)) as any
+    expect(inv.url).toBe('https://bugs.immunefi.com/')
+    expect(inv.count).toBe(1)
+    expect(inv.items[0].name).toBe('Log in')
+    expect(inv.documentToken).toBe('tok-top')
+    expect(inv.frameWarning).toMatch(/Page\.getFrameTree transient error/)
+  })
+
+  it('inventoryAcrossFrames：顶层 Runtime.evaluate 同样被 Chromium 硬拒 → 如实抛错，绝不静默吞错', async () => {
+    const errMsg = 'Cannot access a chrome-extension:// URL of different extension'
+    const relay: FrameRelay = {
+      frameSessions: async () => [],
+      sendCommand: async () => {
+        throw new Error(errMsg)
+      },
+    }
+
+    await expect(inventoryAcrossFrames(relay, 1)).rejects.toThrow(errMsg)
   })
 })
