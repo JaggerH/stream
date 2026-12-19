@@ -4,6 +4,21 @@ import type { AddressInfo } from 'node:net'
 export const DEFAULT_SERVE_HOST = '::'
 export const FALLBACK_IPV4_HOST = '0.0.0.0'
 
+/**
+ * HTTP/1.1 keep-alive 空闲超时（120s）。
+ *
+ * Node.js `http.Server` 默认 `keepAliveTimeout` 仅 5s（加 1s buffer 约 6s），而 Go
+ * `net/http.DefaultTransport` 等常见 MCP 客户端连接池空闲超时为 90s 且忽略服务端
+ * `Keep-Alive: timeout=N` 响应头。服务端 5–6s 主动发 FIN 时若恰好撞上客户端复用连接发出
+ * `POST /api/mcp`，非幂等 POST 不会自动重试，客户端直接报 `Post "http://.../api/mcp": EOF`。
+ * 调高到 120s（> 90s），让客户端连接池先于服务端回收空闲连接，消除边界 EOF 竞态。
+ */
+export const DEFAULT_KEEP_ALIVE_TIMEOUT_MS = 120_000
+/**
+ * Node.js 要求 `headersTimeout > keepAliveTimeout`（默认仅 60s，低于 120s 时会过早切断 keep-alive 连接）。
+ */
+export const DEFAULT_HEADERS_TIMEOUT_MS = 125_000
+
 const IPV6_UNAVAILABLE_CODES = new Set(['EAFNOSUPPORT', 'EADDRNOTAVAIL'])
 
 /**
@@ -84,6 +99,8 @@ export function startServeHttpServer(opts: {
   fetch: Parameters<typeof createAdaptorServer>[0]['fetch']
   port: number
   env?: NodeJS.ProcessEnv
+  keepAliveTimeoutMs?: number
+  headersTimeoutMs?: number
   onListening?: (info: AddressInfo) => void
   onIpv4Fallback?: (code: string) => void
 }): ServerType {
@@ -96,6 +113,13 @@ export function startServeHttpServer(opts: {
     fetch: opts.fetch,
     hostname: bracketIpv6Host(host),
   })
+  // 调高 keep-alive 超时并保证 headersTimeout > keepAliveTimeout，避免与 Go net/http 等长连接池客户端在 5s 边界竞态报 EOF。
+  if ('keepAliveTimeout' in server) {
+    const keepAliveTimeout = opts.keepAliveTimeoutMs ?? DEFAULT_KEEP_ALIVE_TIMEOUT_MS
+    const headersTimeout = opts.headersTimeoutMs ?? Math.max(DEFAULT_HEADERS_TIMEOUT_MS, keepAliveTimeout + 5_000)
+    server.keepAliveTimeout = keepAliveTimeout
+    server.headersTimeout = headersTimeout
+  }
   listenHttpServer(server, {
     port: opts.port,
     host,
