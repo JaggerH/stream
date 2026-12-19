@@ -66,6 +66,10 @@ const isDesktop = (scheme: string): scheme is 'desktop' | 'app' | 'window' =>
 /** 扩展那句「Page.captureScreenshot 在 …ms 内没有回执：这个标签没有产出帧」——窗口不显示在屏幕上。 */
 const isNoFrame = (e: unknown): boolean => e instanceof Error && /captureScreenshot[\s\S]*没有产出帧/.test(e.message)
 
+/** Chromium chrome.debugger 因页面含第三方扩展 iframe 拒绝附加/发命令。 */
+const isForeignExtensionDebuggerBlocked = (e: unknown): boolean =>
+  e instanceof Error && /Cannot access a chrome-extension:\/\/ URL of different extension/i.test(e.message)
+
 /**
  * 桌面这一档四个动词（look/shot/act/pages）共用的会话租约包裹——跟 `runDesktopRecipe`
  * 包一整趟 recipe 走的是**同一把** `driver.withSession`（见 `host-relay.ts` 里
@@ -265,8 +269,13 @@ export function makeCdpRouter(deps: CdpRouterDeps): CdpRouter {
         try {
           return await chromeShotVerb(deps, { address })
         } catch (e) {
-          if (!isNoFrame(e)) throw e
-          return windowShotFallback(chromeTabId(address, 'shot'), e as Error)
+          if (isNoFrame(e)) return windowShotFallback(chromeTabId(address, 'shot'), e as Error)
+          // 页面含第三方扩展 iframe 导致 chrome.debugger 与 captureVisibleTab 都截不到图时，
+          // 若 Stream Desktop 在线则改走原生窗口截图兜底；未连 Desktop 时直接透出原始诊断错，不误导归因。
+          if (isForeignExtensionDebuggerBlocked(e) && deps.desktop?.()) {
+            return windowShotFallback(chromeTabId(address, 'shot'), e as Error)
+          }
+          throw e
         }
       }
       if (scheme === 'device') {

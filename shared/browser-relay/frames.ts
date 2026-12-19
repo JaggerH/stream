@@ -49,6 +49,30 @@ interface FrameTreeNode {
 /** 隔离世界的名字。同名反复建，Chrome 在同一个 frame 上复用同一个世界。 */
 const WORLD_NAME = 'stream-frames'
 
+const RESTRICTED_SUBFRAME_PREFIXES = [
+  'chrome-extension://',
+  'chrome://',
+  'devtools://',
+  'chrome-untrusted://',
+  'edge://',
+]
+
+/**
+ * 非网页内置/第三方扩展的受限 iframe URL。
+ *
+ * 第三方扩展（密码管理器、钱包、翻译、侧边栏等）常向页面注入 `chrome-extension://` iframe；
+ * 浏览器内置页（`chrome://` / `devtools://` / `chrome-untrusted://`）同样不是网页内容。
+ * 枚举子帧、清点元素、反查 ref 时必须跳过这些受限子帧，不对它们发 `Page.getFrameTree` /
+ * `Page.createIsolatedWorld` / `Runtime.evaluate`。
+ *
+ * 只用于**子帧**（`parentId != null` 或 OOPIF 子会话），不用于顶层文档。
+ */
+export function isRestrictedSubframeUrl(url: string | undefined): boolean {
+  if (!url) return false
+  const lower = url.trim().toLowerCase()
+  return RESTRICTED_SUBFRAME_PREFIXES.some((p) => lower.startsWith(p))
+}
+
 const send = (relay: RawPageRelay, tabId: number, method: string, params: unknown, sessionId?: string, expectDomain?: string) =>
   relay.sendCommand(tabId, method, params, expectDomain, sessionId)
 
@@ -58,17 +82,39 @@ const send = (relay: RawPageRelay, tabId: number, method: string, params: unknow
  * OOPIF 在父会话的树里也露一个占位（没有子树），真身在它自己的子会话里——两处按 frame id 合并：
  * 父子关系取占位那一份（子会话里它是根、不知道自己的父），归属会话取子会话。
  *
+ * 第三方扩展与浏览器内置的受限子帧（`chrome-extension://`、`chrome://`、`devtools://` 等）
+ * 及其子树会被主动跳过，绝不对它们发子会话 `Page.getFrameTree` 或后续求值命令。
+ *
  * 旧扩展不认 `frames` 这个 op → 只列主会话那棵树（同进程 iframe 照样够得到，OOPIF 够不到——
  * 那一档该升级扩展，不是静默装作没有）。
  */
 export async function listFrames(relay: FrameRelay, tabId: number): Promise<FrameInfo[]> {
-  const sessions = await relay.frameSessions(tabId).catch(() => [] as FrameSession[])
+  const rawSessions = await relay.frameSessions(tabId).catch(() => [] as FrameSession[])
+  const restrictedIds = new Set<string>()
+  const sessions: FrameSession[] = []
+  for (const s of rawSessions) {
+    if (isRestrictedSubframeUrl(s.url)) {
+      restrictedIds.add(s.targetId)
+      continue
+    }
+    sessions.push(s)
+  }
   const ownerOf = new Map(sessions.map((s) => [s.targetId, s.sessionId]))
   type Acc = { id: string; url: string; name?: string; parentId?: string }
   const byId = new Map<string, Acc>()
   const order: string[] = []
   const walk = (node: FrameTreeNode, sessionId: string | undefined): void => {
     const f = node.frame
+    const fullUrl = (f.url ?? '') + (f.urlFragment ?? '')
+    const isSubframe = f.parentId != null || sessionId != null
+    if (restrictedIds.has(f.id) || (f.parentId != null && restrictedIds.has(f.parentId))) {
+      restrictedIds.add(f.id)
+      return
+    }
+    if (isSubframe && isRestrictedSubframeUrl(fullUrl)) {
+      restrictedIds.add(f.id)
+      return
+    }
     let acc = byId.get(f.id)
     if (!acc) {
       acc = { id: f.id, url: '' }
@@ -80,7 +126,7 @@ export async function listFrames(relay: FrameRelay, tabId: number): Promise<Fram
     if (f.parentId) acc.parentId = f.parentId
     const isOwnerWalk = !ownerOf.has(f.id) || ownerOf.get(f.id) === sessionId
     if (isOwnerWalk || !acc.url) {
-      acc.url = (f.url ?? '') + (f.urlFragment ?? '')
+      acc.url = fullUrl
       if (f.name) acc.name = f.name
     }
     for (const c of node.childFrames ?? []) walk(c, sessionId)
@@ -88,12 +134,21 @@ export async function listFrames(relay: FrameRelay, tabId: number): Promise<Fram
   const main = (await send(relay, tabId, 'Page.getFrameTree', {})) as { frameTree: FrameTreeNode }
   walk(main.frameTree, undefined)
   for (const s of sessions) {
+    if (restrictedIds.has(s.targetId)) continue
     try {
       const t = (await send(relay, tabId, 'Page.getFrameTree', {}, s.sessionId)) as { frameTree: FrameTreeNode }
       walk(t.frameTree, s.sessionId)
     } catch {
       /* 子会话刚好在这时断了（iframe 被移除/导航走）——少列它一个，不整张失败 */
     }
+  }
+  // 若某个占位节点先以空 URL 入表，随后在其子会话里才发现属于受限 URL，需要把它及其后代一并剔除。
+  const isRestrictedAncestry = (id: string, depth = 0): boolean => {
+    if (restrictedIds.has(id)) return true
+    const acc = byId.get(id)
+    if (!acc) return false
+    if (acc.parentId && isRestrictedSubframeUrl(acc.url)) return true
+    return acc.parentId && depth < 32 ? isRestrictedAncestry(acc.parentId, depth + 1) : false
   }
   // 归属会话：OOPIF 归它自己的子会话；其余 frame 跟着父 frame 走（同进程 iframe 与父同一会话）。
   const sessionOf = (id: string, depth = 0): string | undefined => {
@@ -102,18 +157,20 @@ export async function listFrames(relay: FrameRelay, tabId: number): Promise<Fram
     const p = byId.get(id)?.parentId
     return p && depth < 32 ? sessionOf(p, depth + 1) : undefined
   }
-  return order.map((id) => {
-    const a = byId.get(id)!
-    const sessionId = sessionOf(id)
-    return {
-      id: a.id,
-      url: a.url,
-      ...(a.name ? { name: a.name } : {}),
-      ...(a.parentId ? { parentId: a.parentId } : {}),
-      ...(sessionId ? { sessionId } : {}),
-      root: !a.parentId || ownerOf.has(id),
-    }
-  })
+  return order
+    .filter((id) => !isRestrictedAncestry(id))
+    .map((id) => {
+      const a = byId.get(id)!
+      const sessionId = sessionOf(id)
+      return {
+        id: a.id,
+        url: a.url,
+        ...(a.name ? { name: a.name } : {}),
+        ...(a.parentId ? { parentId: a.parentId } : {}),
+        ...(sessionId ? { sessionId } : {}),
+        root: !a.parentId || ownerOf.has(id),
+      }
+    })
 }
 
 /**
@@ -248,9 +305,37 @@ interface InvItem {
  * 一个 frame 清点失败（刚被移除、about:blank 还没载完）→ 记在 `frames[i].error`，不整张失败。
  */
 export async function inventoryAcrossFrames(relay: FrameRelay, tabId: number, maxItems = 200): Promise<unknown> {
-  const frames = await listFrames(relay, tabId)
+  let frames: FrameInfo[]
+  try {
+    frames = await listFrames(relay, tabId)
+  } catch (listErr) {
+    // 枚举 frame 树失败时，尝试降级为仅清点顶层文档（例如 Page.getFrameTree 偶发失败或瞬态子帧异常，
+    // 但顶层 Runtime.evaluate 可用）。如果顶层求值也失败（如 Chromium 因第三方扩展 iframe 硬拒整个
+    // WebContents），必须把真实错误原样抛出，绝不静默吞错。
+    const topOnly: FrameInfo = { id: 'top', url: '', root: true }
+    const r = (await evalIn(relay, tabId, topOnly, inventoryExpression({ floor: 0, maxItems }))) as {
+      url?: string
+      title?: string
+      items?: InvItem[]
+      truncated?: boolean
+      __error?: string
+    } | null
+    if (!r || r.__error) throw new Error(r?.__error ?? (listErr instanceof Error ? listErr.message : String(listErr)))
+    const documentToken = await evalIn(relay, tabId, topOnly, documentTokenExpression()).catch(() => '')
+    const items = r.items ?? []
+    return {
+      url: r.url,
+      title: r.title,
+      count: items.length,
+      truncated: Boolean(r.truncated),
+      items,
+      ...(typeof documentToken === 'string' && documentToken ? { documentToken } : {}),
+      frameWarning: `子帧枚举失败，已降级为仅顶层文档清单：${listErr instanceof Error ? listErr.message : String(listErr)}`,
+    }
+  }
   let floor = 0
   for (const f of frames) {
+    if (f.parentId && isRestrictedSubframeUrl(f.url)) continue
     const s = await evalIn(relay, tabId, f, inventorySeqExpression()).catch(() => 0)
     if (typeof s === 'number' && s > floor) floor = s
   }
@@ -259,6 +344,7 @@ export async function inventoryAcrossFrames(relay: FrameRelay, tabId: number, ma
   let top: { url?: string; title?: string } = {}
   const listed: Array<{ id: string; url: string; name?: string; oopif: boolean; count?: number; error?: string }> = []
   for (const f of frames) {
+    if (f.parentId && isRestrictedSubframeUrl(f.url)) continue
     const entry: (typeof listed)[number] = { id: f.id, url: f.url, ...(f.name ? { name: f.name } : {}), oopif: !!f.sessionId }
     listed.push(entry)
     try {
@@ -312,6 +398,7 @@ export async function frameOfRef(relay: FrameRelay, tabId: number, frames: Frame
   const expr = `!!document.querySelector(${JSON.stringify(`[${REF_ATTRIBUTE}="${ref}"]`)})`
   const hits: FrameInfo[] = []
   for (const f of frames) {
+    if (f.parentId && isRestrictedSubframeUrl(f.url)) continue
     if (await evalIn(relay, tabId, f, expr).catch(() => false)) hits.push(f)
   }
   if (hits.length > 1) {

@@ -15,6 +15,7 @@ import { getNode, nodeQuery } from './node.ts'
 import { handleClaimReply } from './claim.ts'
 import { findPairedPeer } from './pairing.ts'
 import { RELAY_PROTOCOL as EXT_RELAY_PROTOCOL } from '@browser-relay/wire.ts'
+import { isRestrictedSubframeUrl } from '@browser-relay/frames.ts'
 
 /** 构建期由 `wxt.config.ts` 的 Vite `define` 注入（7 位 git commit 或 `'unknown'`）。测试环境可能未定义。 */
 declare const __STREAM_EXT_BUILD_COMMIT__: string | undefined
@@ -401,13 +402,16 @@ async function ensureAutoAttach(tabId: number): Promise<void> {
 
 /** 导出为测试缝。 */
 export function frameSessionsOf(tabId: number): ChildSession[] {
-  return [...(childSessions.get(tabId)?.values() ?? [])]
+  return [...(childSessions.get(tabId)?.values() ?? [])].filter((s) => !isRestrictedSubframeUrl(s.url))
 }
 
 function trackChildSession(tabId: number, parentSessionId: string | undefined, method: string, params: unknown): boolean {
   if (method === 'Target.attachedToTarget') {
     const p = params as { sessionId?: string; targetInfo?: { type?: string; targetId?: string; url?: string } }
     if (!p?.sessionId || p.targetInfo?.type !== 'iframe' || !p.targetInfo.targetId) return true
+    // 跳过第三方扩展与浏览器内置受限 iframe（chrome-extension://、chrome://、devtools:// 等）：
+    // 不记入子会话清单，也不对其递归发 Target.setAutoAttach。
+    if (isRestrictedSubframeUrl(p.targetInfo.url)) return true
     let m = childSessions.get(tabId)
     if (!m) childSessions.set(tabId, (m = new Map()))
     m.set(p.sessionId, {
@@ -425,6 +429,80 @@ function trackChildSession(tabId: number, parentSessionId: string | undefined, m
     return true
   }
   return false
+}
+
+/**
+ * Chromium `chrome/browser/extensions/api/debugger/debugger_api.cc` 里的硬限制错误：
+ * `DebuggerAttachFunction` 与 `DebuggerSendCommandFunction` 每次都会经 `InitAgentHost` →
+ * `ExtensionMayAttachToWebContents` → `ForEachRenderFrameHostWithAction` 遍历整棵 WebContents 帧树，
+ * 只要页面里任一子帧属于其他扩展（`chrome-extension://<other-id>/...`），整次 attach / sendCommand
+ * 就会被浏览器引擎直接拒绝。
+ */
+const FOREIGN_EXT_DEBUGGER_RE = /Cannot access a chrome-extension:\/\/ URL of different extension/i
+/** 每个标签至多每 30s 向 debug bus 记一次同类拦截，防止刷爆 200 条环形缓冲。 */
+const foreignExtLoggedAt = new Map<number, number>()
+const FOREIGN_EXT_LOG_COOLDOWN_MS = 30_000
+
+function isForeignExtensionDebuggerError(err: unknown): boolean {
+  const text = err instanceof Error ? err.message : String(err)
+  return FOREIGN_EXT_DEBUGGER_RE.test(text)
+}
+
+async function formatForeignExtensionDebuggerError(tabId: number, rawMessage: string, method?: string): Promise<string> {
+  if (rawMessage.includes('Chromium chrome.debugger')) return rawMessage
+  const tab = await chrome.tabs.get(tabId).catch(() => undefined)
+  const tabUrl = tab?.url ?? ''
+  const now = Date.now()
+  const last = foreignExtLoggedAt.get(tabId) ?? 0
+  if (now - last >= FOREIGN_EXT_LOG_COOLDOWN_MS) {
+    foreignExtLoggedAt.set(tabId, now)
+    debugLog(
+      'debugger-blocked-foreign-ext',
+      'Chromium chrome.debugger 因页面含第三方扩展 iframe 拒绝附加/发命令',
+      { tabId, method, tabUrl: tabUrl || undefined, active: tab?.active },
+      { ok: false },
+    )
+  }
+  if (/^chrome-extension:\/\//i.test(tabUrl)) {
+    return `${rawMessage} (Chromium chrome.debugger 引擎限制：tab ${tabId} 当前位于其他扩展页面 [${tabUrl}]，无法用 chrome.debugger 操作；请切回普通网页或通过桌面窗口档处理)`
+  }
+  const shotHint =
+    method === 'Page.captureScreenshot' && tab?.active === false
+      ? '；仅需截图时也可先将该标签切为当前窗口激活标签以启用 captureVisibleTab 兜底'
+      : ''
+  return `${rawMessage} (Chromium chrome.debugger 引擎限制：tab ${tabId}${tabUrl ? ` [${tabUrl}]` : ''} 的页面 DOM 中存在其他 Chrome 扩展注入的 chrome-extension:// iframe——常见于登录页/Web3 页的密码管理器、钱包、翻译或侧边栏扩展；Chromium 会在 WebContents 任一子帧属于其他扩展时拒绝该标签的所有 chrome.debugger.attach / sendCommand。解决：在该站点停用注入 iframe 的第三方扩展、改用无第三方扩展的干净 Chrome profile，或使用直连 CDP 绑定${shotHint})`
+}
+
+/**
+ * `Page.captureScreenshot` 在被第三方扩展 iframe 挡住 `chrome.debugger` 时的安全兜底：
+ * Chromium 的 `TabsCaptureVisibleTabFunction` 只校验顶层文档 URL（`contents->GetLastCommittedURL()`），
+ * 不遍历子帧，因此对含第三方扩展 iframe 的 `https://` 页面照样生效。
+ *
+ * 严格约束：
+ * - 仅用于整视口截图（带 `clip` 或 `captureBeyondViewport:true` 不走，避免截错区域）；
+ * - 仅在该标签**当前已是所在窗口的激活标签**（`tab.active === true`）时调用——绝不偷偷切焦点，
+ *   也绝不截错别的标签。
+ */
+async function captureVisibleTabFallback(
+  tabId: number,
+  params?: { [key: string]: unknown },
+): Promise<{ data: string } | null> {
+  if (params?.clip !== undefined || params?.captureBeyondViewport === true) return null
+  if (typeof chrome.tabs.captureVisibleTab !== 'function') return null
+  const tab = await chrome.tabs.get(tabId).catch(() => undefined)
+  if (!tab || tab.active !== true || tab.windowId == null) return null
+  const format: 'jpeg' | 'png' = params?.format === 'jpeg' ? 'jpeg' : 'png'
+  const options: { format: 'jpeg' | 'png'; quality?: number } = { format }
+  if (format === 'jpeg' && typeof params?.quality === 'number' && Number.isFinite(params.quality)) {
+    options.quality = Math.max(0, Math.min(100, Math.round(params.quality)))
+  }
+  try {
+    const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, options)
+    const match = /^data:image\/[^;]+;base64,(.+)$/.exec(dataUrl)
+    return match?.[1] ? { data: match[1] } : null
+  } catch {
+    return null
+  }
 }
 
 chrome.debugger.onDetach?.addListener?.((source, reason) => {
@@ -2112,7 +2190,10 @@ async function sendCdpCommand(
     if (!NEEDS_REAL_FRAME.has(method)) return await chrome.debugger.sendCommand(target, method, params)
     try {
       return await withBudget(chrome.debugger.sendCommand(target, method, params), method)
-    } catch {
+    } catch (err) {
+      // Chromium 拒绝附加/操作含第三方扩展 iframe 的 WebContents：beyond-viewport 同样走
+      // chrome.debugger，重试必撞同一道墙，直接抛给上层走 captureVisibleTab 兜底或诊断报错。
+      if (isForeignExtensionDebuggerError(err)) throw err
       return await withBudget(
         chrome.debugger.sendCommand(target, method, { ...params, ...BEYOND_VIEWPORT }),
         method,
@@ -2282,7 +2363,20 @@ async function dispatchInner(msg: Inbound, marks: HopMarks = {}, rt: BindingRunt
           // 落点同时决定生命周期轴：后台档没人看着（probe，SW 醒来兜底回收），
           // 前台/Agent 窗口是给人看的（created，SW 醒来不动，只由 close 命令或用户亲手关）。
           await addTabToGroup(tabId, effective === 'background-tab' ? 'probe' : 'created', rt)
-          await ensureAttached(tabId, rt) // attach 先于 waitForNav（readyState 走 debugger 通道）
+          try {
+            await ensureAttached(tabId, rt) // attach 先于 waitForNav（readyState 走 debugger 通道）
+          } catch (err) {
+            if (isForeignExtensionDebuggerError(err)) {
+              throw new Error(
+                await formatForeignExtensionDebuggerError(
+                  tabId,
+                  err instanceof Error ? err.message : String(err),
+                  'newTab',
+                ),
+              )
+            }
+            throw err
+          }
           await waitForNav(tabId, msg.waitUntil, undefined, msg.url) // 慢操作在 mutex 之外，不阻塞其他 tab
           const windowId = placedWindow ?? (await chrome.tabs.get(tabId).catch(() => undefined))?.windowId
           return { id: msg.id, result: { tabId, mode: effective, ...(windowId != null ? { windowId } : {}) } }
@@ -2523,22 +2617,38 @@ async function dispatchInner(msg: Inbound, marks: HopMarks = {}, rt: BindingRunt
       }
     }
     // CDP 命令
-    await ensureAttached(msg.tabId, rt)
-    // 逐动作域名校验：带 expectDomain 的（mutating）动作，执行前确认 tab 还在那个域名上。
-    // 必须在 sendCommand 之前——校验通过才允许动作落到页面。
-    if (msg.expectDomain) await assertDomain(msg.tabId, msg.expectDomain)
-    // 分段的分界就在这里：上面两步（attach + 域校验）也会打进 Chrome、也会挂，而这一格
-    // 此前完全是黑的。盖在它们**之后**，`preCdpMs` 就直接回答了"是不是 attach 挂了"。
-    marks.cdpSentAt = Date.now()
+    const cdpParams = msg.params as { [key: string]: unknown } | undefined
     try {
-      const result = await sendCdpCommand(msg.tabId, msg.method, msg.params as { [key: string]: unknown } | undefined, msg.sessionId, rt)
-      return { id: msg.id, result }
-    } finally {
-      // finally 而不是成功分支：挂满 30s 那次多半是以失败收场的，正是要量的那一次。
-      marks.cdpDoneAt = Date.now()
+      await ensureAttached(msg.tabId, rt)
+      // 逐动作域名校验：带 expectDomain 的（mutating）动作，执行前确认 tab 还在那个域名上。
+      // 必须在 sendCommand 之前——校验通过才允许动作落到页面。
+      if (msg.expectDomain) await assertDomain(msg.tabId, msg.expectDomain)
+      // 分段的分界就在这里：上面两步（attach + 域校验）也会打进 Chrome、也会挂，而这一格
+      // 此前完全是黑的。盖在它们**之后**，`preCdpMs` 就直接回答了"是不是 attach 挂了"。
+      marks.cdpSentAt = Date.now()
+      try {
+        const result = await sendCdpCommand(msg.tabId, msg.method, cdpParams, msg.sessionId, rt)
+        return { id: msg.id, result }
+      } finally {
+        // finally 而不是成功分支：挂满 30s 那次多半是以失败收场的，正是要量的那一次。
+        marks.cdpDoneAt = Date.now()
+      }
+    } catch (err) {
+      if (msg.method === 'Page.captureScreenshot' && !msg.sessionId && isForeignExtensionDebuggerError(err)) {
+        // 若是在 ensureAttached 一步就被第三方扩展 iframe 拦下，仍先补跑一次 expectDomain 校验再走兜底。
+        if (msg.expectDomain) await assertDomain(msg.tabId, msg.expectDomain)
+        const fallback = await captureVisibleTabFallback(msg.tabId, cdpParams)
+        if (fallback) return { id: msg.id, result: fallback }
+      }
+      throw err
     }
   } catch (e) {
-    return { id: msg.id, error: String(e instanceof Error ? e.message : e) }
+    const raw = String(e instanceof Error ? e.message : e)
+    if (isForeignExtensionDebuggerError(raw) && 'tabId' in msg) {
+      const method = 'op' in msg ? msg.op : msg.method
+      return { id: msg.id, error: await formatForeignExtensionDebuggerError(msg.tabId, raw, method) }
+    }
+    return { id: msg.id, error: raw }
   }
 }
 

@@ -571,4 +571,59 @@ describe('CDP 绑定：空闲软断开与透明重连', () => {
       vi.useRealTimers()
     }
   })
+
+  it('iframe 子会话过滤：忽略 chrome-extension:// 与 chrome://（含 attach 时 url 为空、frames 补齐后才暴露的情况）', async () => {
+    let eventHandler: ((e: { method: string; params?: unknown; sessionId?: string }) => void) | undefined
+    const sent: Array<{ method: string; params: Record<string, unknown>; sessionId?: string }> = []
+    const targets = new Map<string, { targetId: string; type: string; title: string; url: string }>([
+      ['t_late_ext', { targetId: 't_late_ext', type: 'iframe', title: '', url: 'chrome-extension://lateext/panel.html' }],
+      ['t_web', { targetId: 't_web', type: 'iframe', title: '', url: 'https://auth.example/widget' }],
+    ])
+    const cdp = {
+      async send(method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<unknown> {
+        sent.push({ method, params, sessionId })
+        if (method === 'Target.createTarget') {
+          targets.set('t1', { targetId: 't1', type: 'page', title: '', url: String(params.url ?? '') })
+          return { targetId: 't1' }
+        }
+        if (method === 'Target.attachToTarget') return { sessionId: 's_main' }
+        if (method === 'Target.getTargets') return { targetInfos: [...targets.values()] }
+        if (method === 'Runtime.evaluate') return { result: { value: JSON.stringify({ rs: 'complete', href: 'https://bugs.immunefi.com/' }) } }
+        return {}
+      },
+      onEvent: (fn: (e: { method: string; params?: unknown; sessionId?: string }) => void) => {
+        eventHandler = fn
+        return () => {}
+      },
+      dispose: () => {},
+    }
+    const ops = new CdpRelayOps(cdp as never, { sleep: async () => {} })
+    const opened = (await ops.dispatch({ id: 1, op: 'newTab', url: 'https://bugs.immunefi.com/', waitUntil: 'load' }))!
+    const tabId = (opened.result as { tabId: number }).tabId
+
+    // 1. attach 时已带 chrome-extension:// URL → 直接忽略，不递归 setAutoAttach
+    eventHandler?.({
+      method: 'Target.attachedToTarget',
+      sessionId: 's_main',
+      params: { sessionId: 's_ext', targetInfo: { type: 'iframe', targetId: 't_ext', url: 'chrome-extension://pw/ui.html' } },
+    })
+    // 2. attach 时 url 为空、frames 补齐后暴露为 chrome-extension:// → 剔除
+    eventHandler?.({
+      method: 'Target.attachedToTarget',
+      sessionId: 's_main',
+      params: { sessionId: 's_late_ext', targetInfo: { type: 'iframe', targetId: 't_late_ext', url: '' } },
+    })
+    // 3. 正常网页 iframe → 保留
+    eventHandler?.({
+      method: 'Target.attachedToTarget',
+      sessionId: 's_main',
+      params: { sessionId: 's_web', targetInfo: { type: 'iframe', targetId: 't_web', url: '' } },
+    })
+
+    expect(sent.some((c) => c.method === 'Target.setAutoAttach' && c.sessionId === 's_ext')).toBe(false)
+    const framesRes = (await ops.dispatch({ id: 2, op: 'frames', tabId }))!
+    expect((framesRes.result as { sessions: Array<{ sessionId: string; url: string }> }).sessions).toEqual([
+      { sessionId: 's_web', targetId: 't_web', url: 'https://auth.example/widget', parentSessionId: 's_main' },
+    ])
+  })
 })

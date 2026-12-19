@@ -209,7 +209,15 @@ export class InteractiveLane {
     if (action.frame && (action.kind === 'goto' || action.kind === 'setFiles')) {
       throw new Error(`${action.kind} 不支持 frame——它作用在整张标签 / 顶层文档上`)
     }
-    const frames = await listFrames(relay, action.tabId)
+    let frames: FrameInfo[]
+    try {
+      frames = await listFrames(relay, action.tabId)
+    } catch (e) {
+      // 未显式指定 frame 时（按数字 ref 动作），若子帧枚举失败可退回顶层文档尝试；
+      // 显式指定了 frame 则必须把错误抛出去。
+      if (!action.frame) return makeExtRawPage(this.relay, action.tabId, expectDomain)
+      throw e
+    }
     const f = action.frame ? resolveFrame(frames, action.frame) : await frameOfRef(relay, action.tabId, frames, ref!)
     if (!f.parentId) return makeExtRawPage(this.relay, action.tabId, expectDomain)
     return makeFrameRawPage(this.relay, action.tabId, frames, f, expectDomain)
@@ -263,20 +271,28 @@ export class InteractiveLane {
     let rawPage: ExtRawPage = makeExtRawPage(this.relay, action.tabId, expectDomain)
     let frame: FrameInfo | null = null
     if (relay) {
-      const frames = await listFrames(relay, action.tabId)
       const binding = this.refs.get(action.tabId, token)
-      if (binding?.frameId) {
-        frame = frames.find((f) => f.id === binding.frameId) ?? null
-        if (!frame) {
-          return {
-            status: 'ref-stale',
-            reason: `@${token} 绑定所在的 frame 已不在页面上——重新 cdp_look({inventory:true})`,
-          }
-        }
-      } else if (!binding) {
-        frame = await frameOfRef(relay, action.tabId, frames, parsed.n)
+      let frames: FrameInfo[] | null = null
+      try {
+        frames = await listFrames(relay, action.tabId)
+      } catch (e) {
+        // 已经明确绑定在某个 iframe 里的 token 不能降级成顶层；未绑定 iframe 的尝试顶层解析。
+        if (binding?.frameId) throw e
       }
-      if (frame?.parentId) rawPage = makeFrameRawPage(this.relay, action.tabId, frames, frame, expectDomain)
+      if (frames) {
+        if (binding?.frameId) {
+          frame = frames.find((f) => f.id === binding.frameId) ?? null
+          if (!frame) {
+            return {
+              status: 'ref-stale',
+              reason: `@${token} 绑定所在的 frame 已不在页面上——重新 cdp_look({inventory:true})`,
+            }
+          }
+        } else if (!binding) {
+          frame = await frameOfRef(relay, action.tabId, frames, parsed.n)
+        }
+        if (frame?.parentId) rawPage = makeFrameRawPage(this.relay, action.tabId, frames, frame, expectDomain)
+      }
     } else if (this.refs.get(action.tabId, token)?.frameId) {
       return {
         status: 'ref-stale',

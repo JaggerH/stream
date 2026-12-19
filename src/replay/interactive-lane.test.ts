@@ -392,6 +392,26 @@ describe('InteractiveLane — iframe', () => {
       lane.act({ kind: 'goto', tabId: 42, domain: 'a.example', targetUrl: 'https://a.example/y', frame: 'x' }),
     ).rejects.toThrow(/不支持 frame/)
   })
+
+  it('按 ref 动作且未指定 frame 时，Page.getFrameTree 失败降级为顶层文档执行；显式指定 frame 仍抛错', async () => {
+    const { relay } = fakeDeps()
+    const sendCommand = vi.fn(async (tabId: number, method: string, params: any) => {
+      if (method === 'Page.getFrameTree') throw new Error('Page.getFrameTree failed')
+      return relay.sendCommand(tabId, method, params)
+    })
+    const lane = new InteractiveLane('s', null, {
+      ...relay,
+      sendCommand,
+      frameSessions: async () => [],
+    } as never)
+
+    const ok = await lane.act({ kind: 'click', tabId: 42, domain: 'a.example', selector: '[data-stream-el="12"]' })
+    expect(ok.status).toBe('done')
+
+    await expect(
+      lane.act({ kind: 'click', tabId: 42, domain: 'a.example', selector: '#go', frame: 'sub' }),
+    ).rejects.toThrow('Page.getFrameTree failed')
+  })
 })
 
 describe('InteractiveLane.login（openspec secret-fill）', () => {

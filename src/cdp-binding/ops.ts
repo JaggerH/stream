@@ -18,6 +18,7 @@
  */
 import type { CdpConnection, CdpEvent } from './cdp-connection.ts'
 import { resolveNewTabMode, resolveOpenTabMode, type TabMode } from '../../shared/browser-relay/tab-mode.ts'
+import { isRestrictedSubframeUrl } from '../../shared/browser-relay/frames.ts'
 
 export type TabOrigin = 'created' | 'probe' | 'adopted'
 
@@ -345,16 +346,27 @@ export class CdpRelayOps {
           // 刚开 auto-attach 的那一刻，已存在的 OOPIF 的 attachedToTarget 事件还在路上——
           // 等一小会儿再答（同扩展的 300ms）。
           if (fresh) await this.sleep(300)
-          const sessions = [...(this.childSessions.get(msg.tabId)?.values() ?? [])]
+          const rawSessions = [...(this.childSessions.get(msg.tabId)?.values() ?? [])]
           // 子会话的 attachedToTarget 里 url 常常是空的（会话先建、导航后到）。从目标表补一次：
           // 一个空 url 的 frame 让调用方分不清"这是哪一帧"，而它正是要在 iframe 里动手的那个人。
-          if (sessions.some((s) => !s.url)) {
+          if (rawSessions.some((s) => !s.url)) {
             const r = (await this.cdp.send('Target.getTargets')) as { targetInfos?: TargetInfo[] }
             const byId = new Map((r.targetInfos ?? []).map((t) => [t.targetId, t]))
-            for (const s of sessions) {
+            for (const s of rawSessions) {
               const info = byId.get(s.targetId)
               if (info?.url) s.url = info.url
             }
+          }
+          // URL 补齐后剔除第三方扩展与浏览器内置受限子帧（chrome-extension://、chrome:// 等），
+          // 并从 childSessions 中移除，避免后续被误选或发命令。
+          const map = this.childSessions.get(msg.tabId)
+          const sessions: FrameSession[] = []
+          for (const s of rawSessions) {
+            if (isRestrictedSubframeUrl(s.url)) {
+              map?.delete(s.sessionId)
+              continue
+            }
+            sessions.push(s)
           }
           return { sessions }
         }
@@ -657,6 +669,7 @@ export class CdpRelayOps {
   private onAttachedToTarget(e: CdpEvent): void {
     const p = e.params as { sessionId?: string; targetInfo?: { type?: string; targetId?: string; url?: string } } | undefined
     if (!p?.sessionId || p.targetInfo?.type !== 'iframe' || !p.targetInfo.targetId) return
+    if (isRestrictedSubframeUrl(p.targetInfo.url)) return
     const parentTab = e.sessionId ? this.tabBySession.get(e.sessionId) : undefined
     if (parentTab == null) return
     let m = this.childSessions.get(parentTab)

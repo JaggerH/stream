@@ -264,6 +264,20 @@ describe('cdp_shot chrome 档截不到帧 → 原生窗口截图', () => {
     await expect(r.shot({ target: 'chrome:5' })).rejects.toThrow('refuse to attach tab 5')
     expect(driver.windows).not.toHaveBeenCalled()
   })
+
+  it('第三方扩展 iframe 拦截 chrome.debugger 截图：Desktop 在线时走原生窗口兜底；Desktop 离线时直接透出原始诊断错', async () => {
+    const extErr = 'Cannot access a chrome-extension:// URL of different extension (Chromium chrome.debugger 引擎限制)'
+    const { d, driver } = setup()
+    d.chromeShot.mockRejectedValue(new Error(extErr))
+
+    const withDesktop = makeCdpRouter({ ...d, desktop: () => driver as never })
+    const out = await withDesktop.shot({ target: 'chrome:5' })
+    expect(out).toMatchObject({ shot: Buffer.from('WIN').toString('base64'), via: 'window', target: 'window:w1' })
+
+    const withoutDesktop = makeCdpRouter({ ...d, desktop: () => undefined })
+    await expect(withoutDesktop.shot({ target: 'chrome:5' })).rejects.toThrow(extErr)
+    await expect(withoutDesktop.shot({ target: 'chrome:5' })).rejects.not.toThrow(/Stream Desktop/)
+  })
 })
 
 /**
