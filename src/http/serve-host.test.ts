@@ -5,6 +5,8 @@ import { Hono } from 'hono'
 import { describe, it, expect } from 'vitest'
 import { isLoopbackAddress, peerAddress } from './access-guard.ts'
 import {
+  DEFAULT_HEADERS_TIMEOUT_MS,
+  DEFAULT_KEEP_ALIVE_TIMEOUT_MS,
   DEFAULT_SERVE_HOST,
   FALLBACK_IPV4_HOST,
   bracketIpv6Host,
@@ -214,6 +216,89 @@ describe('startServeHttpServer dual-stack integration', () => {
       expect(res.status).toBe(200)
       expect(res.body.ok).toBe(true)
     } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
+  })
+
+  it('configures keepAliveTimeout > 90s and headersTimeout > keepAliveTimeout to prevent Go net/http POST /api/mcp EOF race', async () => {
+    const app = new Hono()
+    app.post('/api/mcp', async (c) => {
+      const body = await c.req.json()
+      return c.json({ ok: true, id: body.id })
+    })
+
+    let info!: AddressInfo
+    let server!: ReturnType<typeof startServeHttpServer>
+    await new Promise<void>((resolve, reject) => {
+      server = startServeHttpServer({
+        fetch: app.fetch,
+        port: 0,
+        env: { STREAM_HOST: '127.0.0.1' },
+        onListening: (bound) => {
+          info = bound
+          resolve()
+        },
+      })
+      server.once('error', reject)
+    })
+
+    const agent = new http.Agent({ keepAlive: true, maxSockets: 1 })
+    const postMcp = (id: number) =>
+      new Promise<{ status: number; keepAliveHeader: string | undefined; localPort: number | undefined; body: Record<string, unknown> }>(
+        (resolve, reject) => {
+          const payload = JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call' })
+          const req = http.request(
+            {
+              hostname: '127.0.0.1',
+              port: info.port,
+              path: '/api/mcp',
+              method: 'POST',
+              agent,
+              headers: {
+                'content-type': 'application/json',
+                'content-length': Buffer.byteLength(payload),
+                connection: 'keep-alive',
+              },
+            },
+            (res) => {
+              let data = ''
+              res.setEncoding('utf8')
+              res.on('data', (chunk) => { data += chunk })
+              res.on('end', () => {
+                resolve({
+                  status: res.statusCode ?? 0,
+                  keepAliveHeader: typeof res.headers['keep-alive'] === 'string' ? res.headers['keep-alive'] : undefined,
+                  localPort: req.socket?.localPort,
+                  body: JSON.parse(data) as Record<string, unknown>,
+                })
+              })
+            },
+          )
+          req.on('error', reject)
+          req.write(payload)
+          req.end()
+        },
+      )
+
+    try {
+      const httpServer = server as http.Server
+      expect(httpServer.keepAliveTimeout).toBe(DEFAULT_KEEP_ALIVE_TIMEOUT_MS)
+      expect(httpServer.keepAliveTimeout).toBeGreaterThan(90_000)
+      expect(httpServer.headersTimeout).toBe(DEFAULT_HEADERS_TIMEOUT_MS)
+      expect(httpServer.headersTimeout).toBeGreaterThan(httpServer.keepAliveTimeout)
+
+      // 连续两次 POST /api/mcp 复用同一条 TCP keep-alive 连接且返回与配置一致的 Keep-Alive timeout
+      const first = await postMcp(1)
+      const second = await postMcp(2)
+      expect(first.status).toBe(200)
+      expect(second.status).toBe(200)
+      expect(first.body).toEqual({ ok: true, id: 1 })
+      expect(second.body).toEqual({ ok: true, id: 2 })
+      expect(first.localPort).toBeDefined()
+      expect(second.localPort).toBe(first.localPort)
+      expect(first.keepAliveHeader).toContain(`timeout=${Math.floor(DEFAULT_KEEP_ALIVE_TIMEOUT_MS / 1000)}`)
+    } finally {
+      agent.destroy()
       await new Promise<void>((resolve) => server.close(() => resolve()))
     }
   })
