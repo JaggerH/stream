@@ -62,8 +62,10 @@ export function agentLaneSpec(
     laneKey: sessionId,
     lifecycle: 'persistent', // 跨多步存活——不是 cdp_look(target:chrome) 那种 launch→eval→close 的一次性
     visibility: 'interactive', // 「谁动手」：AI 会持续驱动它，不是无人采集
-    // 但**开在哪**由 placement 决定（B1）：默认非聚焦 Agent 窗口，不抢用户的焦点。
-    // 回滚开关 `background.agent_lane_placement='foreground'` 就是把这个参数换成 foreground。
+    // 开在哪由 placement + 扩展「独立 Agent 窗口」开关共同决定（B1 + 2026-12-19 修订）：
+    // 后端发 `agent-window` 表达「交互后台任务」，扩展默认（`agent_window='off'`）落入当前窗口
+    // Stream 标签组的 `background-tab`，用户在扩展 Popup 打开开关后切到非聚焦独立窗口。
+    // 回滚开关 `background.agent_lane_placement='foreground'` 可将该参数恢复为 foreground。
     placement,
   }
 }

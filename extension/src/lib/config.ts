@@ -1,7 +1,10 @@
 import type { TabMode } from '@browser-relay/tab-mode.ts'
 
 /**
- * B1 的回滚开关（设计稿 §7.2）。默认值就是 B1 的新行为；把它们逐个关掉要能回到 B1 之前。
+ * B1 的后台落点开关（设计稿 §7.2，2026-12-19 修订）。
+ *
+ * 默认值把后台任务直接放进当前窗口的 Chrome Tab Group（`background-tab`），不新建独立 Agent 窗口；
+ * 用户可在扩展 Popup 中按需开启「独立 Agent 窗口」（`agent_window: 'auto'`）。
  *
  * 存在 `chrome.storage.local` 的 `config` 里（与其它配置同一份），按浏览器 profile 生效——
  * 这台 Chrome 的用户自己的偏好，不需要后端知道。
@@ -9,9 +12,9 @@ import type { TabMode } from '@browser-relay/tab-mode.ts'
 export interface BackgroundSettings {
   /** `false` = `openTab` 恢复前台（B1 之前的行为）。默认 `true`（后台）。 */
   open_tab: boolean;
-  /** AI 交互 lane 的落点。默认 `agent-window`；`foreground` 恢复旧交互 lane。 */
+  /** AI 交互 lane 的落点。默认 `background-tab`（开启独立窗口时为 `agent-window`）；`foreground` 恢复旧交互 lane。 */
   agent_lane_placement: TabMode
-  /** `off` = 不建 Agent 窗口，退回后台标签 + beyond-viewport 截图。默认 `auto`。 */
+  /** `off`（默认）= 不建独立 Agent 窗口，留在当前窗口的 Stream 标签组；`auto` = 放到独立非聚焦 Agent 窗口。 */
   agent_window: 'auto' | 'off'
 }
 
@@ -50,19 +53,47 @@ const DEFAULTS: Config = { baseUrl: '', domains: [], autoSync: true }
 /** §7.2 的默认值，集中一处，测试与实现读同一份。 */
 export const BACKGROUND_DEFAULTS: BackgroundSettings = {
   open_tab: true,
-  agent_lane_placement: 'agent-window',
-  agent_window: 'auto',
+  agent_lane_placement: 'background-tab',
+  agent_window: 'off',
 }
 export const DEBUGGER_DEFAULTS: Required<Pick<DebuggerSettings, 'soft_detach'>> = { soft_detach: true }
 
 /** 读这条 profile 的后台落点设置（缺席字段取默认）。 */
 export async function getBackgroundSettings(): Promise<BackgroundSettings> {
   const cfg = await getConfig()
+  const agentWindow: BackgroundSettings['agent_window'] = cfg.background?.agent_window === 'auto' ? 'auto' : 'off'
   return {
     open_tab: cfg.background?.open_tab !== false,
-    agent_lane_placement: cfg.background?.agent_lane_placement ?? BACKGROUND_DEFAULTS.agent_lane_placement,
-    agent_window: cfg.background?.agent_window === 'off' ? 'off' : 'auto',
+    agent_lane_placement:
+      cfg.background?.agent_lane_placement ??
+      (agentWindow === 'auto' ? 'agent-window' : BACKGROUND_DEFAULTS.agent_lane_placement),
+    agent_window: agentWindow,
   }
+}
+
+/** 独立 Agent 窗口开关是否开启（默认关闭；缺席即 false）。 */
+export function isAgentWindowEnabled(cfg: Pick<Config, 'background'> | null | undefined): boolean {
+  return cfg?.background?.agent_window === 'auto'
+}
+
+/**
+ * 切换「独立 Agent 窗口」开关，返回写回 `config.background` 的对象。
+ * - 关闭（默认）：`agent_window: 'off'`，并同步 `agent_lane_placement: 'background-tab'`（若未显式钉死 `'foreground'`）；
+ * - 开启：`agent_window: 'auto'`，并同步 `agent_lane_placement: 'agent-window'`（若未显式钉死 `'foreground'`）；
+ * - 保留 `open_tab` 等既有字段，不丢失其它设置。
+ */
+export function withAgentWindow(
+  current: Partial<BackgroundSettings> | undefined,
+  enabled: boolean,
+): Partial<BackgroundSettings> {
+  const next: Partial<BackgroundSettings> = {
+    ...current,
+    agent_window: enabled ? 'auto' : 'off',
+  }
+  if (current?.agent_lane_placement !== 'foreground') {
+    next.agent_lane_placement = enabled ? 'agent-window' : 'background-tab'
+  }
+  return next
 }
 
 /** 读这条 profile 的 debugger 设置（缺席字段取默认）。 */
