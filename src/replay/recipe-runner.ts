@@ -92,6 +92,17 @@ class EvaluateDriftError extends Error {
 export const INPUT_ERROR_PREFIX = 'input-error: '
 
 /**
+ * 页内 call 自报的登录失效 / 风控拦截前缀。
+ *
+ * 和 `INPUT_ERROR_PREFIX` 同一条合同：页内只能抛 Error，能过 CDP 边界的只有 message，
+ * 所以用前缀把结论带出来。**登录失效** → `WalledError` → `needsLogin`；
+ * **验证码/WAF/403/429 等风控挑战** → `ChallengedError` → `challenged`（Action 层报 `blocked`，
+ * 采集层进 facility 冷却）。两者都不进 drift，也不会被 RepairLedger 误隔离。
+ */
+export const NEEDS_LOGIN_PREFIX = 'needs-login: '
+export const BLOCKED_PREFIX = 'blocked: '
+
+/**
  * Chrome CDP `Runtime.evaluate` 抛回来的异常文本通常带前导错误类型名（例如
  * `"Error: input-error: ..."` 或 `"Uncaught Error: input-error: ..."`），
  * 与单测里直接 `new Error('input-error: ...').message` 不同。先剥掉可选前导错误名再匹配
@@ -99,9 +110,21 @@ export const INPUT_ERROR_PREFIX = 'input-error: '
  */
 const CDP_ERROR_PREFIX_RE = /^(?:(?:Uncaught\s+)?[A-Za-z]*Error:\s*)+/
 
-export function extractInputErrorMessage(msg: string): string | null {
+function extractPrefixedErrorMessage(msg: string, prefix: string): string | null {
   const stripped = msg.replace(CDP_ERROR_PREFIX_RE, '')
-  return stripped.startsWith(INPUT_ERROR_PREFIX) ? stripped.slice(INPUT_ERROR_PREFIX.length) : null
+  return stripped.startsWith(prefix) ? stripped.slice(prefix.length) : null
+}
+
+export function extractInputErrorMessage(msg: string): string | null {
+  return extractPrefixedErrorMessage(msg, INPUT_ERROR_PREFIX)
+}
+
+export function extractNeedsLoginMessage(msg: string): string | null {
+  return extractPrefixedErrorMessage(msg, NEEDS_LOGIN_PREFIX)
+}
+
+export function extractBlockedMessage(msg: string): string | null {
+  return extractPrefixedErrorMessage(msg, BLOCKED_PREFIX)
 }
 
 /** 历史深翻回填（`params.target_count`）的安全上限：防止单次拉取过多页触发站点风控。 */
@@ -600,6 +623,10 @@ async function runEvaluateStep(ctx: StepContext, step: EvaluateStep, index: numb
       // 就**不许**落到 EvaluateDriftError —— 那一档会记漂移，三次把一份完好的 recipe 关进隔离。
       const inputErr = extractInputErrorMessage(msg)
       if (inputErr !== null) throw new EvaluateInputError(inputErr)
+      const needsLogin = extractNeedsLoginMessage(msg)
+      if (needsLogin !== null) throw new WalledError(needsLogin)
+      const blocked = extractBlockedMessage(msg)
+      if (blocked !== null) throw new ChallengedError(blocked)
       throw new EvaluateDriftError(msg)
     }
     const siteError = step.siteErrorField == null ? undefined : toSiteErrorReport(getPath(body, step.siteErrorField))

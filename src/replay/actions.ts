@@ -281,8 +281,9 @@ export class ScrollStuckError extends Error {
 /** Thrown when a login/verify wall appears mid-run; unwinds the scroll loop so the
  *  outcome is classified as needsLogin, never as drift. */
 export class WalledError extends Error {
-  constructor() {
-    super('login wall detected mid-run');
+  /** `reason` is an optional recipe-reported detail (e.g. an in-page API probe proved the login expired). */
+  constructor(reason?: string) {
+    super(reason && reason.trim() ? reason : 'login wall detected mid-run');
     this.name = 'WalledError';
   }
 }
@@ -290,8 +291,9 @@ export class WalledError extends Error {
 /** 站方的风控挑战（验证码遮罩之类）在跑到一半时出现。和 `WalledError` 分开，因为下游的
  *  处置相反：墙 → 让用户去登录；挑战 → 谁都不用动，等 facility 冷却。**两者都绝不能记 drift**。 */
 export class ChallengedError extends Error {
-  constructor() {
-    super('site challenge (risk control) detected mid-run');
+  /** `reason` is an optional recipe-reported detail (e.g. captcha/WAF/403/429 seen by an in-page probe). */
+  constructor(reason?: string) {
+    super(reason && reason.trim() ? reason : 'site challenge (risk control) detected mid-run');
     this.name = 'ChallengedError';
   }
 }

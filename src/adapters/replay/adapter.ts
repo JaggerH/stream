@@ -37,8 +37,13 @@ export class NeedsLoginError extends Error {
    *  the label is what the user is shown (the site's display name, not its facility key). Optional because a source may
    *  declare no facility at all — see `blockedOf`, which then refuses to offer a login button
    *  rather than offering one that leads nowhere. */
-  constructor(readonly sourceId: string, readonly facility?: string, readonly label?: string) {
-    super(`source "${sourceId}" needs re-login`)
+  constructor(
+    readonly sourceId: string,
+    readonly facility?: string,
+    readonly label?: string,
+    readonly detail?: string,
+  ) {
+    super(`source "${sourceId}" needs re-login${detail ? `: ${detail}` : ''}`)
     this.name = 'NeedsLoginError'
   }
 }
@@ -82,8 +87,18 @@ export class ActionRecipeBlockedError extends Error {
  * 「不用你动手」和「大概多久」——`retryAfterMs` 有值就写进去。
  */
 export class SiteChallengeError extends Error {
-  constructor(readonly sourceId: string, readonly facility?: string, readonly label?: string, readonly retryAfterMs?: number) {
-    super(`${label ?? facility ?? sourceId} 站方在限流/挑战（不是登录失效，无需重新登录）${retryAfterMs ? `，约 ${humanWait(retryAfterMs)}后自动重试` : '，稍后自动重试'}`)
+  constructor(
+    readonly sourceId: string,
+    readonly facility?: string,
+    readonly label?: string,
+    readonly retryAfterMs?: number,
+    readonly detail?: string,
+  ) {
+    super(
+      `${label ?? facility ?? sourceId} 站方在限流/挑战（不是登录失效，无需重新登录）` +
+      `${retryAfterMs ? `，约 ${humanWait(retryAfterMs)}后自动重试` : '，稍后自动重试'}` +
+      `${detail ? `：${detail}` : ''}`,
+    )
     this.name = 'SiteChallengeError'
   }
 }
@@ -123,8 +138,8 @@ export function sessionOutcomeToItems(
 ): MappedItem[] {
   switch (result.outcome) {
     case 'ok': return result.items
-    case 'needsLogin': throw new NeedsLoginError(sourceId, facility, label)
-    case 'challenged': throw new SiteChallengeError(sourceId, facility, label)
+    case 'needsLogin': throw new NeedsLoginError(sourceId, facility, label, result.reason)
+    case 'challenged': throw new SiteChallengeError(sourceId, facility, label, undefined, result.reason)
     case 'drift': throw new ReplayDriftError(result.reason ?? 'session recipe drift', 0)
     // 输入不成立 = 调用方给的地址/参数的问题，不是源坏了：不记漂移、不进隔离（见 ReplayInputError）。
     // 消息原样带出去——「这不是一条作品链接」要说给贴链接的人听，不是给采集端看的。

@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest'
 import {
   RecipeRunner,
   extractInputErrorMessage,
+  extractNeedsLoginMessage,
+  extractBlockedMessage,
   DYNAMIC_TARGET_COUNT_CAP,
 } from './recipe-runner.ts'
 import { RunProbe } from './recipe-probe.ts'
@@ -815,6 +817,41 @@ describe('RecipeRunner', () => {
     }))
     expect(out.outcome).toBe('inputError')
     expect(out.reason).toBe('这不是一条抖音作品链接——落地页不是 /video/<id> 或 /note/<id>')
+  })
+
+  // 页内 API 探针自报登录失效 / 风控拦截：同样是可过 CDP 边界的消息前缀合同，
+  // 必须翻成 needsLogin / challenged（Action 层 blocked），绝不落入 drift 被 RepairLedger 隔离。
+  it('needs-login: / blocked: 前缀 → needsLogin / challenged，带明确原因，不进 drift', async () => {
+    expect(extractNeedsLoginMessage('needs-login: cookie expired')).toBe('cookie expired')
+    expect(extractNeedsLoginMessage('Error: needs-login: logged !== true')).toBe('logged !== true')
+    expect(extractBlockedMessage('blocked: HTTP 429 risk control')).toBe('HTTP 429 risk control')
+    expect(extractBlockedMessage('Uncaught Error: blocked: captcha')).toBe('captcha')
+    expect(extractNeedsLoginMessage('blocked: wrong bucket')).toBeNull()
+    expect(extractBlockedMessage('needs-login: wrong bucket')).toBeNull()
+
+    const paged = {
+      ...recipe,
+      steps: [{ kind: 'evaluate' as const, call: '(c,n)=>c', itemsAt: 'items' }],
+      observers: [],
+      output: { itemsAt: 'items', dedupeBy: 'id', targetCount: 2, mapping: { guid: 'id' } },
+    }
+    const login = await new RecipeRunner().run(paged, {}, fakeDriver({
+      evalJson: async (expr) => {
+        if (!expr.includes('(c,n)=>c')) return null
+        throw new Error('Error: needs-login: account basic-info logged=false')
+      },
+    }))
+    expect(login.outcome).toBe('needsLogin')
+    expect(login.reason).toBe('account basic-info logged=false')
+
+    const blocked = await new RecipeRunner().run(paged, {}, fakeDriver({
+      evalJson: async (expr) => {
+        if (!expr.includes('(c,n)=>c')) return null
+        throw new Error('Error: blocked: account basic-info HTTP 429')
+      },
+    }))
+    expect(blocked.outcome).toBe('challenged')
+    expect(blocked.reason).toBe('account basic-info HTTP 429')
   })
 
   it('hasMoreField 透出末页分页游标（提前停机 has_more:true / 自然见底 has_more:false），未声明时不出现', async () => {
