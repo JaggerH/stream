@@ -28,12 +28,13 @@
 2. 登录态校验：`GET https://vapi.vulbox.com/web/account/basic-info`（`credentials: "include"`）
    - 仅 `code === 200 && data.logged === true` 视为已登录；否则立即 `needs-login`，不继续访问列表接口。
 3. 项目大厅：
-   `GET https://vapi.vulbox.com/web/project/projects?type=-1&status=0&flag=0&search=<q>&page=<p>&page_size=<n>&direction=desc&order_by=<normal|time|bonus>&limit=`
+   `GET https://vapi.vulbox.com/web/project/projects?type=-1&status=0&flag=0&search=<q>&page=<p>&page_size=<n>&direction=desc&order_by=<normal|time|bounty>&limit=`
+   - 参数 `order_by: "bonus"` 是 `"bounty"` 的别名，两者都映射为 `bounty` 发往该接口（生产实测 `order_by=bonus` 会返回 `code=400 The selected order by is invalid.`，绝不透传 `bonus`）。
 4. 闪测大厅：
    `GET https://vapi.vulbox.com/web/project/flash/projects?search=<q>&page=<p>&pageSize=<n>`
 5. 企业 SRC：
    `GET https://vapi.vulbox.com/web/project/enterprise/src?activity=0&order_by=<normal|latest|hot>&page=<p>&page_size=<n>`
-   - `order_by: "time"` 自动映射为 `"latest"`，`"bonus"` / `"normal"` 映射为 `"normal"`。
+   - `order_by: "time"` 自动映射为 `"latest"`，`"normal"` / `"bonus"` / `"bounty"` 映射为 `"normal"`。
    - `page_size` 无论调用方传什么，都钳位在 `10..50`（接口要求 `page_size >= 10`），默认 `20`。
    - `max_pages` 钳位在 `1..3`，默认 `1`，保持克制低频。
 
@@ -46,7 +47,7 @@
 | `only_open` | boolean | `true` | `projects` 保留 `status === 0`；`flash` 过滤掉 `status === 3`；`src` 过滤掉 `src_cant_submit_vul === true` |
 | `focus_only` | boolean | `false` | 仅保留 `focus_matched === true` 的项目 |
 | `min_max_bounty` | number | 无 | 仅保留 `max_bounty_cny >= min_max_bounty`；`max_bounty_cny` 为 `null` 的项目会被排除 |
-| `order_by` | `normal` / `time` / `bonus` | `time` | 项目大厅直接透传；企业 SRC 自动映射 `time→latest`、`bonus→normal`、`normal→normal` |
+| `order_by` | `normal` / `time` / `bonus` / `bounty` | `time` | `bonus` 为 `bounty` 别名；项目大厅将 `bonus`/`bounty` 映射为 `order_by=bounty`（绝不发送 `bonus`）；企业 SRC 自动映射 `time→latest`、`normal`/`bonus`/`bounty`→`normal` |
 | `page_size` | integer | `20` | 自动钳位 `10..50` |
 | `max_pages` | integer | `1` | 自动钳位 `1..3` |
 
