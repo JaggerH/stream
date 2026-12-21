@@ -469,7 +469,8 @@ describe('vulbox-projects in-page call: parsing, filtering, output', () => {
     expect(flashPages).toHaveLength(3)
     expect(srcPages).toHaveLength(3)
     expect(projectPages.every((u) => u.searchParams.get('page_size') === '10')).toBe(true)
-    expect(projectPages.every((u) => u.searchParams.get('order_by') === 'bonus')).toBe(true)
+    expect(projectPages.every((u) => u.searchParams.get('order_by') === 'bounty')).toBe(true)
+    expect(projectPages.every((u) => u.searchParams.get('order_by') !== 'bonus')).toBe(true)
     expect(srcPages.every((u) => u.searchParams.get('order_by') === 'normal')).toBe(true)
 
     calls = []
@@ -478,6 +479,33 @@ describe('vulbox-projects in-page call: parsing, filtering, output', () => {
     const u = new URL(calls[1]!.url)
     expect(u.searchParams.get('page_size')).toBe('50')
     expect(calls.filter((c) => new URL(c.url).pathname === '/web/project/projects')).toHaveLength(1)
+  })
+
+  it('maps order_by bonus/bounty to projects order_by=bounty and enterprise src order_by=normal', async () => {
+    for (const orderBy of ['bonus', 'bounty'] as const) {
+      calls = []
+      installMocks()
+      await call('', 20, { halls: 'projects,src', order_by: orderBy })
+      const urls = calls.map((c) => new URL(c.url))
+      const projectsUrl = urls.find((u) => u.pathname === '/web/project/projects')!
+      const srcUrl = urls.find((u) => u.pathname === '/web/project/enterprise/src')!
+      expect(projectsUrl.searchParams.get('order_by')).toBe('bounty')
+      expect(projectsUrl.searchParams.get('order_by')).not.toBe('bonus')
+      expect(calls.some((c) => /[?&]order_by=bonus(?:&|$)/.test(c.url))).toBe(false)
+      expect(srcUrl.searchParams.get('order_by')).toBe('normal')
+    }
+
+    for (const [orderBy, expectedProjects, expectedSrc] of [
+      ['normal', 'normal', 'normal'],
+      ['time', 'time', 'latest'],
+    ] as const) {
+      calls = []
+      installMocks()
+      await call('', 20, { halls: 'projects,src', order_by: orderBy })
+      const urls = calls.map((c) => new URL(c.url))
+      expect(urls.find((u) => u.pathname === '/web/project/projects')!.searchParams.get('order_by')).toBe(expectedProjects)
+      expect(urls.find((u) => u.pathname === '/web/project/enterprise/src')!.searchParams.get('order_by')).toBe(expectedSrc)
+    }
   })
 
   it('rejects invalid input params before making any network call', async () => {
