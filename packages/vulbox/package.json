@@ -1,0 +1,27 @@
+{
+  "name": "@streamapp/vulbox",
+  "version": "1.0.0",
+  "author": "stream",
+  "keywords": [
+    "stream-recipe"
+  ],
+  "stream": {
+    "type": "recipe",
+    "name": "漏洞盒子",
+    "tagline": "漏洞盒子项目大厅 / 闪测大厅 / 企业 SRC 只读项目列表监听",
+    "facility": "vulbox",
+    "schemaVersion": 1,
+    "cookieDomain": "vulbox.com",
+    "homepage": "https://www.vulbox.com/",
+    "network": {
+      "hosts": [
+        "www.vulbox.com",
+        "vapi.vulbox.com",
+        "src.vulbox.com",
+        "user.vulbox.com",
+        "lsrc.vulbox.com"
+      ]
+    }
+  },
+  "license": "Apache-2.0"
+}

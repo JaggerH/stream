@@ -1,0 +1,179 @@
+{
+  "version": 2,
+  "kind": "browser",
+  "sourceId": "vulbox-projects",
+  "cookieDomain": "vulbox.com",
+  "entryUrl": "https://www.vulbox.com/projects/list",
+  "entryWait": "domcontentloaded",
+  "_why_entry": "打开公告项目大厅作为同源页面上下文；真正的列表读取走 vapi.vulbox.com 的只读 GET 接口，页面本身只用于导航、登录跳转和验证码/风控识别。",
+  "_why_login_check": "浏览器 recipe 契约要求 loginCheck.loggedIn/wall；这里用 body + 哨兵 wall 只做结构占位，真实登录态在 evaluate 步先查页面 URL/DOM，再以 credentials:include 请求 /web/account/basic-info，logged !== true 或 code !== 200 立即抛 needs-login。",
+  "_why_error_prefix": "页内只读探针只能通过 Error.message 过 CDP 边界：needs-login: 前缀由 RecipeRunner 翻成 WalledError → outcome needsLogin / 采集层 NeedsLoginError；blocked: 前缀翻成 ChallengedError → outcome challenged（Action 层报 blocked，采集层报 SiteChallengeError 并进 facility 冷却）。两者都不判 drift，不会被 RepairLedger 误隔离。",
+  "_why_dedupe": "非闪测条目按 project_id 合并（projects 与 enterprise/src 同 id 只留一条）：优先保留带完整分档 bonus_range 的 projects 条目，source_halls 保留双来源、dual_source=true；flash 单独用 flash:<id> 空间，避免与项目 id 冲突。",
+  "loginCheck": {
+    "loggedIn": "body",
+    "wall": "#stream-vulbox-login-wall-never",
+    "challenge": "#nc_1_wrapper, .geetest_panel, iframe[src*=\"turnstile\"], iframe[src*=\"challenges.cloudflare.com\"]"
+  },
+  "session": {
+    "facility": "vulbox",
+    "laneKey": "projects",
+    "lifecycle": "one-shot",
+    "visibility": "unattended",
+    "placement": "background-tab"
+  },
+  "steps": [
+    {
+      "kind": "evaluate",
+      "_why": "一次页内 evaluate 顺序完成：页面/URL 风险快检 → basic-info 登录校验 → 3 个大厅只读 GET（projects/flash/src）→ 字段归一化/过滤/跨大厅去重。不点击、不滚动、不写任何接口、不访问第三方目标资产。",
+      "call": "async (cursor, num, params) => {\n  const TAG = 'vulbox-projects';\n  const API = 'https://vapi.vulbox.com';\n  const ALL_HALLS = ['projects', 'flash', 'src'];\n\n  const fail = (prefix, msg) => { throw new Error(prefix + msg); };\n  const str = (v) => v == null ? '' : String(v).trim();\n  const numOf = (v) => {\n    if (v == null || v === '') return null;\n    const n = Number(String(v).replace(/[￥¥,\\s]/g, ''));\n    return Number.isFinite(n) ? n : null;\n  };\n  const boolOf = (v, dflt) => {\n    if (v == null || v === '') return dflt;\n    if (typeof v === 'boolean') return v;\n    const s = String(v).trim().toLowerCase();\n    if (s === 'true' || s === '1' || s === 'yes' || s === 'y' || s === 'on') return true;\n    if (s === 'false' || s === '0' || s === 'no' || s === 'n' || s === 'off') return false;\n    return dflt;\n  };\n  const listOf = (v) => {\n    if (v == null) return [];\n    if (Array.isArray(v)) return v.map(str).filter(Boolean);\n    const s = str(v);\n    if (!s) return [];\n    if (s.charAt(0) === '[') {\n      try {\n        const a = JSON.parse(s);\n        if (Array.isArray(a)) return a.map(str).filter(Boolean);\n      } catch (e) {}\n    }\n    return s.split(/[,，、;；\\s]+/).map((x) => x.trim()).filter(Boolean);\n  };\n  const stripTags = (s) => str(s).replace(/<[^>]*>/g, ' ').replace(/\\s+/g, ' ').trim();\n\n  const pageUrl = () => {\n    try {\n      return typeof location !== 'undefined' && location && location.href ? String(location.href) : '';\n    } catch (e) {\n      return '';\n    }\n  };\n  const pageTitle = () => {\n    try {\n      return typeof document !== 'undefined' && document && document.title ? String(document.title) : '';\n    } catch (e) {\n      return '';\n    }\n  };\n  const visibleText = (el) => {\n    if (!el) return '';\n    try {\n      if (el.innerText != null) return String(el.innerText);\n      return String(el.textContent || '');\n    } catch (e) {\n      return '';\n    }\n  };\n\n  const assertNoChallenge = (where) => {\n    const href = pageUrl();\n    if (/(?:^|\\/\\/)(?:passport|login)\\.|[?&](?:redirect|callback)=.*(?:login|passport)/i.test(href) ||\n        /\\/login(?:[/?#]|$)|\\/passport(?:[/?#]|$)/i.test(href)) {\n      fail('needs-login: ', TAG + ' 页面已跳转到登录/通行证页（' + href + '）；请先在 Chrome 里重新登录漏洞盒子');\n    }\n    if (/\\/(?:captcha|verify|challenge|waf)(?:[/?#]|$)/i.test(href)) {\n      fail('blocked: ', TAG + ' 页面进入验证/风控路径（' + href + '）；已立即停止，不点击、不绕过、不重试');\n    }\n    if (typeof document === 'undefined' || !document) return;\n    const selectors = [\n      '#nc_1_wrapper', '#nc_1_n1z', '.nc_wrapper', '.nc-container',\n      '.geetest_panel', '.geetest_popup_box', '#geetest_captcha', '.geetest_holder',\n      'iframe[src*=\"geetest\"]',\n      'iframe[src*=\"challenges.cloudflare.com\"]',\n      'iframe[src*=\"turnstile\"]',\n      '[class*=\"turnstile\"]', '[id*=\"turnstile\"]',\n    ];\n    for (const sel of selectors) {\n      let el = null;\n      try { el = document.querySelector(sel); } catch (e) {}\n      if (el) fail('blocked: ', TAG + ' 页面出现验证/风控组件（' + where + '，' + sel + '）；已立即停止，不点击、不绕过、不重试');\n    }\n    let modalText = '';\n    try {\n      const nodes = document.querySelectorAll('[role=\"dialog\"], [class*=\"modal\"], [class*=\"dialog\"], [class*=\"captcha\"], [class*=\"verify\"], [class*=\"challenge\"], [class*=\"waf\"]');\n      for (let i = 0; i < nodes.length; i++) modalText += ' ' + visibleText(nodes[i]);\n    } catch (e) {}\n    let bodyText = '';\n    try { bodyText = document.body ? visibleText(document.body) : ''; } catch (e) {}\n    const text = (modalText + ' ' + (bodyText.length < 800 ? bodyText : '')).replace(/\\s+/g, ' ');\n    if (/(人机验证|滑块验证|安全验证|请完成验证|访问验证)/.test(text)) {\n      fail('blocked: ', TAG + ' 页面出现人机/滑块/安全验证提示（' + where + '）；已立即停止，不点击、不绕过、不重试');\n    }\n    if (/(人机验证|滑块验证|安全验证|访问验证)/.test(pageTitle())) {\n      fail('blocked: ', TAG + ' 页面标题为验证页（' + where + '）；已立即停止，不点击、不绕过、不重试');\n    }\n  };\n\n  const responseText = async (res, label) => {\n    let text = '';\n    try { text = await res.text(); } catch (e) {\n      fail('blocked: ', TAG + ' ' + label + ' 响应体不可读（' + String(e && e.message || e) + '）；已立即停止，不重试');\n    }\n    const status = Number(res.status);\n    if (status === 401) fail('needs-login: ', TAG + ' ' + label + ' 返回 HTTP 401，登录态已失效');\n    if (status === 403 || status === 429) {\n      fail('blocked: ', TAG + ' ' + label + ' 返回 HTTP ' + status + '（风控/限流/挑战）；已立即停止，不重试');\n    }\n    if (status >= 400) {\n      const snippet = stripTags(text).slice(0, 120);\n      if (/(captcha|geetest|人机验证|滑块验证|安全验证|访问验证|challenge|waf)/i.test(text)) {\n        fail('blocked: ', TAG + ' ' + label + ' 返回 HTTP ' + status + ' 挑战页（' + snippet + '）；已立即停止，不重试');\n      }\n      throw new Error(TAG + ': ' + label + ' HTTP ' + status + ' ' + snippet);\n    }\n    let data = null;\n    try { data = text ? JSON.parse(text) : null; } catch (e) {}\n    if (data == null) {\n      const snippet = stripTags(text).slice(0, 120);\n      const contentType = res && res.headers && typeof res.headers.get === 'function'\n        ? String(res.headers.get('content-type') || '')\n        : '';\n      if (/text\\/html/i.test(contentType) || /^\\s*(?:<!doctype\\s+html|<html\\b)/i.test(text) ||\n          /(captcha|geetest|nc_wrapper|turnstile|challenge|waf|人机验证|滑块验证|安全验证|访问验证|验证码)/i.test(text)) {\n        fail('blocked: ', TAG + ' ' + label + ' 返回非 JSON 挑战页（' + snippet + '）；已立即停止，不重试');\n      }\n      throw new Error(TAG + ': ' + label + ' 返回非 JSON 响应（status=' + status + '，' + snippet + '）');\n    }\n    const code = data && data.code != null ? Number(data.code) : null;\n    if (code === 401) fail('needs-login: ', TAG + ' ' + label + ' 业务码 401，登录态已失效');\n    if (code === 403 || code === 429) {\n      fail('blocked: ', TAG + ' ' + label + ' 业务码 ' + code + '（风控/限流）；已立即停止，不重试');\n    }\n    return data;\n  };\n\n  const getJson = async (url, label) => {\n    let res;\n    try {\n      res = await fetch(url, {\n        method: 'GET',\n        credentials: 'include',\n        headers: { Accept: 'application/json, text/plain, */*' },\n      });\n    } catch (e) {\n      throw new Error(TAG + ': ' + label + ' 请求失败（' + String(e && e.message || e) + '）');\n    }\n    return await responseText(res, label);\n  };\n\n  const rawHalls = listOf(params && params.halls);\n  const halls = rawHalls.length ? rawHalls.map((h) => h.toLowerCase()) : ALL_HALLS.slice();\n  const badHalls = halls.filter((h) => ALL_HALLS.indexOf(h) < 0);\n  if (badHalls.length) fail('input-error: ', TAG + ': halls 只支持 projects / flash / src，收到 ' + badHalls.join(', '));\n  const selectedHalls = [];\n  for (const h of halls) if (selectedHalls.indexOf(h) < 0) selectedHalls.push(h);\n\n  const search = str(params && params.search);\n  const onlyOpen = boolOf(params && params.only_open, true);\n  const focusOnly = boolOf(params && params.focus_only, false);\n  const minRaw = params && params.min_max_bounty;\n  const minMax = minRaw == null || str(minRaw) === '' ? null : numOf(minRaw);\n  if (minRaw != null && str(minRaw) !== '' && minMax == null) {\n    fail('input-error: ', TAG + ': min_max_bounty 必须是数字');\n  }\n  const orderRaw = (str(params && params.order_by) || 'time').toLowerCase();\n  if (['normal', 'time', 'bonus'].indexOf(orderRaw) < 0) {\n    fail('input-error: ', TAG + ': order_by 只能是 normal / time / bonus，收到 ' + orderRaw);\n  }\n  const orderProjects = orderRaw;\n  const orderSrc = orderRaw === 'time' ? 'latest' : 'normal';\n  const pageSizeRaw = numOf(params && params.page_size);\n  const pageSize = Math.max(10, Math.min(50, Math.trunc(pageSizeRaw == null ? 20 : pageSizeRaw)));\n  const maxPagesRaw = numOf(params && params.max_pages);\n  const maxPages = Math.max(1, Math.min(3, Math.trunc(maxPagesRaw == null ? 1 : maxPagesRaw)));\n\n  assertNoChallenge('入口页（登录/运行前）');\n  const basic = await getJson(API + '/web/account/basic-info', 'account/basic-info');\n  if (!basic || Number(basic.code) !== 200 || !basic.data || basic.data.logged !== true) {\n    fail(\n      'needs-login: ',\n      TAG + ' 账号校验未通过（code=' + (basic && basic.code) + '，logged=' +\n        (basic && basic.data ? basic.data.logged : undefined) + '）；请先在 Chrome 里登录漏洞盒子',\n    );\n  }\n  assertNoChallenge('账号校验后');\n\n  const fetched = [];\n  const fetchHall = async (hall) => {\n    for (let page = 1; page <= maxPages; page++) {\n      let url;\n      if (hall === 'projects') {\n        url = API + '/web/project/projects?' + new URLSearchParams({\n          type: '-1',\n          status: '0',\n          flag: '0',\n          search,\n          page: String(page),\n          page_size: String(pageSize),\n          direction: 'desc',\n          order_by: orderProjects,\n          limit: '',\n        }).toString();\n      } else if (hall === 'flash') {\n        url = API + '/web/project/flash/projects?' + new URLSearchParams({\n          search,\n          page: String(page),\n          pageSize: String(pageSize),\n        }).toString();\n      } else {\n        url = API + '/web/project/enterprise/src?' + new URLSearchParams({\n          activity: '0',\n          order_by: orderSrc,\n          page: String(page),\n          page_size: String(pageSize),\n        }).toString();\n      }\n      const payload = await getJson(url, hall + ' 第 ' + page + ' 页');\n      const code = payload && payload.code != null ? Number(payload.code) : null;\n      if (code != null && code !== 200 && code !== 0) {\n        throw new Error(TAG + ': ' + hall + ' 第 ' + page + ' 页业务错误 code=' + code + ' ' +\n          str(payload.msg || payload.message));\n      }\n      const root = payload ? payload.data : null;\n      let rows;\n      if (Array.isArray(root)) rows = root;\n      else if (root && Array.isArray(root.data)) rows = root.data;\n      else if (root && Array.isArray(root.list)) rows = root.list;\n      else if (root == null) rows = [];\n      else throw new Error(TAG + ': ' + hall + ' 第 ' + page + ' 页返回形状不认识（缺少 data.data[]）');\n      for (const r of rows) if (r && typeof r === 'object') fetched.push({ hall, raw: r });\n      if (rows.length === 0 || rows.length < pageSize) break;\n      assertNoChallenge(hall + ' 第 ' + page + ' 页请求后');\n    }\n  };\n  for (const h of selectedHalls) await fetchHall(h);\n  assertNoChallenge('列表请求后');\n\n  const nowMs = Date.now();\n  const parseSec = (v) => {\n    const n = numOf(v);\n    if (n == null || n <= 0) return null;\n    const ms = n > 1e12 ? n : n * 1000;\n    const d = new Date(ms);\n    return Number.isFinite(d.getTime()) ? d : null;\n  };\n  const parseDateish = (v) => {\n    if (v == null || v === '') return null;\n    if (typeof v === 'number') return parseSec(v);\n    const s = str(v);\n    if (!s || s === '0') return null;\n    if (/^\\d{10,13}$/.test(s)) return parseSec(Number(s));\n    let iso = s.replace(' ', 'T');\n    if (/^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}$/.test(iso)) iso += ':00';\n    if (/^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}$/.test(iso)) iso += '+08:00';\n    const d = new Date(iso);\n    return Number.isFinite(d.getTime()) ? d : null;\n  };\n  const remainingDays = (endDate) => {\n    if (!endDate) return null;\n    const days = (endDate.getTime() - nowMs) / 86400000;\n    if (days <= 0) return 0;\n    return Math.ceil(days * 10) / 10;\n  };\n  const parseBountyRange = (r) => {\n    if (!r || typeof r !== 'object') return { min: null, max: null, hasData: false };\n    let min = null;\n    let max = null;\n    for (const k of Object.keys(r)) {\n      const n = numOf(r[k]);\n      if (n == null) continue;\n      if (/_max$/i.test(k)) max = max == null ? n : Math.max(max, n);\n      else if (/_min$/i.test(k)) min = min == null ? n : Math.min(min, n);\n    }\n    return { min, max, hasData: min != null || max != null };\n  };\n  const parseRewardRange = (v) => {\n    if (Array.isArray(v)) {\n      const nums = v.map(numOf).filter((n) => n != null);\n      if (nums.length) return { min: Math.min.apply(null, nums), max: Math.max.apply(null, nums), text: v.join(' / ') };\n      return { min: null, max: null, text: v.map(str).filter(Boolean).join(' / ') };\n    }\n    const s = str(v);\n    if (!s) return { min: null, max: null, text: '' };\n    const nums = (s.match(/\\d+(?:\\.\\d+)?/g) || []).map(Number).filter(Number.isFinite);\n    if (!nums.length) return { min: null, max: null, text: s };\n    return { min: Math.min.apply(null, nums), max: Math.max.apply(null, nums), text: s };\n  };\n  const formatRange = (min, max, fallback) => {\n    if (min != null && max != null) {\n      if (min === max) return '￥' + String(min);\n      return '￥' + String(min) + '-￥' + String(max);\n    }\n    if (max != null) return '￥' + String(max) + ' 起';\n    if (min != null) return '￥' + String(min);\n    return fallback || '';\n  };\n  const ensureHttp = (v) => {\n    const s = str(v);\n    if (!s) return '';\n    if (/^https?:\\/\\//i.test(s)) return s;\n    if (/^\\/\\//.test(s)) return 'https:' + s;\n    if (/^[a-z0-9.-]+\\.[a-z]{2,}(?:[/?#]|$)/i.test(s)) return 'https://' + s;\n    return '';\n  };\n  const KEYWORDS = [\n    { key: '开源', re: /开源/i },\n    { key: '白盒', re: /白盒/i },\n    { key: '代码审计', re: /代码审计/i },\n    { key: 'GitHub', re: /github/i },\n    { key: 'AI', re: /(?:^|[^a-z])ai(?:$|[^a-z])/i },\n    { key: '大模型', re: /大模型/i },\n    { key: '赛博', re: /赛博/i },\n    { key: '专属', re: /专属/i },\n  ];\n\n  const normalize = (entry) => {\n    const hall = entry.hall;\n    const raw = entry.raw;\n    const pid = Number(raw.id != null ? raw.id : raw.project_id);\n    if (!Number.isFinite(pid)) return null;\n    const name = stripTags(raw.task_title || raw.title || raw.name || ('项目 ' + pid));\n    const desc = stripTags(raw.task_desc || raw.description || '');\n    const businessType = stripTags(raw.business_type || '');\n    const skills = [];\n    for (const s of listOf(raw.task_skill).concat(listOf(raw.skills))) {\n      if (skills.indexOf(s) < 0) skills.push(s);\n    }\n    const tags = [];\n    if (Array.isArray(raw.tags)) {\n      for (const t of raw.tags) {\n        let s = '';\n        if (typeof t === 'string') s = t;\n        else if (t && typeof t === 'object') s = [str(t.key), str(t.value)].filter(Boolean).join(':');\n        s = stripTags(s);\n        if (s && tags.indexOf(s) < 0) tags.push(s);\n      }\n    } else {\n      for (const s of listOf(raw.tags)) if (tags.indexOf(s) < 0) tags.push(s);\n    }\n\n    let minBounty = null;\n    let maxBounty = null;\n    let bountyRangeText = '';\n    let hasBonusRange = false;\n    if (hall === 'flash') {\n      const rewards = listOf(raw.rewards);\n      bountyRangeText = rewards.some((r) => /fragment/i.test(r))\n        ? '碎银'\n        : (rewards.length ? rewards.join(' / ') : '');\n    } else if (hall === 'projects') {\n      const br = parseBountyRange(raw.bonus_range);\n      minBounty = br.min;\n      maxBounty = br.max;\n      hasBonusRange = br.hasData;\n      bountyRangeText = formatRange(minBounty, maxBounty, stripTags(raw.task_bonus_level));\n    } else {\n      const rr = parseRewardRange(raw.reward_range);\n      minBounty = rr.min;\n      maxBounty = rr.max;\n      bountyRangeText = formatRange(minBounty, maxBounty, rr.text);\n      if (!bountyRangeText) bountyRangeText = stripTags(raw.reward_range);\n    }\n\n    let startDate = null;\n    let endDate = null;\n    if (hall === 'projects') {\n      startDate = parseSec(raw.task_stime);\n      endDate = parseSec(raw.task_etime);\n    } else if (hall === 'src') {\n      startDate = parseDateish(raw.task_stime);\n      endDate = parseDateish(raw.task_etime);\n    }\n    const endTime = endDate ? endDate.toISOString() : null;\n    const daysLeft = remainingDays(endDate);\n\n    const isSrc = hall === 'src' || Number(raw.task_is_src) === 1;\n    const pausedSrc = raw.src_cant_submit_vul === true || raw.src_cant_submit_vul === 'true' || raw.src_cant_submit_vul === 1;\n    let statusLabel = 'open';\n    if (hall === 'projects') {\n      statusLabel = Number(raw.status) === 0 ? 'open' : 'ended';\n    } else if (hall === 'flash') {\n      statusLabel = Number(raw.status) === 3 ? 'ended' : 'open';\n    } else {\n      if (pausedSrc) statusLabel = 'paused';\n      else if (endDate && endDate.getTime() <= nowMs) statusLabel = 'ended';\n      else statusLabel = 'open';\n    }\n\n    let url = '';\n    if (hall === 'projects') {\n      url = ensureHttp(raw.goto) || ensureHttp(raw.task_website) ||\n        ('https://www.vulbox.com/projects/list#project-' + String(pid));\n    } else if (hall === 'flash') {\n      url = 'https://www.vulbox.com/flashFesting/hall#flash-' + String(pid);\n    } else {\n      url = ensureHttp(raw.src_url) || ensureHttp(raw.task_website) ||\n        ('https://src.vulbox.com/#project-' + String(pid));\n    }\n\n    const difficulty = stripTags(raw.difficulty_name || raw.difficult_name) || null;\n    const taskWebsite = stripTags(raw.task_website) || null;\n\n    const scopeParts = [];\n    if (desc) scopeParts.push(desc);\n    if (businessType) scopeParts.push('业务：' + businessType);\n    if (skills.length) scopeParts.push('技能：' + skills.join('/'));\n    if (tags.length) scopeParts.push('标签：' + tags.join('、'));\n    if (hall === 'flash') {\n      const rewards = listOf(raw.rewards);\n      if (rewards.length) scopeParts.push('奖励：' + rewards.join('/'));\n    }\n    if (taskWebsite) scopeParts.push('站点：' + taskWebsite);\n    let scopeSummary = scopeParts.join('；');\n    if (scopeSummary.length > 500) scopeSummary = scopeSummary.slice(0, 497) + '...';\n    if (!scopeSummary) scopeSummary = name;\n\n    const haystack = [name, desc, businessType, skills.join(' '), tags.join(' ')].join(' ');\n    const focusReasons = [];\n    for (const k of KEYWORDS) {\n      if (k.re.test(haystack)) focusReasons.push('命中关键词：' + k.key);\n    }\n    if (typeof maxBounty === 'number' && maxBounty >= 10000) {\n      focusReasons.push('最高赏金≥￥10000');\n    }\n    const focusMatched = focusReasons.length > 0;\n\n    if (search) {\n      const needle = search.toLowerCase();\n      const hay = [name, desc, businessType, skills.join(' '), tags.join(' '), String(pid)].join(' ').toLowerCase();\n      if (hay.indexOf(needle) < 0) return null;\n    }\n    if (onlyOpen) {\n      if (hall === 'projects' && Number(raw.status) !== 0) return null;\n      if (hall === 'flash' && Number(raw.status) === 3) return null;\n      if (hall === 'src' && pausedSrc) return null;\n    }\n    if (focusOnly && !focusMatched) return null;\n    if (minMax != null && (maxBounty == null || maxBounty < minMax)) return null;\n\n    const summaryBits = [];\n    summaryBits.push(hall === 'flash' ? '闪测' : hall === 'src' ? '企业 SRC' : '项目大厅');\n    if (statusLabel === 'paused') summaryBits.push('暂停中');\n    else if (statusLabel === 'ended') summaryBits.push('已结束');\n    if (bountyRangeText) summaryBits.push('赏金：' + bountyRangeText);\n    if (daysLeft != null) summaryBits.push('剩余 ' + String(daysLeft) + ' 天');\n    if (difficulty) summaryBits.push('难度：' + difficulty);\n    const summary = name + ' · ' + summaryBits.join(' · ');\n    const content = [\n      summary,\n      scopeSummary,\n      url ? '链接：' + url : '',\n      endTime ? '截止：' + endTime : '',\n    ].filter(Boolean).join('\\n');\n\n    const publishedAt = startDate\n      ? startDate.toISOString()\n      : endDate\n        ? endDate.toISOString()\n        : new Date(nowMs).toISOString();\n    const mergeKey = hall === 'flash' ? 'flash:' + String(pid) : 'project:' + String(pid);\n    const item = {\n      guid: 'vulbox:' + mergeKey,\n      hall,\n      project_id: pid,\n      name,\n      title: name,\n      url,\n      link: url,\n      summary,\n      description: summary,\n      content,\n      publishedAt,\n      pubDate: publishedAt,\n      max_bounty_cny: maxBounty,\n      min_bounty_cny: minBounty,\n      bounty_range_text: bountyRangeText,\n      remaining_days: daysLeft,\n      end_time: endTime,\n      start_time: startDate ? startDate.toISOString() : null,\n      scope_summary: scopeSummary,\n      difficulty,\n      status_label: statusLabel,\n      is_src: isSrc,\n      focus_matched: focusMatched,\n      focus_reasons: focusReasons,\n      source_halls: [hall],\n      dual_source: false,\n      business_type: businessType || null,\n      skills,\n      tags,\n      task_website: taskWebsite,\n      is_joined: hall === 'flash' && raw.is_joined != null ? Boolean(raw.is_joined) : null,\n      join_available: hall === 'flash' && raw.join_available != null ? Boolean(raw.join_available) : null,\n      audit_application: hall === 'flash' && raw.audit_application != null ? Boolean(raw.audit_application) : null,\n    };\n    return { item, mergeKey, hasBonusRange };\n  };\n\n  const byKey = new Map();\n  const order = [];\n  for (const entry of fetched) {\n    const norm = normalize(entry);\n    if (!norm) continue;\n    const prev = byKey.get(norm.mergeKey);\n    if (!prev) {\n      byKey.set(norm.mergeKey, norm);\n      order.push(norm.mergeKey);\n      continue;\n    }\n    const hallsMerged = [];\n    for (const h of prev.item.source_halls.concat(norm.item.source_halls)) {\n      if (hallsMerged.indexOf(h) < 0) hallsMerged.push(h);\n    }\n    const dual = hallsMerged.length > 1;\n    if (norm.hasBonusRange && !prev.hasBonusRange) {\n      norm.item.source_halls = hallsMerged;\n      norm.item.dual_source = dual;\n      norm.item.is_src = norm.item.is_src || prev.item.is_src;\n      const reasonsMerged = [];\n      for (const r of prev.item.focus_reasons.concat(norm.item.focus_reasons)) {\n        if (reasonsMerged.indexOf(r) < 0) reasonsMerged.push(r);\n      }\n      norm.item.focus_reasons = reasonsMerged;\n      norm.item.focus_matched = reasonsMerged.length > 0;\n      byKey.set(norm.mergeKey, { item: norm.item, mergeKey: norm.mergeKey, hasBonusRange: true });\n    } else {\n      prev.item.source_halls = hallsMerged;\n      prev.item.dual_source = dual;\n      prev.item.is_src = prev.item.is_src || norm.item.is_src;\n      const reasonsMerged = [];\n      for (const r of prev.item.focus_reasons.concat(norm.item.focus_reasons)) {\n        if (reasonsMerged.indexOf(r) < 0) reasonsMerged.push(r);\n      }\n      prev.item.focus_reasons = reasonsMerged;\n      prev.item.focus_matched = reasonsMerged.length > 0;\n      if (!prev.item.scope_summary && norm.item.scope_summary) prev.item.scope_summary = norm.item.scope_summary;\n    }\n  }\n\n  const items = [];\n  for (const k of order) {\n    const hit = byKey.get(k);\n    if (hit) items.push(hit.item);\n  }\n  return { items };\n}",
+      "itemsAt": "items",
+      "pageSize": 20,
+      "maxPages": 1
+    }
+  ],
+  "observers": [],
+  "allowEmpty": true,
+  "output": {
+    "itemsAt": "items",
+    "dedupeBy": "guid",
+    "targetCount": 450,
+    "mapping": {
+      "guid": "guid",
+      "hall": "hall",
+      "project_id": "project_id",
+      "name": "name",
+      "title": "title",
+      "url": "url",
+      "link": "link",
+      "summary": "summary",
+      "description": "description",
+      "content": "content",
+      "publishedAt": "publishedAt",
+      "pubDate": "pubDate",
+      "max_bounty_cny": "max_bounty_cny",
+      "min_bounty_cny": "min_bounty_cny",
+      "bounty_range_text": "bounty_range_text",
+      "remaining_days": "remaining_days",
+      "end_time": "end_time",
+      "start_time": "start_time",
+      "scope_summary": "scope_summary",
+      "difficulty": "difficulty",
+      "status_label": "status_label",
+      "is_src": "is_src",
+      "focus_matched": "focus_matched",
+      "focus_reasons": "focus_reasons",
+      "source_halls": "source_halls",
+      "dual_source": "dual_source",
+      "business_type": "business_type",
+      "skills": "skills",
+      "tags": "tags",
+      "task_website": "task_website",
+      "is_joined": "is_joined",
+      "join_available": "join_available",
+      "audit_application": "audit_application"
+    },
+    "assert": [
+      {
+        "path": "items",
+        "desc": "vulbox-projects result items[]"
+      }
+    ]
+  },
+  "policy": {
+    "minActionIntervalMs": 500,
+    "maxTaskMs": 90000
+  },
+  "meta": {
+    "title": "漏洞盒子项目列表",
+    "description": "漏洞盒子项目大厅 / 闪测大厅 / 企业 SRC 只读项目列表监听 · 登录态浏览器同源接口 GET，支持按大厅、关键词、仅进行中、高优信号、最低最高赏金过滤，跨大厅去重并输出结构化项目字段；不点击、不提交、不扫描目标资产。",
+    "homepage": "https://www.vulbox.com/",
+    "type": "post",
+    "categories": [
+      "security",
+      "bug-bounty"
+    ],
+    "topics": [
+      "vulbox",
+      "漏洞盒子",
+      "漏洞赏金",
+      "bug bounty",
+      "SRC",
+      "闪测",
+      "项目大厅"
+    ],
+    "example_queries": [
+      "漏洞盒子有哪些进行中的项目",
+      "漏洞盒子高赏金项目",
+      "漏洞盒子企业 SRC 项目列表",
+      "vulbox 闪测项目"
+    ],
+    "facility": {
+      "key": "vulbox",
+      "label": "漏洞盒子"
+    },
+    "auth": {
+      "type": "session",
+      "facility": "vulbox",
+      "login": "cookie",
+      "cookieDomain": "vulbox.com"
+    },
+    "capabilities": [
+      "timeline",
+      "search"
+    ],
+    "mode": "feed",
+    "key_param": "search",
+    "discoverable": true,
+    "priority": 60,
+    "cadence_hint_seconds": 3600,
+    "member_timeout_ms": 90000,
+    "params_schema": {
+      "halls": {
+        "required": false,
+        "default": "projects,flash,src",
+        "description": "要读取的大厅，逗号分隔字符串或数组；取值 projects / flash / src，默认全部三个。"
+      },
+      "search": {
+        "type": "string",
+        "required": false,
+        "default": "",
+        "description": "可选关键词（默认空字符串）。项目大厅与闪测大厅透传 search 参数，企业 SRC 及所有结果再按名称/摘要/技能/标签过滤。"
+      },
+      "only_open": {
+        "type": "boolean",
+        "required": false,
+        "default": true,
+        "description": "仅保留进行中/未暂停项目（默认 true）：projects 取 status===0；flash 过滤 status===3；src 过滤 src_cant_submit_vul===true。"
+      },
+      "focus_only": {
+        "type": "boolean",
+        "required": false,
+        "default": false,
+        "description": "为 true 时只保留命中高优信号的项目：标题/摘要/技能/标签含 开源/白盒/代码审计/GitHub/AI/大模型/赛博/专属，或最高赏金≥￥10000。"
+      },
+      "min_max_bounty": {
+        "type": "number",
+        "required": false,
+        "description": "可选最低最高赏金（人民币元）：仅保留 max_bounty_cny >= 该值的项目；最高赏金为 null 的项目会被过滤。"
+      },
+      "order_by": {
+        "type": "string",
+        "required": false,
+        "default": "time",
+        "description": "排序：normal | time | bonus，默认 time。enterprise/src 自动映射 time→latest、bonus→normal。"
+      },
+      "page_size": {
+        "type": "number",
+        "required": false,
+        "default": 20,
+        "description": "每页条数，默认 20，自动钳位 10..50（接口要求 >=10）。"
+      },
+      "max_pages": {
+        "type": "number",
+        "required": false,
+        "default": 1,
+        "description": "每个大厅最多翻几页，默认 1，自动钳位 1..3（保持克制低频）。"
+      }
+    }
+  }
+}
