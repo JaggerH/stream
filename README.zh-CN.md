@@ -58,6 +58,11 @@ TrendRadar 类公开热榜覆盖只做**洁净室协议兼容**——不拷贝�
 | **Substack / 播客 / 专栏** | 订阅 `<domain>/feed` + 播客转写门控 | Substack 专栏、Apple/Spotify 公开播客 RSS | 原生 RSS + 转写门控 |
 | **RSSHub / 标准 OPML** | 挂载 RSSHub 路由或导入任意 `.opml` | 数千条社区路由、博客、期刊 | 原生 HTTP / RSS Connector |
 | **公开热榜**（TrendRadar 类洁净室兼容） | 公开热榜 Connector 模板 | 华尔街见闻、财联社、知乎 / B 站 / 微博等公开热榜（经 L0/L2 强降噪） | 原生 HTTP Connector |
+| **美股监管与一手披露** | SEC EDGAR 官方 API + 可选可插拔 `local-duckdb` / `warehouse` 只读 Connector | `data.sec.gov` companyfacts / submissions（10-Q、10-K、8-K、12b-25、13F-HR、13D/G、Form 4、Form D、N-PORT）、IAPD ADV、可选本地分析仓 | 原生 HTTP / JSON + 可插拔本地 / 仓库 Connector |
+| **一级市场 VC / 大厂战投组合** | 公开 JSON / WP REST / Sitemap + JS 渲染页走 `omni-use` | NVentures、M12、a16z、Sequoia、Founders Fund、Lightspeed、GV、CapitalG、AWS、Meta、SoftBank Vision Fund、Coatue（周度 `is_first_seen` 增量 diff） | 原生 HTTP / JSON / RSS + `omni-use` |
+| **AI 产业链、大厂 IR、买方研究与宏观信用** | 官方 IR / 研究页、RSS + `omni-use` 兜底 | OpenAI、Anthropic、NVIDIA IR、TSMC 月度营收与法说会、Microsoft IR；SemiAnalysis、Stratechery、Fabricated Knowledge、Dwarkesh；Oaktree、Bridgewater、AQR、GMO、BVP；Fed、Commerce BIS、评级快讯、Google News RSS 兜底 | 原生 HTTP / RSS + `omni-use` |
+| **X.com 登录态监测** | `omni-use` Harvest Recipe + 公开 `api.fxtwitter.com` 补全 | `x.com/home`、中英文关键词轮巡、Watchlist 账号、自有主页与回复流；单帖正文 / 引用 / 互动指标补全 | **`omni-use` 零 Token 重放** + 原生 HTTP 辅助 |
+| **音视频与口播转写** | 播客 / YouTube RSS + 登录态分享视频 Recipe + 字幕 / 转写管线 | 公开长访谈播客与 YouTube（Dwarkesh 等）；抖音 / B 站分享视频经 `omni-use` 接入 | 原生 RSS / 转写门控 + `omni-use` |
 | **登录态 / 动态页 / 私有站点** | **Harvest Recipe** | 小红书、抖音、微信公众号、雪球、闲鱼、Vulbox、企业内网门户 | **`omni-use` 原生执行**（AI 探路一次 → 零 Token 定时重放） |
 
 ## 双引擎结构化存储（L3）
@@ -68,8 +73,12 @@ TrendRadar 类公开热榜覆盖只做**洁净室协议兼容**——不拷贝�
   `0.25` / `0.10` 激活度阈值。
 - **模式 B（按需）——用户自定义 JSON Schema 表。** 注册 Schema（主键、去重键、字段类型、
   `upsert | append | versioned` 更新策略）后，Stream 自动校验并落库。适用于安全众测项目 diff、
-  宏观 / 财报信号、电商价格快照等垂直业务。每个 Schema 自动获得过滤查询、增量 diff（`since`）
-  与 MCP 工具暴露。
+  宏观 / 财报信号、电商价格快照等垂直业务。生产 Schema 示例包括 `sec_filing_event`（SEC EDGAR /
+  IAPD / 13F / Form 4 / Form D / N-PORT）、`primary_investment`（VC / 大厂战投组合增量）、
+  `industry_supply_signal` / `macro_credit_doc`（AI 产业链、大厂 IR、买方研究与宏观信用）、
+  `x_social_signal`（X.com 登录态监测 + fxtwitter）、`media_transcript`（播客 / 视频转写）。每个
+  Schema 自动获得过滤查询、增量 diff（`since`）与 MCP 工具暴露；完整字段定义见
+  [docs/design/stream-data-middleware.md](docs/design/stream-data-middleware.md)。
 
 ## 架构演进说明
 

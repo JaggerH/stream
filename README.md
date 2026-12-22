@@ -63,6 +63,11 @@ source-agnostic.
 | **Substack / podcasts / columns** | Subscribe `<domain>/feed` + podcast transcription gate | Substack newsletters, Apple/Spotify public podcast RSS | Native RSS + transcription |
 | **RSSHub / standard OPML** | Mount RSSHub routes or import any `.opml` | Thousands of community routes, blogs, journals | Native HTTP / RSS connectors |
 | **Public hot-lists** (TrendRadar-style clean-room) | Public hot-list connector templates | WallstreetCN, Cailianpress, Zhihu, Bilibili, Weibo public rankings (strong L0/L2 denoising) | Native HTTP connector |
+| **US regulatory & filings** | SEC EDGAR APIs + optional pluggable `local-duckdb` / `warehouse` read-only connector | `data.sec.gov` companyfacts / submissions (10-Q, 10-K, 8-K, 12b-25, 13F-HR, 13D/G, Form 4, Form D, N-PORT), IAPD ADV, optional local analytics store | Native HTTP / JSON + pluggable local/warehouse connector |
+| **Primary-market VC & corporate venture portfolios** | Public JSON / WP REST / sitemaps + `omni-use` for JS-rendered pages | NVentures, M12, a16z, Sequoia, Founders Fund, Lightspeed, GV, CapitalG, AWS, Meta, SoftBank Vision Fund, Coatue (weekly `is_first_seen` diff) | Native HTTP / JSON / RSS + `omni-use` |
+| **AI supply chain, big-tech IR & buy-side / macro credit** | Official IR / research pages, RSS + `omni-use` fallback | OpenAI, Anthropic, NVIDIA IR, TSMC monthly revenue & calls, Microsoft IR; SemiAnalysis, Stratechery, Fabricated Knowledge, Dwarkesh; Oaktree, Bridgewater, AQR, GMO, BVP; Fed, Commerce BIS, rating agencies, Google News RSS fallback | Native HTTP / RSS + `omni-use` |
+| **X.com logged-in monitoring** | Harvest Recipes via `omni-use` + public `api.fxtwitter.com` enrichment | `x.com/home`, bilingual keyword search rotation, watchlist accounts, own timeline & replies; single-post text / quote / engagement metrics via fxtwitter | **`omni-use` zero-token replay** + native HTTP helper |
+| **Audio / video transcripts** | Podcast / YouTube RSS + logged-in share-video recipes + subtitle / transcription pipeline | Public long-form podcasts and YouTube interviews (Dwarkesh, etc.); Douyin / Bilibili shared videos via `omni-use` | Native RSS / transcription gate + `omni-use` |
 | **Login-gated / dynamic / private sites** | **Harvest Recipes** | Xiaohongshu, Douyin, WeChat Official Accounts, Xueqiu, Xianyu, Vulbox, enterprise portals | **`omni-use` native execution** (AI explores once → zero-token scheduled replay) |
 
 ## Dual storage engine (L3)
@@ -75,8 +80,13 @@ source-agnostic.
 - **Mode B (on-demand) — user-defined JSON Schema tables.** Register a schema (primary key, dedupe
   key, field types, `upsert | append | versioned` policy) and Stream validates and writes matching
   records. Suited to vertical workflows such as bug-bounty project diffs, macro / filing signals,
-  and e-commerce price snapshots. Every schema automatically gets filtered queries, incremental
-  diffs (`since`), and MCP tools.
+  and e-commerce price snapshots. Production schema examples include `sec_filing_event` (SEC EDGAR /
+  IAPD / 13F / Form 4 / Form D / N-PORT), `primary_investment` (VC / corporate-venture portfolio
+  deltas), `industry_supply_signal` / `macro_credit_doc` (AI supply chain, big-tech IR, buy-side and
+  macro credit), `x_social_signal` (X.com logged-in monitoring + fxtwitter), and
+  `media_transcript` (podcast / video transcription). Every schema automatically gets filtered
+  queries, incremental diffs (`since`), and MCP tools. Field-level definitions are in
+  [docs/design/stream-data-middleware.md](docs/design/stream-data-middleware.md).
 
 ## Architecture evolution
 

@@ -82,12 +82,25 @@ flowchart LR
 | **TrendRadar 类公开热榜** | 公开热榜 Connector 模板 | 华尔街见闻、财联社、知乎/B站/微博等公开热榜（经 L0/L2 强降噪） | 原生 HTTP Connector |
 | **登录态 / 动态页 / 私有站点（独家壁垒）** | **Harvest Recipe（数据化配方）** | 小红书、抖音、微信公众号、雪球、闲鱼、Vulbox 漏洞盒子、企业内网/登录态门户 | **`omni-use` 零扩展原生执行**（AI 探路一次 → 零 Token 定时重放） |
 
+### 垂直生产场景：Self-Media Bot (`@capitalgradient`) 的 6 类真实数据源
+
+以下 6 类生产源全部按同一套 L1 `RawSignal` → L3 自定义 Schema 管线接入；内部 DuckDB / 本地分析仓统一视为**可插拔的 `local-duckdb` / `warehouse` 只读 Connector**（通过部署侧连接配置注入，不写死在公开文档或代码中）。
+
+| 生产源家族 | 接入方式 | 覆盖入口与数据 | 对应 Schema | 执行通道 |
+|---|---|---|---|---|
+| **1. 美股监管与一手披露（Regulatory & Filings）** | 官方公开 API + 可选本地分析 Connector | **SEC EDGAR** 官方 API（`data.sec.gov/api/xbrl/companyfacts`、`submissions`，覆盖 **10-Q / 10-K / 8-K / 12b-25 / 13F-HR / 13D / 13G / Form 4 / Form D / N-PORT**）、**IAPD ADV**；可选插拔的本地/私有 DuckDB 只读分析仓（13F/13D/13G 联合申报人、Form 4、Form D、N-PORT 未上市股权估值、议员 PTR、ARK 持仓变动） | `sec_filing_event` | 原生 HTTP / JSON Connector + 可插拔 `local-duckdb` / `warehouse` Connector |
+| **2. 一级市场 VC / 大厂战投组合与增量源（Primary Market Portfolio & Delta）** | 公开结构化 JSON / WP REST API / Sitemap（高优先自动源）+ `omni-use` 渲染页 | **NVIDIA NVentures**（`companies.json` + newsroom RSS）、**Microsoft M12**（`wp-json/wp/v2/portfolio`）、**a16z**（`data-companies` / `sitemap_index.xml`）、**Sequoia**（Framer `searchIndex` JSON）、**Founders Fund**（`wp-json/wp/v2/company`）、**Lightspeed**（`company-sitemap.xml`）；以及 **GV / CapitalG / AWS / Meta / SoftBank Vision Fund**（JS 渲染走 `omni-use`）/ **Coatue** 等官方组合页与新闻室（周度 `is_first_seen` 增量 diff） | `primary_investment` | 原生 HTTP / JSON / RSS / Sitemap Connector + `omni-use` |
+| **3. AI 产业链与大厂 IR（Industry, Supply Chain & IR）** | 官方 IR 页面 / 月度披露 / 公开 RSS + `omni-use` 兜底 | **OpenAI / Anthropic / NVIDIA IR / TSMC 月度营收与法说会 / Microsoft IR**；**SemiAnalysis / Stratechery / Fabricated Knowledge / Dwarkesh** 逐字稿与 RSS | `industry_supply_signal` | 原生 HTTP / RSS + `omni-use` |
+| **4. 买方研究与宏观信用（Buy-Side Research & Credit/Macro）** | 公开研究页 / 官方公告 / RSS 聚合 | **Oaktree / Bridgewater / AQR / GMO / BVP** 买方研究；**Federal Reserve / Commerce BIS**、信用评级快讯、**Google News RSS** 兜底 | `macro_credit_doc` / `industry_supply_signal` | 原生 HTTP / RSS + `omni-use` |
+| **5. X.com 实时社媒、名单监测与自账号同步** | 登录态 Harvest Recipe + 公开辅助 API | 登录态（走 `omni-use`）：`x.com/home`（For You / Following）、`x.com/search` 中英文关键词轮巡、重点监控账号 Watchlist、自有账号主页与回复流同步；免登录辅助：`api.fxtwitter.com` 单帖正文/引用与互动指标补全 | `x_social_signal` | **`omni-use` 零 Token 定时重放** + 原生 HTTP 辅助 |
+| **6. 音视频与口播转写源（Audio / Video Transcripts）** | 公开播客/YouTube RSS + 登录态分享视频 Recipe + 字幕/转写管线 | 公开播客 / YouTube 长访谈（Dwarkesh 等），以及需登录态/去重转写的抖音 / B 站分享视频（走 `omni-use` + 字幕/转写管线） | `media_transcript` | 原生 RSS / 音频转写门控 + `omni-use` |
+
 ### 统一的 L1 `RawSignal` 最小契约
 ```ts
 export interface RawSignal {
   signalId: string;           // 确定性幂等主键（sourceId + canonicalUrl/externalId）
   sourceId: string;           // 注册源标识（如 "@streamapp/vulbox/vulbox-projects" 或 "rss:interconnects"）
-  adapter: "rss" | "api" | "horizon" | "osint" | "omni-recipe";
+  adapter: "rss" | "api" | "horizon" | "osint" | "omni-recipe" | "local-duckdb" | "warehouse";
   title?: string;
   bodyText: string;
   canonicalUrl?: string;
@@ -123,6 +136,94 @@ export interface RawSignal {
 - **投研 / 交易（交易开发 Bot）**：`macro_event` / `filing_signal` Schema（标的、指标值、预期值、发布时间、信源 Tier）。
 - **电商 / 竞品监控**：`product_snapshot` Schema（SKU、价格、销量、差评聚类、抓取时间）。
 - **通用查询能力**：所有自定义 Schema 自动获得 **SQL/过滤查询 + 变更流订阅（diff since timestamp） + MCP 工具暴露**，无需为每个业务手写一套后端 CRUD。
+
+#### Self-Media Bot (`@capitalgradient`) 生产 Schema 字段示例
+
+```ts
+// 1. 美股监管与一手披露：SEC EDGAR / IAPD / 本地分析仓
+interface SecFilingEvent {
+  event_id: string;                 // 幂等主键（accession / 源内 ID）
+  form_type: string;                // 10-Q | 10-K | 8-K | 12b-25 | 13F-HR | 13D | 13G | Form 4 | Form D | N-PORT | ...
+  is_amendment: boolean;
+  filer_name: string;
+  cik: string;
+  reporting_persons: string[];
+  issuer_name?: string;
+  ticker?: string;
+  cusip?: string;
+  filed_at: string;
+  period_end?: string;
+  index_url: string;
+  amount_usd?: number;
+  shares?: number;
+  percent_of_class?: number;
+  prev_percent?: number;
+  is_10b5_1?: boolean;
+  non_marketable_equity_usd?: number; // N-PORT 未上市股权估值
+  key_facts: string[];
+}
+
+// 2. 一级市场 VC / 大厂战投组合：周度 is_first_seen 增量 diff
+interface PrimaryInvestment {
+  investor_slug: string;
+  vehicle: string;                  // NVentures | M12 | a16z | Sequoia | GV | ...
+  company_name: string;
+  company_domain?: string;
+  sector: string;                   // 12 类标准 taxonomy
+  round_stage?: string;
+  announced_at?: string;
+  total_amount_usd?: number;
+  equity_amount_usd?: number;
+  debt_amount_usd?: number;
+  role?: string;
+  valuation_usd?: number;
+  co_investors: string[];
+  source_url: string;
+  is_first_seen: boolean;
+}
+
+// 3 & 4. AI 产业链 / 大厂 IR / 买方研究与宏观信用
+interface IndustrySupplySignal {
+  source_domain: string;
+  camp_tag: "bigtech_labs" | "primary_vc" | "wallstreet_credit" | "supply_chain";
+  pillar_id: string;
+  key_metrics: string[];
+  credit_signals?: {
+    cds_5y_bps?: number;
+    debt_issuance_usd?: number;
+    collateral_terms?: string;
+  };
+  outbound_primary_links: string[];
+  delta_claims: string[];
+}
+type MacroCreditDoc = IndustrySupplySignal;
+
+// 5. X.com 登录态监测 + fxtwitter 补全
+interface XSocialSignal {
+  tweet_id: string;
+  tweet_url: string;
+  author_handle: string;
+  is_verified?: boolean;
+  lang?: string;
+  created_at_utc: string;
+  kind: "post" | "reply" | "quote" | "article";
+  text: string;
+  quoted_tweet?: Record<string, unknown>;
+  media_urls: string[];
+  outbound_links: string[];
+  metrics: Record<string, number>;  // views / likes / reposts / replies / ...
+  discovery_source: string;         // home | search | watchlist | self_account | fxtwitter
+}
+
+// 6. 音视频与口播转写
+interface MediaTranscript {
+  platform: string;                 // youtube | podcast | douyin | bilibili | ...
+  video_id: string;
+  duration_sec: number;
+  transcript: string;
+  key_takeaways: string[];
+}
+```
 
 ---
 
