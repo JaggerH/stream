@@ -35,13 +35,6 @@
     "顺带：基础安装因此从 652 包 / 424MB / 43s 回到 96 包 / 230MB / 15s，engines 下限也回到 20",
     "（RSSHub 自己要 22.22.2+，那是它被装上那一刻的事，npm 只会 warn；Stream 本体不需要）。"
   ],
-  "//chrome-extension": [
-    "扩展的字节，发行形态唯一的来源。`scripts/build-cli.mjs` 曾把 `extension/.output/chrome-mv3`",
-    "烘进 resources/；现在改由 npm 解出（`shared/browser-relay/extension-dir.ts` 第二档），",
-    "**发行包因此小了一份扩展**，而且升级扩展不用重发 Stream。",
-    "由 `scripts/publish-extension.mjs` 发布。版本必须跟着扩展的 `manifest.version` 走：扩展 id 由固定 key 派生，",
-    "`allowed_origins` 只放行一个 id，对不上是**静默不配对**（`src/browser/extension-id.derive.test.ts` 钉着）。"
-  ],
   "//sharp": [
     "桌面视觉识别（`src/replay/desktop-see.ts`：读截图尺寸、把候选框叠上去、裁模板）**静态** import 它，",
     "所以它是开机就要解析得到的东西，不是用到才碰的可选件——缺了就是 `ERR_MODULE_NOT_FOUND` 起不来",
@@ -57,7 +50,6 @@
     "版本与仓库根 package.json 同一个数，由 src/install/cli.test.ts 的「内置 recipe 用了 compute」那条守卫钉着。"
   ],
   "dependencies": {
-    "@streamapp/chrome-extension": "^0.1.0",
     "@sidequest/sqlite-backend": "1.16.2",
     "better-sqlite3": "^12.6.2",
     "playwright-core": "^1.60.0",

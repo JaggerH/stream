@@ -2,13 +2,8 @@
 #
 # Dev launcher — 一条命令，零容器，一个入口：
 #   • 先 dev-stop 清干净，无论上一次是怎么结束的
-#   • 后端原生跑在宿主上（:8900，caged 热重载）——它自己就是那扇门：/api、/ws、/_p、/panel
-#     自己应答，其余落 8900 的独立正门（src/http/standalone-page.ts）
-#   • **没有 Vite**：界面由
-#     `app/dist-panel/panel*.js` 这几份构建产物发出去——**改了面板源码要手动构建**：
-#     `cd app && npm run build:panel -- main`（只建你在改的那一份，约 5s；不带参数全量 25s）。
-#     没给它挂 watch 是量过的取舍：单个 `vite build --watch` 实测 522MB RSS + 2% 单核空转，
-#     五个入口约 3GB，而即便挂上页面**仍要手动刷新**（<script> 装进去的东西没有热替换通道）
+#   • 后端原生跑在宿主上（:8900，caged 热重载）——纯 headless：/api、/ws、/_p 自己应答，
+#     GET / 回 headless JSON 状态；Web 时间线 UI（app/）与 Chrome 扩展（extension/）已退役
 #   • 插件容器走 host 档（loopback 门），后端在宿主上照样够得到；没起插件容器也不影响启动
 #   • Ctrl-C / 关终端 = 全部收摊（dev-stop），零孤儿
 #
@@ -65,7 +60,7 @@ trap cleanup EXIT INT TERM
 # （`packages/*/manifests.yaml`）是运行期用 fs 读进来的，不是 import 的——不显式加进来，
 # 改了清单活体永远是旧的：source 的标题、参数 schema、discoverable 全停在上次启动那一份，
 # 而 health 的 commit 是对的、日志一个字都没有。同一个坑扩展和工作台插件各栽过一次
-# （见下面那两条 watch 的头注），判据都是"这份东西不经 import 进来"。
+# （见下面那条 watch 的头注），判据都是"这份东西不经 import 进来"。
 #
 # **`STREAM_RESTART_MODE=watch` + `--include restart-sentinel` 是一对，别只删一半**：`POST /api/restart`
 # 在这一档不自己退——tsx watch 不看退出码，子进程退了它就干等下一次改文件——而是碰一下仓库根的
@@ -76,20 +71,6 @@ RSSHUB_SRC="${RSSHUB_SRC:-../RSSHub}"
 export STREAM_RESTART_MODE=watch
 scripts/serve-caged.sh --unit "$STREAM_DEV_UNIT" \
   npx tsx watch --exclude "$RSSHUB_SRC/node_modules/**" --include "packages/*/manifests.yaml" --include restart-sentinel src/serve.ts &
-
-# 扩展的热重载（:5279）——WXT 监视 extension/src，改一行就重建 .output/chrome-mv3-dev 并通过
-# WS 让扩展自己 chrome.runtime.reload()。装载只做一次（chrome://extensions 装那个 -dev 目录），
-# 之后开发流程里不再需要人去点「重新加载」。
-# 它自己不开浏览器（webExt.disabled）——骑的是用户自己那个带登录态的 Chrome。
-# 没装 extension/node_modules 就跳过：扩展是独立 workspace，主线开发不该被它拦住。
-# `tail -f /dev/null |` 是给它一个**永不 EOF 的 stdin**：wxt 读到 stdin 结束就退出（在终端里
-# 跑不会发生，但从脚本/后台/CI 里起就会——表现是"起来了、建了一次、然后静默退出"，热重载就此
-# 失效而没有任何报错）。别删这段管道。
-if [ -x extension/node_modules/.bin/wxt ]; then
-  ( cd extension && tail -f /dev/null | node_modules/.bin/wxt ) &
-else
-  echo "[dev] 跳过扩展热重载：extension/node_modules 缺失（cd extension && pnpm install 装上）"
-fi
 
 # 工作台 UI 插件（hosts/dsh，npm `@streamapp/dsh-plugin-stream-ui`）的自动重建——它是**构建产物**：工作台只装载
 # lib/client.js，不认 src/。没有这条 watch 时"改了源码、界面还是旧的"且零报错（活体
@@ -107,7 +88,7 @@ fi
 # tsdown 配置了。往这儿加一条 watch 的代价不是多跑一个进程：tsdown 找不到 config 会**1 秒退出**，
 # 而下面那句 `wait -n` 是"哪条腿先倒就整摊收掉"，于是 dev 栈开机即死。
 
-echo "[dev] 唯一入口 http://127.0.0.1:${STREAM_PORT} — 后端原生(caged, 热重载) + 扩展 WXT :5279(自动 reload) + DSH 的 stream-ui 插件 tsdown watch(自动 bundle)。面板产物不在 watch 里：改了 app/src 要 npm run build:panel -- <入口>"
+echo "[dev] 唯一入口 http://127.0.0.1:${STREAM_PORT}/api/health — 后端原生(caged, 热重载) + DSH 的 stream-ui 插件 tsdown watch(自动 bundle)"
 # `wait -n`（哪条腿先倒就返回）而不是 `wait`（等所有腿都倒）：一条腿静默死掉、其余照常服务，
 # 是这套东西最贵的坏法——后端的 watcher 崩了之后子进程会变孤儿继续跑旧代码，页面正常、
 # health 200、日志干净，而你改的每一行都不生效。宁可整摊收掉（trap 里的 dev-stop 会收干净），

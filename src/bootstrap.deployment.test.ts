@@ -58,8 +58,20 @@ describe('deploymentFromEnv（收编后的全量键）', () => {
     expect(d.omni_use_relay_token).toBe('tok')
     expect(d.omni_use_relay_host).toBe('cortana')
     expect(d.omni_use_browser).toBe('edge')
-    // 缺省时不带这些键（默认 extension 行为不变）
+    // 缺省时不带这些键（默认 backend 由 resolveOmniUseLauncherOptions 选 omni-use）
     expect(deploymentFromEnv(env()).browser_backend).toBeUndefined()
     expect(deploymentFromEnv(env()).omni_use_relay_url).toBeUndefined()
+
+    // 无前缀 OMNI_USE_* 别名同样映射。
+    const alias = deploymentFromEnv(env({
+      OMNI_USE_RELAY_URL: 'http://omni:8766',
+      OMNI_USE_TOKEN: 'otok',
+      OMNI_USE_RELAY_HOST: 'omni',
+      OMNI_USE_BROWSER: 'edge',
+    }))
+    expect(alias.omni_use_relay_url).toBe('http://omni:8766')
+    expect(alias.omni_use_relay_token).toBe('otok')
+    expect(alias.omni_use_relay_host).toBe('omni')
+    expect(alias.omni_use_browser).toBe('edge')
   })
 })

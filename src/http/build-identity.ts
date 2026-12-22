@@ -34,12 +34,11 @@ export const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..'
  * 判据是**那样东西在不在**，不是"我是不是打包形态"：后者要引一个环境标志，而标志会漏设、
  * 会说谎；前者自己就是答案。
  *
- * 这个函数存在的理由是**它已经被漏过一次**：扩展目录（`extension/.output/chrome-mv3`）早就
- * 按这个形状挑根了，而面板产物（`app/dist-panel`）没有——于是发行形态下 `/panel/*` 恒 404，
- * 工作台里报「bundle 加载失败（Stream 后端没起，或还没 build:panel）」，两句猜测都不是真因。
+ * 这个函数存在的理由是**它已经被漏过一次**：扩展目录过去按这个形状挑根，而其它随包资源
+ * 没有——于是发行形态下恒 404，排查方向被带到错误的地方。
  * 内联的 `[repoRoot, cwd].find(...)` 搜不到、也钉不住；具名之后才有回补清单可扫。
  *
- * @param rel - 那样东西相对根的路径（如 `app/dist-panel`）。
+ * @param rel - 那样东西相对根的路径（如 `.claude/skills/password` 等随包资源）。
  * @param roots - 候选根，默认 `[repoRoot, process.cwd()]`；注入点只为测试。
  * @param exists - 注入点，只为测试。
  * @returns 含有它的那个根；都没有就回第一个候选（让下游报一个指向源码树的 404，而不是指向别处）。

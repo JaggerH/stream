@@ -1,6 +1,6 @@
 import type { RecipeSessionSpec } from './recipe.ts'
 import type { RecipeSessionLease } from './session-manager.ts'
-import { makeExtPageDriver, makeExtRawPage } from './browser-ext-drive.ts'
+import { makeHarvestPageDriver, makeExtRawPage } from './harvest-page.ts'
 import { actWithConfirm } from './run-action.ts'
 import { runLogin, type SecretSource } from '../../shared/browser-relay/secret-fill.ts'
 import { needsConfirmation, classifyAction, type ActResult, type LaneAction, type LaneMode } from './interactive-gate.ts'
@@ -165,7 +165,7 @@ export class InteractiveLane {
       rawPage = await this.rawPageFor(action, expectDomain)
     }
 
-    const driver = makeExtPageDriver(rawPage)
+    const driver = makeHarvestPageDriver(rawPage)
     const since = Date.now()
     // action→observe：带了 expect 就点完确认它出现（confirmed / acted-unconfirmed），否则 done。
     const receipt = await actWithConfirm(driver, effective)
@@ -185,8 +185,8 @@ export class InteractiveLane {
     if (!opts?.confirmed && needsConfirmation(action, this.mode)) {
       return { status: 'needs-confirmation', reason: classifyAction(action).reason }
     }
-    const typer = makeExtPageDriver(makeExtRawPage(this.relay, action.tabId, action.domain))
-    const observer = makeExtPageDriver(makeExtRawPage(this.relay, action.tabId))
+    const typer = makeHarvestPageDriver(makeExtRawPage(this.relay, action.tabId, action.domain))
+    const observer = makeHarvestPageDriver(makeExtRawPage(this.relay, action.tabId))
     const result = await runLogin(typer, action, {
       source,
       observer,

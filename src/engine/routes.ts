@@ -1,7 +1,7 @@
 /**
- * HTTP + WS backend entry. Serves the REST API + live WS channel and runs the
- * scheduler in the background. The panel bundles (or any client) talk to this.
- * Logs to stdout.
+ * HTTP + WS headless backend routes. Serves the REST API, MCP endpoint, device
+ * gateway and live WS channel. The Web UI (`app/`) and Chrome extension
+ * (`extension/`) are retired; `GET /` returns a headless JSON status payload.
  */
 import '../load-env.ts' // make .env the backend secret source (RSSHub telegram session, etc.)
 // owned-outbound 必须在任何 facility（尤其内嵌 RSSHub，其 request-rewriter 会 patch 全局 fetch /
@@ -14,7 +14,6 @@ import { serve } from '@hono/node-server'
 import { existsSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs'
 import { tmpdir, homedir } from 'node:os'
 import { join, dirname } from 'node:path'
-import { createRequire } from 'node:module'
 import { resolveDataDir } from '../bootstrap.ts'
 import { createStream, createRuntime, type Stream } from './index.ts'
 import { createHttpApp, type HttpDeps } from '../http/app.ts'
@@ -28,17 +27,12 @@ import { authorizeAccess, parseTrustedOrigins, isLoopbackAddress, peerAddress, l
 import { closeRelayServer } from '../http/ext-relay.ts'
 import { deviceGateway, type DeviceGateway } from './device-gateway.ts'
 import { summarizeCapability } from '../browser/capability-store.ts'
-import { materializeExtension } from '../browser/extension-dir.ts'
-import { installExtension } from '../browser/extension-install.ts'
-import { uninstallExtension } from '../browser/extension-uninstall.ts'
-import { reloadExtension } from '../browser/extension-reload.ts'
-import { readExtensionConsole } from '../browser/extension-console.ts'
 import { attachEnrichCommands } from '../http/enrich-ws.ts'
 import { attachAuthLoginCommands } from '../http/auth-login.ts'
 import { researchArtifactsDirFor } from './background.ts'
 
-// 真相源在 src/ext-id.ts（扩展 id 的唯一定义处；access-guard 与 ext relay 都从那里读）。
-import { STREAM_EXTENSION_ID as EXT_ID } from '../ext-id.ts'
+// 固定扩展 id 常量（仅兼容 relay Origin 门控使用；扩展源码已退役）。
+import { STREAM_EXTENSION_ID as EXT_ID } from '../../shared/browser-relay/extension-id.ts'
 import { DESKTOP_CAPABILITY_NAME, hostAgentSkipReason, mountHostAgent } from '../host-agent/mount.ts'
 import { DebugLog } from '../http/debug-log.ts'
 import { createFailureSink } from '../http/debug-sink.ts'
@@ -62,9 +56,7 @@ import { isCanonicalBrowserRecipe } from '../replay/recipe.ts'
 import { mountSkillRoutes } from '../http/skills-routes.ts'
 import { SKILLS_ROOT_REL } from '../skills/shipped.ts'
 import { artifactsDirOf } from '../board/run-source.ts'
-import { mountPanelAssets } from '../http/panel-mount.ts'
-import { mountStandalonePage } from '../http/standalone-page.ts'
-import { repoRoot, shippedRoot } from '../http/build-identity.ts'
+import { shippedRoot } from '../http/build-identity.ts'
 import { mountTaskDashboard } from '../http/task-dashboard.ts'
 import { mountPluginGateway } from '../http/plugin-gateway.ts'
 import { mountTaskRoutes } from '../http/task-routes.ts'
@@ -199,20 +191,6 @@ export async function routes(io: RouteIo): Promise<Hono> {
   // thunk 而不是把 Map 冻进去：表随包装载填充，装配期取值就是那个"开机时不对、过一会儿才对"的形状。
   attachEnrichCommands(hub, { enrichers: () => pkgs.activated.enrichers })
   attachAuthLoginCommands(hub, { startLogin: auth.startLogin })
-
-  /** 把扩展目录物化到 `<dataDir>/extension/`。**手动装和代装调的是同一个函数**——两条路指向
-   *  同一个目录，出问题时排查只有一个路径（spec 2026-08-30-extension-onboarding §5）。
-   *  发行形态下仓库产物不在场，落 npm 包那一档：`resolve` 拿的是包里 `package.json` 的位置，
-   *  因为包根不一定是个可被 `require.resolve` 直接命中的模块。 */
-  const materializeStreamExtension = () =>
-    materializeExtension({
-      // **两个锚**：源码跑时产物在仓库根下；打包产物里 `server.mjs` 住资源目录，那一份的锚
-      // 是 cwd（和 `packages_dir=./packages` 同一个锚，见 build-server.mjs 里拷它的那一步）。
-      // 挑"产物真在那儿"的那个，挑不出来就回落仓库根——让错误消息里出现的是熟悉的那条路径。
-      repoRoot: shippedRoot('extension/.output/chrome-mv3'),
-      dataDir: resolveDataDir(config),
-      resolvePkg: (spec) => dirname(createRequire(import.meta.url).resolve(`${spec}/package.json`)),
-    })
 
   // 动作 run 的读口（`runAction` 回 running 之后调用方等结果用）。读的是 MCP `get_agent_run`
   // 同一本库、同一份投影——只认 `domain:'action'` 那些行，别的 run 在这条路上是 404。
@@ -368,85 +346,12 @@ export async function routes(io: RouteIo): Promise<Hono> {
     },
     // 只读诊断探针 GET /api/ext/relay-status 的数据源（下方 attachExtRelay 挂的是同一个 relay 实例）。
     extRelayStatus: () => harvest.extRelay.status(),
-    // `/api/health` 的 `extension` 漂移摘要：一眼核对 Chrome 里跑的扩展是不是旧构建。
-    extHealth: () => ({
-      connected: harvest.extRelay.connected,
-      ...harvest.extRelay.extensionInfo(),
-    }),
+    browserBackend: config.deployment?.browser_backend ?? 'omni-use',
     claimedTabs: harvest.claimedTabs,
     // GET /api/browser-capability 的数据源：relay 现状 + 落盘的 everSeen 缓存，纯读、不探测。
     browserCapability: () => summarizeCapability(harvest.extRelay.status(), harvest.browserCapability.get()),
     // 全量诊断 + 设置页的 Chrome 选择面。**摸文件系统**，所以只挂在这两条路上，不进快判。
     harvestBrowser: harvest.harvestBrowser,
-    // 扩展安装引导（spec 2026-08-30-extension-onboarding）。物化只在真要装时才做——绝大多数
-    // 启动都用不到，boot 期多拷几 MB 是纯浪费。
-    extensionOnboarding: {
-      state: () => settingsStore.extensionOnboarding(),
-      materialize: () => materializeStreamExtension(),
-      install: async () => {
-        const driver = harvest.desktopDriver()
-        // 抛，不回 blocked：`blocked` 的意思是"跑了、卡在某一步"，而这是**根本没跑**。
-        // 两者的下一步完全不同（去看 Stream Desktop vs 去看 Chrome）。
-        if (!driver) throw new Error('Stream Desktop 没连上，桌面这一档整个不可用——代装跑不了')
-        // **代装前先物化一遍**：手动装那条路调的是同一个函数，两条路必须指向同一个目录。
-        const { dir } = materializeStreamExtension()
-        return installExtension({
-          driver,
-          extensionDir: dir,
-          // 卡住时请 AI 介入，和采集那条路同一个收件人；现取——介入域装配得晚。
-          repairRunner: (kernel.intervention as InterventionService | undefined)?.repairRunner,
-          // 唯一的成功判据（spec §3）：扩展连上中继。上限 15s、间隔 500ms。
-          waitForConnected: async () => {
-            for (let i = 0; i < 30; i++) {
-              if (harvest.extRelay.status().connected) return true
-              await new Promise((r) => setTimeout(r, 500))
-            }
-            return harvest.extRelay.status().connected
-          },
-          // 会话租约（接管指示条 + Ctrl+Alt+Esc 中止）**不在这里接**：这一趟是一条 desktop
-          // recipe，`runDesktopRecipe` 自己就把整趟包进 driver 的租约里（那是唯一的咽喉，
-          // 三个调用方共用）。在这儿再包一层等于同一把锁要两次。
-        })
-      },
-      uninstall: async () => {
-        const driver = harvest.desktopDriver()
-        if (!driver) throw new Error('Stream Desktop 没连上，桌面这一档整个不可用——卸载跑不了')
-        return uninstallExtension({
-          driver,
-          // 判据和装的时候对称：**中继断开**才算卸掉了，不看页面上卡片还在不在。
-          waitForDisconnected: async () => {
-            for (let i = 0; i < 30; i++) {
-              if (!harvest.extRelay.status().connected) return true
-              await new Promise((r) => setTimeout(r, 500))
-            }
-            return !harvest.extRelay.status().connected
-          },
-        })
-      },
-      reload: async () => {
-        const driver = harvest.desktopDriver()
-        if (!driver) throw new Error('Stream Desktop 没连上，桌面这一档整个不可用——重载跑不了')
-        return reloadExtension({
-          driver,
-          relaySince: () => harvest.extRelay.status().since,
-          // 判据：中继以**新的** since 连上（扩展重启后重连）。上限 20s、间隔 500ms。
-          waitForReconnect: async (before) => {
-            for (let i = 0; i < 40; i++) {
-              const s = harvest.extRelay.status()
-              if (s.connected && s.since && s.since !== before) return s.since
-              await new Promise((r) => setTimeout(r, 500))
-            }
-            return null
-          },
-        })
-      },
-      readConsole: async () => {
-        const driver = harvest.desktopDriver()
-        if (!driver) throw new Error('Stream Desktop 没连上，桌面这一档整个不可用——读不了扩展控制台')
-        return readExtensionConsole(driver)
-      },
-      decline: () => settingsStore.declineExtensionOnboarding(new Date().toISOString()),
-    },
     // 非广告 label → capture the false positive as a negative ad-fixture
     recordNegative: (item) => writeFixtureFromItem(item, 'negative', new Date().toISOString()),
   })
@@ -613,12 +518,6 @@ export async function routes(io: RouteIo): Promise<Hono> {
       },
     })
   }
-  // 面板产物（app/ 打出来的 IIFE bundle）的出口。必须在 dev 反代 / SPA 兜底之前挂，
-  // 否则 /panel/* 被整段吞成 index.html。同上直连挂 app，不进 HttpDeps。
-  // **根要挑，不能写死 `repoRoot`**：打包形态下整个后端是一个 `server.mjs`，`repoRoot` 算出来
-  // 是资源目录的上两级（不存在），于是 `/panel/*` 恒 404 —— 工作台里报「bundle 加载失败」，
-  // 而那句话给的两个猜测（后端没起 / 没 build:panel）都不是真因。同扩展目录那一处，见 `shippedRoot`。
-  mountPanelAssets(app, { root: join(shippedRoot('app/dist-panel'), 'app', 'dist-panel') })
   // Sidequest 面板：经 /_p/sidequest 整路透传到本机回环的面板口。必须先于
   // mountPluginGateway 注册，因为两者都处理 /_p/* 路由，更具体的规则需要优先匹配。
   // 面板进程**在这里起、也只在这里起**（design D1 附注）：它是 HTTP 面，不挂路由的嵌入方
@@ -638,14 +537,6 @@ export async function routes(io: RouteIo): Promise<Hono> {
     mode: config.deployment?.plugin_network ?? 'none',
     standby: pkgs.standby,
   })
-
-  // 前端那一层：必须最后挂载——兜底 `*` 若挂在 mountMcp/mountPluginGateway/mountPanelAssets
-  // 之前会抢先吞掉 /api/mcp、/_p/*、/panel/*。
-  //
-  // 这一层只有一种形态：8900 的独立正门（standalone-page.ts）——一张自包含页挂同一批面板
-  // bundle。对话不在这里，对话在用户自己的宿主（Claude Code / Codex / DSH）里，经 MCP 使唤
-  // 这个后端（spec 2026-09-05）。
-  mountStandalonePage(app)
 
   return app
 }

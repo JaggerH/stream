@@ -179,7 +179,7 @@ export interface AgentConfig {
  * 所以这个数字有两道闸门：装配期的自检（对不上直接 throw，见 `apply` 里那段）+ `agent.test.ts`
  * 里钉住它的断言。往表里加一格 → 两处都得改，任一处没改都是当场红。
  */
-export const MCP_EXTRAS_DEP_COUNT = 52
+export const MCP_EXTRAS_DEP_COUNT = 53
 
 export const agentPlugin = {
   name: 'agent',
@@ -680,6 +680,7 @@ export const agentPlugin = {
       sessionRecipes: ctx.harvest.sessionRecipes, // run_action_recipe 的浏览器档（与采集同一个执行入口）
       extLauncher: ctx.harvest.extLauncher,
       extRelay: ctx.harvest.extRelay, // cdp_pages(target:chrome) rides the relay's list/closeTab ops
+      browserConnected: ctx.harvest.browserConnected, // action-recipe gating: omni-use configured or legacy relay online
       browserCapability: ctx.harvest.browserCapability, // harvest_capability 的 everSeen 那一半（落盘缓存）
       harvestBrowser: ctx.harvest.harvestBrowser, //     harvest_capability 的 chrome 块（候选发现 + 当前选择）
       pageLook: ctx.harvest.pageLook, // cdp_*(target:facility:<name>) rides that facility's harvest lane look/act/shot

@@ -14,7 +14,6 @@ import { fileURLToPath } from 'node:url'
 import { dirname, join, relative } from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { cpSync, rmSync, existsSync, readdirSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { platformForTriple } from './desktop-platforms.mjs'
 import { shouldShipPackage } from './release-package-set.mjs'
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)))
@@ -109,22 +108,6 @@ writeFileSync(
   "export { StreamTaskJob } from './server.mjs'\n",
 )
 console.log('[build-server] generated sidequest.jobs.js → resources/ (re-exports from server.mjs)')
-
-// 面板产物（`app/dist-panel` 的那几个 IIFE bundle）。后端按 `<repoRoot>/app/dist-panel` 发
-// `/panel/*`，而发行形态下 repoRoot 就是安装目录——**不出货就是 404**，8900 独立页与 DSH
-// 插件挂点里 Stream 的影视/详情/研究/管理四棵树全是空的（独立页先坏），而后端本身一切正常
-// （实测 2026-08-30，干净 Windows）。
-// 先构建再拷：这些 bundle 不进 git，跟 server.mjs 一样是每次 build 现产的。
-try {
-  execFileSync('npm', ['run', 'build:panel'], { cwd: join(root, 'app'), stdio: 'inherit' })
-  const panelDest = join(resourcesDir, 'app', 'dist-panel')
-  rmSync(panelDest, { recursive: true, force: true })
-  cpSync(join(root, 'app/dist-panel'), panelDest, { recursive: true })
-  console.log(`[build-server] copied app/dist-panel → ${panelDest}`)
-} catch (e) {
-  // 和 stream-desktop 那一步同样的取舍：不中断整个打包，但警告要说清缺的是什么能力。
-  console.warn(`[build-server] 面板产物未出货（8900 独立页与 DSH 插件挂点里 Stream 的面板会 404，独立页先坏）：${String(e).slice(0, 200)}`)
-}
 
 // boot 时按 cwd 读的只读资源目录（bootstrap loadConfig：packages_dir=./packages，resource-dir 反导已退役）。
 // 每次 build 刷新拷，不作为静态副本 commit（见 .gitignore）。内置包（插件包 + tier-0 的 http/html recipe 包）
@@ -332,62 +315,3 @@ rmSync(nodeModulesDest, { recursive: true, force: true })
   console.log(`[build-server] bundled @sidequest/sqlite-backend + 运行时依赖 → ${nodeModulesDest}`)
 }
 // 注意：isolated-vm / sharp 故意**不出货**——external + 缺了降级（D-native）。
-
-// ── stream-desktop 平台包 ─────────────────────────────────────────────────────
-// 那个二进制的生命周期归 Stream Desktop（`capabilities/desktop/`），二进制按平台走 npm 子包，
-// 所以这里的产物落点是**平台包的 bin/**。
-//
-// 一次构建只产出**当前 target 的那一个包**。四个包全有，是发版时按平台各跑一次的结果
-// （交叉编译在发版 recipe 里，不在这个脚本的职责内）。
-//
-// 构建失败**不中断**整个打包：桌面控制是可选增强，缺了它 Stream 照常能用；让一次 Rust
-// 工具链问题拦住整个发布不成比例。代价是缺失只有一行警告——所以那行警告要写清楚缺的是
-// 什么能力，不能只说 "build failed"。
-const agentManifest = join(root, 'app/host-agent/Cargo.toml')
-if (existsSync(agentManifest)) {
-  try {
-    const triple = targetTriple
-    if (!triple) throw new Error('无法确定目标 triple（--target / rustc -vV 都没给出）')
-    const { pkg, ext } = platformForTriple(triple)
-    const cargoArgs = ['build', '--release', '--manifest-path', agentManifest]
-    if (triple !== hostTriple) cargoArgs.push('--target', triple)
-    execFileSync('cargo', cargoArgs, { stdio: 'inherit' })
-    // 交叉编译时产物在 target/<triple>/release/，本机构建时在 target/release/
-    const built = triple === hostTriple
-      ? join(root, 'app/host-agent/target/release', `stream-desktop${ext}`)
-      : join(root, 'app/host-agent/target', triple, 'release', `stream-desktop${ext}`)
-    const binDir = join(root, 'capabilities/desktop/platforms', pkg, 'bin')
-    mkdirSync(binDir, { recursive: true }) // 仓库里不存二进制，目录首次构建时才出现
-    cpSync(built, join(binDir, `stream-desktop${ext}`))
-    console.log(`[build-server] stream-desktop → platforms/${pkg}/bin/stream-desktop${ext}`)
-  } catch (e) {
-    console.warn(`[build-server] stream-desktop 未打包（桌面应用自动化 + 无人值守唤起 Chrome 这两项将不可用）：${String(e).slice(0, 200)}`)
-  }
-}
-
-// ── Chrome 扩展的构建产物 ─────────────────────────────────────────────────────
-// 安装引导（spec 2026-08-30-extension-onboarding §5）要有一个**能指给 Chrome 看的目录**：
-// 手动装那条路要把路径念给用户听，代装那条路要把它写进文件夹对话框。发行形态里如果没有
-// 这个目录，两条路都是空的——而症状是"按钮点了没反应"，不是任何一处报错。
-//
-// 落点是资源目录里的**同一个相对路径**（`extension/.output/chrome-mv3`），因为运行时的
-// 来源解析就按这个相对路径找（源码跑时锚在仓库根，打包后锚在 cwd = 这个资源目录，与
-// `packages_dir=./packages` 同一个锚）。
-//
-// 构建失败**不中断**整体打包（同 stream-desktop 那一步）：但警告要写清缺的是什么能力。
-{
-  const built = join(root, 'extension/.output/chrome-mv3')
-  try {
-    execFileSync('pnpm', ['--dir', join(root, 'extension'), 'build'], { stdio: 'inherit' })
-    if (!existsSync(built)) throw new Error(`构建跑完了但产物不在：${built}`)
-    const dest = join(resourcesDir, 'extension/.output/chrome-mv3')
-    rmSync(dest, { recursive: true, force: true })
-    mkdirSync(dirname(dest), { recursive: true })
-    cpSync(built, dest, { recursive: true })
-    console.log(`[build-server] extension → ${dest}`)
-  } catch (e) {
-    console.warn(
-      `[build-server] 扩展未打包（发行形态里将没有可安装的扩展目录，安装引导的两条路——代装和手动——都装不了）：${String(e).slice(0, 200)}`,
-    )
-  }
-}

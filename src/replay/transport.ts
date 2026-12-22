@@ -1,4 +1,4 @@
-import { makeExtPageDriver, type ExtRawPage } from './browser-ext-drive.ts'
+import { makeHarvestPageDriver, type ExtRawPage } from './harvest-page.ts'
 import type { ReplayLauncher } from './browser-fetch.ts'
 import type { PageDriver } from './actions.ts'
 import type { ObserverRelay } from './observer-pipeline.ts'
@@ -47,8 +47,8 @@ export interface Transport {
    * **为什么每次运行都要调，而不是建标签时调一次就够**：建标签时它确实是当前窗口的活动标签，
    * 但用户下一秒就会切回 Stream 去看结果——等到下一次运行（detail 骑着同一个标签点开笔记），
    * 它早就在后台了。而后台标签的可信输入由 focus 仿真兜住（见 RecipeSessionSpec.visibility），
-   * 一帧都不用逼；**真帧本身它救不了**（见 browser-ext.ts 的注释），但采集链路今天也不要真帧了
-   * ——"逼帧"整条已摘，见 browser-ext-drive.ts 的 sleep。要真帧的只剩 settle 与 cdp_shot。
+   * 一帧都不用逼；**真帧本身它救不了**，采集链路今天也不要真帧了
+   * ——"逼帧"整条已摘。要真帧的只剩 settle 与 cdp_shot。
    */
   bringToFront(rawPage: unknown): Promise<void>
   /**
@@ -91,7 +91,7 @@ export function resolveTransport(deps: TransportDeps): Transport {
     driverFactory: (rawPage) =>
       deps.extLauncher?.driverFactory
         ? deps.extLauncher.driverFactory(rawPage)
-        : makeExtPageDriver(rawPage as ExtRawPage, { onDebug: deps.onDebug }),
+        : makeHarvestPageDriver(rawPage as ExtRawPage, { onDebug: deps.onDebug }),
     relayFactory: (rawPage) => relayFactory(rawPage) ?? undefined,
     evaluate: (rawPage, expression) => (rawPage as ExtRawPage).evalExpr(expression),
     screenshot: async (rawPage) => captureJpeg(rawPage as ExtRawPage),

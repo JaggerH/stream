@@ -15,7 +15,6 @@
     "doctor": "tsx src/doctor/cli.ts",
     "plugins": "tsx src/plugins/cli.ts",
     "record": "tsx src/replay/author/cli.ts",
-    "publish:extension": "node scripts/publish-extension.mjs",
     "spike:rsshub": "tsx scripts/spike-rsshub.ts",
     "spike:pipeline": "tsx scripts/spike-pipeline.ts",
     "spike:xhs": "XHS_LIVE=1 tsx src/adapters/xhs/spike.ts",
@@ -24,8 +23,6 @@
     "recipe:absorb": "node scripts/recipe-absorb.mjs",
     "packages:bundle": "node scripts/bundle-code-packages.mjs",
     "typecheck": "tsc --noEmit",
-    "ext:reload": "node scripts/ext-reload.mjs",
-    "ext:console": "node scripts/ext-console.mjs",
     "test": "scripts/qrun.sh node_modules/.bin/vitest run",
     "test:tmp-residue": "node scripts/check-tmp-residue.mjs",
     "test:watch": "vitest"

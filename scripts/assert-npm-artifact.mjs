@@ -175,7 +175,7 @@ for (const field of ['dependencies', 'optionalDependencies', 'peerDependencies']
     if (LOCAL_PROTOCOLS.some((p) => range.startsWith(p))) {
       problems.push(
         `${field}["${name}"] = "${range}" 是本地依赖协议——发到 npm 上装不了。` +
-          `先把 ${name} 发上 npm（扩展包走 \`node scripts/publish-extension.mjs\`），再把这一格改成 ^<version>。`,
+          `先把 ${name} 发上 npm，再把这一格改成 ^<version>。`,
       )
     }
   }

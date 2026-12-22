@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { SessionRecipeExecutor } from './session-recipe-executor.ts'
 import { RecipeSessionManager } from './session-manager.ts'
 import type { CanonicalBrowserRecipe } from './recipe.ts'
-import { makeExtPageDriver, type ExtRawPage } from './browser-ext-drive.ts'
+import { makeHarvestPageDriver, type ExtRawPage } from './harvest-page.ts'
 import { resolveTransport, type Transport, type TransportDeps } from './transport.ts'
 import type { RecipeSessionSpec } from './recipe.ts'
 
@@ -105,7 +105,7 @@ describe('SessionRecipeExecutor', () => {
     let relayArg: unknown
     const transport: Transport = {
       launcher: null as never,
-      driverFactory: (r) => { driverArg = r; return makeExtPageDriver(r as ExtRawPage) },
+      driverFactory: (r) => { driverArg = r; return makeHarvestPageDriver(r as ExtRawPage) },
       relayFactory: (r) => { relayArg = r; return undefined },
       evaluate: async () => undefined,
       screenshot: async () => null,
@@ -145,7 +145,7 @@ describe('SessionRecipeExecutor — 任何档都不抢焦点', () => {
     })))
     const transport: Transport = {
       launcher: null as never,
-      driverFactory: (r) => makeExtPageDriver(r as ExtRawPage),
+      driverFactory: (r) => makeHarvestPageDriver(r as ExtRawPage),
       relayFactory: () => undefined,
       evaluate: async () => undefined,
       screenshot: async () => null,
@@ -198,7 +198,7 @@ describe('SessionRecipeExecutor — 抽取 sink 的绑定', () => {
     })))
     const transport: Transport = {
       launcher: null as never,
-      driverFactory: (r) => makeExtPageDriver(r as ExtRawPage),
+      driverFactory: (r) => makeHarvestPageDriver(r as ExtRawPage),
       relayFactory: () => undefined,
       evaluate: async () => undefined,
       screenshot: async () => null,
@@ -255,7 +255,7 @@ describe('SessionRecipeExecutor — secret_params 注入', () => {
   })
   const stubTransport = (): Transport => ({
     launcher: null as never,
-    driverFactory: (r) => makeExtPageDriver(r as ExtRawPage),
+    driverFactory: (r) => makeHarvestPageDriver(r as ExtRawPage),
     relayFactory: () => undefined,
     evaluate: async () => undefined,
     screenshot: async () => null,
@@ -338,7 +338,7 @@ describe('SessionRecipeExecutor — orderedFor 递到 runner', () => {
   })
   const stubTransport = (): Transport => ({
     launcher: null as never,
-    driverFactory: (r) => makeExtPageDriver(r as ExtRawPage),
+    driverFactory: (r) => makeHarvestPageDriver(r as ExtRawPage),
     relayFactory: () => undefined,
     evaluate: async () => undefined,
     screenshot: async () => null,

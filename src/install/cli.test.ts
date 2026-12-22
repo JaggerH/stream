@@ -246,15 +246,7 @@ interface RootExemption {
 }
 
 /** 允许只住在 `cli/` 里的依赖 → 豁免的理由与前提。 */
-const ROOT_EXEMPT: Record<string, RootExemption> = {
-  '@streamapp/chrome-extension': {
-    why:
-      '扩展的字节，只随发行包出货：`shared/browser-relay/extension-dir.ts` 用 require.resolve ' +
-      '按路径解出它的目录再整份拷走，从不 import 它。开发机命中的是第一档（仓库自己的 ' +
-      '`extension/.output/chrome-mv3`），所以仓库根没有理由装一份。',
-    premise: 'not-imported',
-  },
-}
+const ROOT_EXEMPT: Record<string, RootExemption> = {}
 
 describe('发行包的依赖不许和仓库根分家', () => {
   it('cli/package.json 的每个 runtime 依赖 = 根 package.json 里的同一个范围', async () => {
@@ -288,7 +280,7 @@ describe('发行包的依赖不许和仓库根分家', () => {
         // `not-imported`：仓库源码里不许出现对它的静态 import / require。出现了就说明开发机
         // 也要装它，根上没有它就不再是"走不到那条路"，而是一个会在别人机器上炸的缺口。
         const hits = staticImportHits([
-          join(root, 'src'), join(root, 'shared'), join(root, 'app/src'),
+          join(root, 'src'), join(root, 'shared'),
           join(root, 'capabilities'), join(root, 'cli'), join(root, 'scripts'),
         ], name)
         expect(hits, `${name} 被静态 import 了（${hits.join('\n')}）。豁免的理由是"没人 import 它"（${why}）——理由没了。`).toEqual([])

@@ -12,7 +12,7 @@ import type { McpExtras } from './server.ts'
 import { publicSource } from '../registry/public.ts'
 import { resolveBySourceId } from '../registry/source-id.ts'
 import { InteractiveLane } from '../replay/interactive-lane.ts'
-import { makeExtRawPage } from '../replay/browser-ext-drive.ts'
+import { makeExtRawPage } from '../replay/harvest-page.ts'
 import { makeCdpRouter } from './cdp-router.ts'
 import { runInboxSearch, type InboxSearchArgs } from './inbox-search.ts'
 import { netdiskKeyFor } from '../transcribe/source.ts'
@@ -111,7 +111,7 @@ export type McpExtrasDeps = Pick<AgentDomain, 'searchAgent' | 'webSearch' | 'int
   // desktop）与 harvest_capability 全部骑它，Boot 上已经没有这几格。
   & Pick<
     HarvestService,
-    'extLauncher' | 'extRelay' | 'browserCapability' | 'harvestBrowser'
+    'extLauncher' | 'extRelay' | 'browserConnected' | 'browserCapability' | 'harvestBrowser'
     | 'pageLook' | 'pageShot' | 'pageAct' | 'pageLogin' | 'deviceChrome' | 'desktopDriver' | 'makeSee' | 'recipeOverrides'
     // run_action_recipe 的浏览器档骑它——和采集同一个执行入口，凭据注入/限速/冷却全在里面。
     | 'sessionRecipes'
@@ -151,7 +151,7 @@ function makeRunActionRecipe(boot: McpExtrasDeps): (args: ActionRecipeArgs) => P
     // 采集那条路看不见，而两条路每一步照样"成功"。
     recipeOverrides: boot.recipeOverrides,
     runBrowser: (recipe, params) => boot.sessionRecipes.execute(recipe, params),
-    browserConnected: () => boot.extRelay.status().connected,
+    browserConnected: () => boot.browserConnected(),
     artifactsDir: boot.actionArtifactsDir,
     // getter 式现算：recipe 表会因为装/卸包变化，装配期那一份是"冻住的答案"。
     listActions: () =>

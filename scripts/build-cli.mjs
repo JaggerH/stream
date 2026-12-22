@@ -46,11 +46,6 @@ const SHIP = [
   // 漏了这个入口就是「装了却跑不了」：每条 rsshub 源 ERR_MODULE_NOT_FOUND，
   // 开箱那 5 条 movie-* 榜单流全死。
   { rel: 'rsshub-worker.mjs', why: '漏了 = RSSHub 装了也跑不了' },
-  // 工作台里那四棵树的独立 bundle，后端当静态文件从 /panel/* 发。漏了页面上是 404。
-  { rel: 'app/dist-panel', why: '漏了 = 8900 独立页与 DSH 插件挂点里的面板全 404（独立页先坏）' },
-  // **扩展不在这张清单里**：它由 npm 装（`cli/package.json` 的 `@streamapp/chrome-extension`），
-  // 装机引导从那儿解出目录再物化到 <dataDir>/extension/（`shared/browser-relay/extension-dir.ts`
-  // 第二档）。好处是升级扩展不用重发 Stream，且发行包小一份。
   // 出货 skill 目录：`POST /api/skills/install` 把它们链进用户自己的 Claude Code / Codex
   // （`src/skills/`）。清单由 `src/skills/shipped.test.ts` 钉着，与 build-server.mjs 那份一致。
   { rel: '.claude/skills/purchase-decision', why: '漏了 = 用户装不了这份 skill' },

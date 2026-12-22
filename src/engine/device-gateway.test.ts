@@ -19,7 +19,7 @@ import { deviceGateway } from './device-gateway.ts'
 import { EXT_RELAY_PROTOCOL } from '../http/ext-relay.ts'
 import { EXT_VERIFY_PREFIX } from '../http/ext-verify.ts'
 import { HOST_RELAY_PROTOCOL } from '../http/host-relay.ts'
-import { STREAM_EXTENSION_ID } from '../ext-id.ts'
+import { STREAM_EXTENSION_ID } from '../../shared/browser-relay/extension-id.ts'
 import type { DeviceChange } from './devices.ts'
 
 const roots: string[] = []

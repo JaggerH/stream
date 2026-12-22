@@ -233,9 +233,6 @@ describe('serve.ts 真启动一次：关键路由确实挂上了', () => {
     { path: '/api/channels' },
     { path: '/api/plugins' },
     { path: '/api/streams' },
-    // 扩展安装引导那一格：dep 没接上时这条恒 404，而前端的表现只是"横幅永远不出现"——
-    // 没有任何一处会喊。空 settings 也回 200 `{}`，所以它满足"挂上了就一定不是 404"。
-    { path: '/api/extension/onboarding', why: '安装引导的接线：漏了只表现为横幅永远不出现' },
   ]
   for (const { path, why } of ROUTES_THAT_MUST_EXIST) {
     it(`${path} 挂上了${why ? `（${why}）` : ''}`, async (ctx) => {
@@ -291,12 +288,28 @@ describe('serve.ts 真启动一次：关键路由确实挂上了', () => {
   // 反向对照：没有这一条，任何兜底 handler 都会让上面那串 200 全绿——那正是这类测试最容易
   // 变成的样子：看着在验，其实什么都没验。
   //
-  // **断言的是"不是 200"，不是某个具体码**：未被 Stream 路由认领的路径会往下落给独立正门
-  // （`src/http/standalone-page.ts`），它对 /api 前缀一律 404；换个环境落空形态又不一样。
+  // **断言的是"不是 200"，不是某个具体码**：未被 Stream 路由认领的路径走 Hono 404；
+  // 换个环境落空形态又不一样。
   // **具体码是环境的性质，"没人用 200 兜底"才是这条要钉的性质。**
   it('不存在的 /api/* 不返回 200——证明上面那串 200 不是兜底 handler 给的', async (ctx) => {
     requireBackend(ctx)
     const r = await get('/api/definitely-not-a-real-route')
     expect(r.status, `落空路径回了 ${r.status}；后端日志：\n${logs}`).not.toBe(200)
+  })
+
+  it('GET / 返回 headless JSON 状态（不再发 Web UI HTML）；已退役的扩展端点 404', async (ctx) => {
+    requireBackend(ctx)
+    const root = await get('/')
+    expect(root.status).toBe(200)
+    expect(JSON.parse(root.body)).toMatchObject({
+      ok: true,
+      service: 'stream',
+      mode: 'headless',
+      health: '/api/health',
+    })
+    const retired = await get('/api/extension/onboarding')
+    expect(retired.status).toBe(404)
+    const health = await get('/api/health')
+    expect(JSON.parse(health.body)).toMatchObject({ ok: true, browserBackend: 'omni-use' })
   })
 })

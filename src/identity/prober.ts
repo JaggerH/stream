@@ -3,7 +3,7 @@
  *
  * - `http`：钉在该节点上发（`runOnDevice` 带上它的绑定）——cookie 取自**该节点**的快照（D10），出站走 `fetchFor`，
  *   远程设备上由设备代发。不开标签。
- * - `page`：在该节点自己的 relay 上开一张后台标签（扩展把它放进这个 profile 的 Stream 标签组、标成 probe），
+ * - `page`：在该节点自己的 relay 上开一张后台标签（放进这个 profile 的 Stream 标签组、标成 probe），
  *   `load` 之后读路径、关掉。读失败也关：没人在看这张标签。
  * - `login`：不探测（账号在登录那一刻就知道，见 identity-service 的 `afterLogin`）。
  *
@@ -13,8 +13,17 @@
 import type { WhoamiSpec } from '../manifest/types.ts'
 import { runOnDevice } from '../devices/run-context.ts'
 import { BROWSER_UA } from '../../shared/package-sdk/browser-ua.ts'
-import { makeExtensionLauncher, type ExtRelayLike } from '../replay/browser-ext.ts'
+import { makeExtRawPage } from '../../shared/browser-relay/ext-page.ts'
+import type { TabMode } from '../../shared/browser-relay/tab-mode.ts'
 import { classifyHttp, classifyPage, cookieDomainFor, pagePaths, pageReadExpr, type ProbeResult } from './whoami.ts'
+
+/** Minimal relay sliver the page probe needs (ExtRelay and test fakes satisfy it). */
+export interface ProbeRelay {
+  newTab(url: string, waitUntil?: string, background?: boolean, mode?: TabMode): Promise<number>
+  closeTab(tabId: number): Promise<void>
+  sendCommand(tabId: number, method: string, params: unknown, expectDomain?: string, sessionId?: string): Promise<any>
+  list(): Promise<Array<{ tabId: number; url: string; title: string }>>
+}
 
 export interface ProbeNode {
   nodeId: string
@@ -87,7 +96,7 @@ export function makeIdentityProber(io: ProbeIO, opts: { timeoutMs?: number } = {
 
 export interface NodeProbeIODeps {
   /** 这条绑定的 relay（`ExtRelayRegistry.relay`）。 */
-  relay(bindingId: string): ExtRelayLike
+  relay(bindingId: string): ProbeRelay
   /** 出站入口（`fetchFor`）：执行上下文在远程设备上时由设备代发。 */
   fetch: typeof fetch
   /** 去该节点的浏览器取一份新快照并让缓存重读——在钉住该节点的执行上下文里调用。 */
@@ -116,11 +125,12 @@ export function makeNodeProbeIO(deps: NodeProbeIODeps): ProbeIO {
       })
     },
     async evalInPage(node, url, expression) {
-      const { rawPage, close } = await makeExtensionLauncher(deps.relay(node.bindingId)).launch(url, 'load')
+      const relay = deps.relay(node.bindingId)
+      const tabId = await relay.newTab(url, 'load', true)
       try {
-        return await (rawPage as { evalExpr(e: string): Promise<unknown> }).evalExpr(expression)
+        return await makeExtRawPage(relay, tabId).evalExpr(expression)
       } finally {
-        await close().catch(() => {})
+        await relay.closeTab(tabId).catch(() => {})
       }
     },
   }

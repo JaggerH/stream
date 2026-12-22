@@ -90,13 +90,11 @@ source-agnostic.
 
 ## Architecture evolution
 
-Stream is transitioning from a self-hosted information-flow app toward a **pure headless middleware**.
-The legacy Web timeline UI, multi-tab reader, and built-in Chrome extension relay are in
-**maintenance / deprecation** and will be retired; browser and dynamic-page capture moves to
-`omni-use`, while human-facing interaction and approvals live in `StreamLine` / Orca. Until that
-migration lands, the existing runtime, API, and setup below still describe what ships today. See
-**[docs/design/stream-data-middleware.md](docs/design/stream-data-middleware.md)** for the target
-architecture and milestones.
+Stream is now a **pure headless middleware**. In M1-B the legacy Web timeline UI (`app/`) and the
+built-in Chrome extension relay (`extension/`) were removed; browser and dynamic-page capture uses
+`omni-use` (the default Harvest Recipe backend), while human-facing interaction and approvals live in
+`StreamLine` / Orca. See **[docs/design/stream-data-middleware.md](docs/design/stream-data-middleware.md)**
+for the target architecture and milestones.
 
 ## Architecture in one paragraph
 
@@ -136,14 +134,14 @@ side effect, in this order:
 | Question | Command | What green looks like |
 |---|---|---|
 | Is the backend alive? | `curl -s 127.0.0.1:8900/api/health` | `{"ok":true}` |
-| Is the browser extension connected? | `curl -s 127.0.0.1:8900/api/browser-capability` | `"state":"ready"` |
+| Is the browser backend configured? | `curl -s 127.0.0.1:8900/api/health` | `"browserBackend":"omni-use"` |
 | Is my stream scheduled? | `curl -s 127.0.0.1:8900/api/streams` | the id you created is listed |
 | Did it actually harvest anything? | `POST /api/streams/<id>/refresh` | `fetched > 0` **and** `written > 0` |
 | Is this capability usable now? | `curl -s 127.0.0.1:8900/api/conversion-kinds` | its `available` / `branches.*` is true |
 
-- **Without the Chrome extension, login-gated sites return guest-level content — with no error.**
-  Harvesting borrows the login state of your own browser; Stream ships no browser and stores no
-  passwords.
+- **Without a configured omni-use relay, login-gated sites return guest-level content — with no error.**
+  Harvesting borrows the login state of your own browser through `omni-use`; Stream ships no browser
+  and stores no passwords.
 - **Create a stream with `channel_id`.** A stream that belongs to no channel runs this session and
   is gone after a restart.
 - **`fetched: 0` does not mean “nothing new”** — more often the source does not resolve, the
@@ -253,7 +251,7 @@ form: [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md). Contribution workflow:
 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Running from source, day-to-day ops, release shapes |
 | [docs/GATEWAY.md](docs/GATEWAY.md) | Plugin gateway and port rules |
 | [docs/AGENT-TOOLING.md](docs/AGENT-TOOLING.md) | Adding tools for chat agents and verifying they are really used |
-| [extension/README.md](extension/README.md) | The browser extension |
+| [docs/changes/stream-m1b-headless-omni.md](docs/changes/stream-m1b-headless-omni.md) | M1-B headless de-shelling & omni-use migration report |
 
 ## Status
 
