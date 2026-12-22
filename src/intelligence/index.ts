@@ -1,0 +1,63 @@
+import type Database from 'better-sqlite3'
+import {
+  attributePrimarySource,
+  type AttributionOptions,
+  type AttributionResult,
+  type AttributionSignal,
+} from './attribution.ts'
+import {
+  detectBlindspots,
+  type BlindspotAlert,
+  type BlindspotEvent,
+  type BlindspotOptions,
+} from './blindspot.ts'
+import {
+  evaluateBridging,
+  type BridgingEvaluation,
+  type BridgingPolicy,
+  type BridgingSignal,
+} from './bridging.ts'
+import { SourceReputationStore } from './reputation.ts'
+import { SourceSandboxStore } from './sandbox.ts'
+import { bootstrapIntelligenceSchema } from './sqlite-schema.ts'
+
+export * from './sqlite-schema.ts'
+export * from './attribution.ts'
+export * from './bridging.ts'
+export * from './blindspot.ts'
+export * from './reputation.ts'
+export * from './sandbox.ts'
+
+/**
+ * Unified Stream M3-A intelligence facade (L2 + L4 + L5).
+ *
+ * Bundles the SQLite-backed L5 store pair (`reputation`, `sandbox`) and exposes the pure
+ * L2/L4 engines (`attributePrimarySource`, `evaluateBridging`, `detectBlindspots`).
+ */
+export class IntelligenceMiddlewareStore {
+  db: Database.Database
+  reputation: SourceReputationStore
+  sandbox: SourceSandboxStore
+
+  constructor(db: Database.Database) {
+    this.db = db
+    bootstrapIntelligenceSchema(db)
+    this.reputation = new SourceReputationStore(db)
+    this.sandbox = new SourceSandboxStore(db)
+  }
+
+  attributePrimarySource<T extends AttributionSignal>(
+    signals: ReadonlyArray<T>,
+    opts?: AttributionOptions,
+  ): AttributionResult<T> {
+    return attributePrimarySource(signals, opts)
+  }
+
+  evaluateBridging(signals: ReadonlyArray<BridgingSignal>, policy?: BridgingPolicy): BridgingEvaluation {
+    return evaluateBridging(signals, policy)
+  }
+
+  detectBlindspots(events: ReadonlyArray<BlindspotEvent>, options: BlindspotOptions): BlindspotAlert[] {
+    return detectBlindspots(events, options)
+  }
+}
