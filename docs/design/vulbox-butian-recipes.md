@@ -37,6 +37,7 @@
    - `order_by: "time"` 自动映射为 `"latest"`，`"normal"` / `"bonus"` / `"bounty"` 映射为 `"normal"`。
    - `page_size` 无论调用方传什么，都钳位在 `10..50`（接口要求 `page_size >= 10`），默认 `20`。
    - `max_pages` 钳位在 `1..3`，默认 `1`，保持克制低频。
+   - 生产实测 `status=1` 且 `task_status=1` 的企业 SRC 为「暂停中」（页面上不可提交漏洞），`status=0` 且 `task_status=0` 才是真实开放；`task_shelf=0` 表示已下架，`src_cant_submit_vul=true` 表示不可提交。
 
 ### 1.3 参数（全部可选，`{}` 可直接跑）
 
@@ -44,7 +45,7 @@
 |---|---|---|---|
 | `halls` | 逗号分隔字符串或数组 | `projects,flash,src` | 取值集合 `projects` / `flash` / `src`；非法值在任何网络请求前报 `input-error` |
 | `search` | string | `""` | 关键词；透传项目/闪测接口的 `search`，并在本地按名称/摘要/技能/标签/ID 统一再过滤 |
-| `only_open` | boolean | `true` | `projects` 保留 `status === 0`；`flash` 过滤掉 `status === 3`；`src` 过滤掉 `src_cant_submit_vul === true` |
+| `only_open` | boolean | `true` | `projects` 保留 `status === 0`；`flash` 过滤掉 `status === 3`；`src` 要求 `status === 0 && task_status === 0 && task_shelf !== 0 && src_cant_submit_vul !== true`（`status`/`task_status`/`task_shelf` 缺失时按未提供处理，只校验存在的字段）；`status=1` 或 `task_status=1` 的「暂停中」企业 SRC 会被排除 |
 | `focus_only` | boolean | `false` | 仅保留 `focus_matched === true` 的项目 |
 | `min_max_bounty` | number | 无 | 仅保留 `max_bounty_cny >= min_max_bounty`；`max_bounty_cny` 为 `null` 的项目会被排除 |
 | `order_by` | `normal` / `time` / `bonus` / `bounty` | `time` | `bonus` 为 `bounty` 别名；项目大厅将 `bonus`/`bounty` 映射为 `order_by=bounty`（绝不发送 `bonus`）；企业 SRC 自动映射 `time→latest`、`normal`/`bonus`/`bounty`→`normal` |
@@ -70,7 +71,7 @@
 | `scope_summary` | string | 由 `task_desc`、`business_type`、`skills`/`task_skill`、`tags`、站点组成的一句话范围摘要（截断至 500 字） |
 | `url` / `link` | string | 规范详情/SRC 链接；无故缺失时回落到大厅锚点链接 |
 | `difficulty` | string \| null | 难度名（`difficult_name` / `difficulty_name`） |
-| `status_label` | `open` / `paused` / `ended` | 项目/闪测按状态值；企业 SRC `src_cant_submit_vul === true` 为 `paused`，过期或无截止判断为 `ended`/`open` |
+| `status_label` | string | 项目/闪测按状态值（`open` / `ended`）；企业 SRC：`src_cant_submit_vul === true` 为 `paused`，`status === 1` 或 `task_status === 1` 为 `暂停中`，`status === 2` 或 `task_status === 2` 为 `已结束`，`task_shelf === 0` 为 `已下架`，其余为 `进行中` |
 | `is_src` | boolean | 是否企业 SRC（`hall === "src"` 或 `task_is_src === 1`） |
 | `focus_matched` | boolean | 命中高优信号 |
 | `focus_reasons` | string[] | 具体命中理由，如 `命中关键词：开源`、`最高赏金≥￥10000` |
