@@ -36,10 +36,10 @@ export interface ExtractConverterDeps {
   stt: ExtractBranchRunner
   ocr: ExtractBranchRunner
   /** 网页正文：打 `article-extract` 行（成员即成本阶梯，产物 `text` 是 markdown-lite）。
-   *  返回 `null` = 没抓到正文。 */
+   *  返回 `null` = 没抓到正文；`hint` 给下一步提示（如改用 omni-use 抓动态/反爬页）。 */
   article: {
     available: () => boolean
-    fetch: (url: string, signal?: AbortSignal) => Promise<{ text?: string; ladder?: LadderTrace } | null>
+    fetch: (url: string, signal?: AbortSignal) => Promise<{ text?: string; hint?: string; ladder?: LadderTrace } | null>
     /** 正文里的每张配图过一遍 OCR，结果批注回图片原位，返回批注后的 markdown。
      *  **不是可选的**：接线漏了要在 typecheck 就炸，而不是活体上安静地少一半正文
      *  （图文混排的文章关键信息常在图里）。 */
@@ -92,7 +92,10 @@ export function makeExtractConverter(deps: ExtractConverterDeps): Converter {
       if (plan.branch === 'article') {
         const got = await ctx.stage('article:fetch', () => deps.article.fetch(plan.url, ctx.signal))
         const text = got?.text?.trim()
-        if (!text) return { ok: false, error: { code: 'empty_result', message: '抓到了页面，但没有可用正文' }, ladder: got?.ladder }
+        if (!text) {
+          const message = got?.hint ? `抓到了页面，但没有可用正文。${got.hint}` : '抓到了页面，但没有可用正文'
+          return { ok: false, error: { code: 'empty_result', message }, ladder: got?.ladder }
+        }
         // markdown 不是 plain：投影保留了 `![alt](url)` 图片标记（逐图 OCR 靠它定位回填），
         // firecrawl 降级档原生也产 markdown——两档同一种载体，消费方不用分辨是谁抓的。
         //

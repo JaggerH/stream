@@ -4,7 +4,7 @@
 //
 // 为什么单独一个文件而不是塞进 seed.test.ts：这三条断言里有一条是**隐私边界**
 //（静态页抽得出正文时，跑 JS、出境、烧额度的那一档一次都不许被调），它值得一个自己的名字。
-import { describe, it, expect, vi, afterEach } from 'vitest'
+import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest'
 import { ProviderIdentityTable } from './identities.ts'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -19,7 +19,12 @@ import type { SourceManifest } from '../manifest/types.ts'
 import { FirecrawlAdapter } from '../../packages/firecrawl/adapter.ts'
 import * as client from '../../packages/firecrawl/client.ts'
 
-afterEach(() => vi.restoreAllMocks())
+const ORIGINAL_FIRECRAWL_FLAG = process.env.STREAM_ENABLE_FIRECRAWL_FALLBACK
+afterEach(() => {
+  vi.restoreAllMocks()
+  if (ORIGINAL_FIRECRAWL_FLAG === undefined) delete process.env.STREAM_ENABLE_FIRECRAWL_FALLBACK
+  else process.env.STREAM_ENABLE_FIRECRAWL_FALLBACK = ORIGINAL_FIRECRAWL_FLAG
+})
 
 const PAGE: client.FirecrawlPage = { markdown: '# 跑完 JS 才有的正文', finalUrl: 'https://e.com/a', creditsUsed: 1 }
 
@@ -54,9 +59,18 @@ function ladder(defuddle: () => Promise<unknown[]>) {
 }
 
 describe('article-extract 行 —— 成员顺序即成本阶梯', () => {
-  it('裸 HTTP 的 Defuddle 在前，跑 JS 的 Firecrawl 在后', () => {
+  beforeEach(() => {
+    process.env.STREAM_ENABLE_FIRECRAWL_FALLBACK = '1'
+  })
+
+  it('付费 Firecrawl 降级档默认 OFF，显式 STREAM_ENABLE_FIRECRAWL_FALLBACK=1 才挂到最后', () => {
     const identity = SYSTEM_IDENTITIES.get('article-extract')!
     expect(identity.strategy).toBe('sequential')
+    delete process.env.STREAM_ENABLE_FIRECRAWL_FALLBACK
+    expect(identity.defaultMembers).toEqual([
+      { source: '@streamapp/builtin/article-defuddle', params: { url: '$input' } },
+    ])
+    process.env.STREAM_ENABLE_FIRECRAWL_FALLBACK = '1'
     expect(identity.defaultMembers).toEqual([
       { source: '@streamapp/builtin/article-defuddle', params: { url: '$input' } },
       { source: '@streamapp/firecrawl/article-firecrawl', params: { url: '$input' } },

@@ -7,6 +7,7 @@
 // `FetchUrlResult.text` 的注释写着「extracted plain text」，赋值 0 次，害我写出一条
 // 恒空的分支还配了绿测试。所以这里**从 html 现抽**，不信字段名。
 import { parseHTML } from 'linkedom'
+import { guardArticleText } from './boilerplate-guard.ts'
 import type { ArticleCache } from './extract.ts'
 
 /** 低于这个纯文本字符数就当「这一档没拿到正文」→ decline，把机会让给梯子上跑 JS 的降级档。
@@ -46,7 +47,7 @@ export function htmlToMarkdown(html: string): string {
     .join('\n')
 }
 
-/** 正文字符数——去掉图片标记后再数。降级判据用它，**不用 Defuddle 的 `wordCount`**：
+/** 正文字符数——去掉图片标记后再数。降级判据用它，**不用抽取器的 `wordCount`**：
  *  wordCount 按空格切词，中文正文整段没有空格，一篇几千字的中文文章可能只算出个位数的
  *  word——拿它当阈值会把所有中文页判成空壳、全部推去跑 JS 的降级档（烧额度 + 内容出境）。 */
 function proseLength(markdown: string): number {
@@ -54,7 +55,7 @@ function proseLength(markdown: string): number {
 }
 
 /** 页面元数据里的发布时间 → 裸 `YYYY-MM-DD`；认不出（不是带日的完整日期）→ undefined。
- *  Defuddle 已在抽三种来源（JSON-LD datePublished / article:published_time / <time datetime>），
+ *  extract.ts 已在抽三种来源（JSON-LD datePublished / article:published_time / <time datetime>），
  *  但输出形状不一（纯日期、带时间带时区、`+00:00` 拼接的猜测时区）——这里只认里面含
  *  `YYYY-MM-DD` 的，其余当没有：年份、年月这类残缺日期对「时间窗过滤」是误导，宁缺毋滥。 */
 function normalizePublishedDate(published: string | undefined): string | undefined {
@@ -67,8 +68,8 @@ function normalizePublishedDate(published: string | undefined): string | undefin
   return `${m[1]}-${m[2]}-${m[3]}`
 }
 
-/** 抓这个 URL 的正文 markdown-lite；`null` = 这一档没拿到正文（死链 / 不是文章 / Defuddle
- *  抽空 / 只剩导航页脚的空壳）——调用方（`article-defuddle` 成员）据此 decline。
+/** 抓这个 URL 的正文 markdown-lite；`null` = 这一档没拿到正文（死链 / 不是文章 / Readability
+ *  抽空 / 只剩导航页脚的空壳 / 广告拦截与反爬错误桩）——调用方（`article-defuddle` 成员）据此 decline。
  *
  *  降级判据在**这里**（成员内部），不在分支层：分支外面再判一次就是在梯子外面再搭一条梯子，
  *  走法进不了 `ladder` 账本。判据不能是 HTTP 状态——SPA 的典型症状恰恰是 200 + 空壳。
@@ -78,7 +79,9 @@ function normalizePublishedDate(published: string | undefined): string | undefin
 export async function fetchArticleText(url: string, articles: Pick<ArticleCache, 'extract'>): Promise<{ text: string; title?: string; published?: string } | null> {
   const article = await articles.extract(url)
   if (!article?.html) return null
-  const text = htmlToMarkdown(article.html)
+  const guarded = guardArticleText(htmlToMarkdown(article.html))
+  if (!guarded.ok) return null
+  const text = guarded.text
   if (proseLength(text) < MIN_ARTICLE_CHARS) return null
   const published = normalizePublishedDate(article.published)
   return { text, title: article.title, ...(published ? { published } : {}) }

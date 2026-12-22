@@ -12,7 +12,7 @@ import type { InvokeResult } from '../../providers/executor.ts'
 const fakeInvoker = (invoke: ArticleFetchInvoker['invoke']): ArticleFetchInvoker => ({ invoke })
 
 describe('makeArticleFetchDep', () => {
-  it('两档都干净 decline → text 缺失、不抛错（上层落成"没有可用正文"，这句话是真的）', async () => {
+  it('两档都干净 decline → text 缺失、不抛错，并带 omni-use 提示', async () => {
     const res: InvokeResult = {
       strategy: 'sequential', provider: 'article-extract', value: null, via: null,
       misses: [
@@ -24,12 +24,35 @@ describe('makeArticleFetchDep', () => {
     const fetch = makeArticleFetchDep(fakeInvoker(async () => res))
     const got = await fetch('https://example.com/a')
     expect(got.text).toBeUndefined()
+    expect(got.hint).toMatch(/omni-use/)
+  })
+
+  // 付费降级档即使显式打开，额度耗尽（HTTP 402）也不能炸成未处理的 402——落成和本地
+  // decline 一样的干净结果，并提示改用 omni-use 抓登录/动态页。
+  it('Firecrawl HTTP 402 额度耗尽 → 降级成干净 decline（不抛裸 402），并带 omni-use 提示', async () => {
+    const res: InvokeResult = {
+      strategy: 'sequential', provider: 'article-extract', value: null, via: null,
+      misses: [
+        { member: 'article-defuddle', reason: 'declined (no result)' },
+        {
+          member: 'article-firecrawl',
+          reason: '[firecrawl] HTTP 402 —— 限流或额度耗尽',
+          stack: 'Error: [firecrawl] HTTP 402 —— 限流或额度耗尽\n    at x',
+        },
+      ],
+      timings: [{ member: 'article-firecrawl', source: 'article-firecrawl', ms: 5, outcome: 'error' }],
+    }
+    const fetch = makeArticleFetchDep(fakeInvoker(async () => res))
+    const got = await fetch('https://example.com/a')
+    expect(got.text).toBeUndefined()
+    expect(got.hint).toMatch(/omni-use/)
+    expect(got.ladder.rungs.map((r) => r.member)).toContain('article-firecrawl')
   })
 
   // 修复前：`fetch` 直接把 `won?.text` 原样返回，不看 misses 有没有真失败——Firecrawl 429
   // 限流被和"两档都 decline"共用同一句"没有可用正文"。这条用例在修复前是红的：
   // fetch() 会 resolve({ text: undefined, ... }) 而不是 reject。
-  it('Firecrawl 抛 rate_limited（miss 带 stack）→ 抛出限流原因，不是"没有可用正文"', async () => {
+  it('Firecrawl 抛 rate_limited（429，miss 带 stack）→ 抛出限流原因，不是"没有可用正文"', async () => {
     const res: InvokeResult = {
       strategy: 'sequential', provider: 'article-extract', value: null, via: null,
       misses: [
@@ -45,6 +68,28 @@ describe('makeArticleFetchDep', () => {
     const fetch = makeArticleFetchDep(fakeInvoker(async () => res))
     await expect(fetch('https://example.com/a')).rejects.toThrow(/限流或额度耗尽/)
     await expect(fetch('https://example.com/a')).rejects.not.toThrow(/没有可用正文/)
+  })
+
+  it('默认排除付费 Firecrawl 成员；STREAM_ENABLE_FIRECRAWL_FALLBACK=1 才放行', async () => {
+    const calls: Array<{ ref: string; opts?: { excludeMembers?: string[] } }> = []
+    const fetch = makeArticleFetchDep({
+      invoke: async (ref, _input, opts) => {
+        calls.push({ ref, opts })
+        return {
+          strategy: 'sequential', provider: 'article-extract', value: null, via: null, misses: [], timings: [],
+        }
+      },
+    })
+    delete process.env.STREAM_ENABLE_FIRECRAWL_FALLBACK
+    await fetch('https://example.com/a')
+    expect(calls[0].opts?.excludeMembers).toEqual(['@streamapp/firecrawl/article-firecrawl'])
+    process.env.STREAM_ENABLE_FIRECRAWL_FALLBACK = '1'
+    try {
+      await fetch('https://example.com/a')
+      expect(calls[1].opts).toBeUndefined()
+    } finally {
+      delete process.env.STREAM_ENABLE_FIRECRAWL_FALLBACK
+    }
   })
 
   it('取到正文 → 返回 text（不能回归）', async () => {
