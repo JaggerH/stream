@@ -19,6 +19,7 @@ import type { StoredItem } from '../item-store.ts'
 import { slimContentSearchResults, CONTENT_SEARCH_MAX_ITEMS } from './content-search-slim.ts'
 import { cdpToolSpec, type CdpParamSpec } from '../../shared/browser-relay/tool-specs.ts'
 import { ACTION_RUN_DOMAIN, projectActionRun } from './action-run.ts'
+import { middlewareToolEntries } from './middleware-tools.ts'
 
 /** 五个 `graph_*` 工具真正调的那一面（`ExploreManager.get()` 拿回来的活会话）。 */
 type ExploreLive = NonNullable<ReturnType<import('../intervention/explore-manager.ts').ExploreManager['get']>>
@@ -54,6 +55,10 @@ const cdpSchema = (name: 'cdp_look' | 'cdp_shot' | 'cdp_act' | 'cdp_pages'): Rec
  * 「两面选择不同」这回事，条目要么在、要么不在。
  */
 export interface McpExtras {
+  /** L3 dual-engine structured store (`ctx.knowledge`): when present, exposes the Stream M2
+   *  middleware tool primitives (`stream_source_import` / `stream_schema_register` /
+   *  `stream_query_records` / `stream_query_graph`). */
+  knowledge?: import('../knowledge/index.ts').KnowledgeMiddlewareStore
   /**
    * 能力包（`stream.capability` 槽位）此刻注册了哪些工具——**必须是 thunk，不许是数组**。
    *
@@ -1725,6 +1730,10 @@ export function toolCatalog(service: StreamServiceLike, extras: McpExtras): Tool
           types: types ? (types as string).split(',') : undefined,
         }),
     })
+  }
+
+  if (extras.knowledge) {
+    entries.push(...middlewareToolEntries(extras.knowledge))
   }
 
   return entries

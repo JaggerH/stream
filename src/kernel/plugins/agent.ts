@@ -179,13 +179,13 @@ export interface AgentConfig {
  * 所以这个数字有两道闸门：装配期的自检（对不上直接 throw，见 `apply` 里那段）+ `agent.test.ts`
  * 里钉住它的断言。往表里加一格 → 两处都得改，任一处没改都是当场红。
  */
-export const MCP_EXTRAS_DEP_COUNT = 53
+export const MCP_EXTRAS_DEP_COUNT = 54
 
 export const agentPlugin = {
   name: 'agent',
   inject: [
     'settings', 'stores', 'credentials', 'provider', 'llm', 'sources',
-    'harvest', 'search', 'conversions', 'netdisk', 'streamEvents',
+    'harvest', 'search', 'conversions', 'netdisk', 'streamEvents', 'knowledge',
   ],
   apply(ctx: Context, config: AgentConfig): void {
     const { dataDir, log, service } = config
@@ -671,6 +671,8 @@ export const agentPlugin = {
     }
 
     const mcpExtrasDeps = {
+      // L3 双引擎结构化存储（ctx.knowledge）：Stream M2 四个 middleware 原语
+      knowledge: ctx.knowledge,
   // 本实例的合并身份表（ctx.sources.identities）：capability_status 读声明成员那一半。
   identities: ctx.sources.identities,
       // ctx.harvest（采集运输面）：cdp_* 的三档地址 + harvest_capability

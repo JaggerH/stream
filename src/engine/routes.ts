@@ -62,6 +62,7 @@ import { mountPluginGateway } from '../http/plugin-gateway.ts'
 import { mountTaskRoutes } from '../http/task-routes.ts'
 import { mountInterventionRoutes } from '../http/intervention-routes.ts'
 import { mountSourceHealthRoutes } from '../http/source-health-routes.ts'
+import { mountMiddlewareRoutes } from '../http/middleware-routes.ts'
 import { SourceHealthIndex } from '../intervention/source-health-view.ts'
 import { draftPath, readDraft } from '../intervention/explore-graph.ts'
 import { AGENT_ROW_ID, readAgentConfig } from '../intervention/agent-config.ts'
@@ -385,6 +386,8 @@ export async function routes(io: RouteIo): Promise<Hono> {
   // 改一处漏一处就是「详情页有、推送没有」的那种分叉。只取该 stream 的第一个成员——
   // research present 一个 stream 只绑一个 research-runs 源。
   mountResearchRoutes(app, { dirForStream: researchArtifactsDirFor(stream) })
+  // Stream M2 Wave 2：L1 importers + L3 dual-engine structured store over `/api/v1/*`.
+  mountMiddlewareRoutes(app, { knowledge: kernel.knowledge })
   // 「我自己写的 recipe 放哪 / 它装载了吗」。`mounted` 是**独立的那一端**——问活着的 registry，
   // 不是让这条路由自己再解析一遍盘上的文件（那样只能证明"我又读了一次"）。
   mountLocalRecipeRoutes(app, {

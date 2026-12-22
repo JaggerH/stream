@@ -15,6 +15,7 @@ import { adaptersPlugin } from './adapters.ts'
 import { providerPlugin } from './provider.ts'
 import { llmPlugin } from './llm.ts'
 import { storagePlugin } from './storage.ts'
+import { knowledgePlugin } from './knowledge.ts'
 import { eventsPlugin } from './events.ts'
 import { netdiskPlugin } from './netdisk.ts'
 import { searchFanoutPlugin } from './search-fanout.ts'
@@ -77,6 +78,7 @@ async function mountUpstream() {
       refMeta: () => ({}),
     }),
   })
+  await kernel.plugin(knowledgePlugin, { dbPath: ':memory:' })
   await kernel.plugin(eventsPlugin, { path: join(dataDir, 'events.json') })
   await kernel.plugin(adaptersPlugin, {
       deviceFetch: new DeviceFetch(), dataDir, log: () => {}, runtimeConfigFor: () => ({}) })
@@ -139,7 +141,7 @@ describe('agentPlugin', () => {
    * （下面第二个断言会红）；改了常量而没改这里，这一行会红。两边都得动，谁也漏不掉。
    */
   it('mcpExtras 的转发表格数与 MCP_EXTRAS_DEP_COUNT 一致，且装配期自检通过', async () => {
-    expect(MCP_EXTRAS_DEP_COUNT).toBe(53)
+    expect(MCP_EXTRAS_DEP_COUNT).toBe(54)
     const { kernel, dataDir } = await mountUpstream()
     // 装配没抛 = 表里的实际格数与登记的数字对得上（自检在 agent.ts 的 apply 里）。
     await expect(mountAgent(kernel, dataDir)).resolves.toBeUndefined()
@@ -164,6 +166,7 @@ describe('agentPlugin', () => {
     expect(e.intents).toBeDefined() // 本域
     expect(typeof e.webSearch).toBe('function') // 本域
     expect(e.searchAgent).toBeDefined() // 本域
+    expect(e.knowledge).toBeDefined() // ctx.knowledge
     expect(typeof e.cdpLook).toBe('function') // ctx.harvest
     await quiesceKernel(kernel)
   })

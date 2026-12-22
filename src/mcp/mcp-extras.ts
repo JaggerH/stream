@@ -130,6 +130,8 @@ export type McpExtrasDeps = Pick<AgentDomain, 'searchAgent' | 'webSearch' | 'int
   & Pick<NetdiskDomain, 'netdisk' | 'netdiskRoutes'>
   // 搜索扇出住内核的 search 域（`ctx.search`）——content_search / price_search / video_search 三个工具骑它。
   & Pick<SearchFanoutService, 'contentSearch' | 'priceSearch' | 'videoSearch'>
+  // L3 双引擎结构化存储住内核的 knowledge 域（`ctx.knowledge`）——Stream M2 四个 middleware 原语骑它。
+  & { knowledge?: import('../knowledge/index.ts').KnowledgeMiddlewareStore }
 
 /**
  * `run_action_recipe` 那一格。判断逻辑只有一份（`prepareActionRecipe`）；有 run 库就套异步壳
@@ -277,6 +279,7 @@ export function buildMcpExtras(boot: McpExtrasDeps): McpExtras {
   }
 
   const base = {
+    ...(boot.knowledge ? { knowledge: boot.knowledge } : {}),
     contentSearch: (q: string) => boot.contentSearch(q).then(feedSnapshot),
     // stream_read 现拉回来的条目同样不落库、同样要被 extract 指到——同一份快照，同一个咽喉。
     rememberItems: (items: unknown[]) => { feedSnapshot(items as { id?: unknown }[]) },
