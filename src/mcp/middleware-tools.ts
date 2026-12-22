@@ -21,6 +21,19 @@ import {
   type ImportFormat,
   type ImportSubstackFeedOptions,
 } from '../middleware/index.ts'
+import {
+  FEEDBACK_ACTIONS,
+  SANDBOX_STAGES,
+  type FeedbackAction,
+  type SandboxStage,
+  type SourceStatus,
+} from '../intelligence/index.ts'
+import {
+  WEBHOOK_DELIVERY_STATUSES,
+  normalizeWebhookFilter,
+  type WebhookDeliveryStatus,
+  type WebhookFilter,
+} from '../webhooks/index.ts'
 
 // Conservative non-read-only annotations: three of the four tools can mutate persisted
 // state depending on `action`, and keeping the group uniform avoids promising
@@ -253,6 +266,33 @@ function recordListFrom(args: JsonObject): Array<JsonObject> {
   if (isPlainObject(record)) return [record]
   if (record !== undefined) throw new Error('record must be a JSON object')
   throw new Error('records is required for a write action')
+}
+
+function webhookFilterFrom(raw: unknown): WebhookFilter | undefined {
+  if (raw === undefined) return undefined
+  if (!isPlainObject(raw)) throw new Error('filter must be a JSON object')
+  const out: Record<string, unknown> = {}
+  const aliases: Array<[string, string]> = [
+    ['schemaId', 'schemaId'],
+    ['schema_id', 'schemaId'],
+    ['sourceIds', 'sourceIds'],
+    ['source_ids', 'sourceIds'],
+    ['namespace', 'namespace'],
+    ['campTags', 'campTags'],
+    ['camp_tags', 'campTags'],
+    ['eventTypes', 'eventTypes'],
+    ['event_types', 'eventTypes'],
+    ['minBridgingMultiplier', 'minBridgingMultiplier'],
+    ['min_bridging_multiplier', 'minBridgingMultiplier'],
+    ['blindspotOnly', 'blindspotOnly'],
+    ['blindspot_only', 'blindspotOnly'],
+  ]
+  for (const [from, to] of aliases) {
+    if (Object.prototype.hasOwnProperty.call(raw, from) && raw[from] !== undefined) {
+      out[to] = raw[from]
+    }
+  }
+  return normalizeWebhookFilter(out)
 }
 
 export function middlewareToolEntries(knowledge: KnowledgeMiddlewareStore): ToolEntry[] {
@@ -519,6 +559,217 @@ export function middlewareToolEntries(knowledge: KnowledgeMiddlewareStore): Tool
         }
 
         throw new Error(`Unsupported action: ${action}`)
+      },
+    },
+    {
+      name: 'stream_webhook_subscribe',
+      annotations: WRITE,
+      description:
+        'Manage one-way signed webhook subscriptions (`stream.webhook.delivery.v1`, HMAC-SHA256). `action:"create"` registers `{ name, webhook_url, filter? }` and returns the one-time raw `signingSecret` (later reads are masked); `action:"list"` lists subscriptions with masked secrets; `action:"update"` patches `{ id, name?, webhook_url?, enabled?, filter? }`; `action:"delete"` removes a subscription; `action:"deliveries"` returns recent delivery audit rows (`status`, `limit`).',
+      schema: {
+        action: z.enum(['create', 'list', 'update', 'delete', 'deliveries']).optional(),
+        id: z.string().optional(),
+        subscription_id: z.string().optional(),
+        subscriptionId: z.string().optional(),
+        name: z.string().optional(),
+        webhook_url: z.string().optional(),
+        webhookUrl: z.string().optional(),
+        signing_secret: z.string().optional(),
+        signingSecret: z.string().optional(),
+        enabled: z.boolean().optional(),
+        filter: z.record(z.string(), z.unknown()).optional(),
+        status: z.enum(WEBHOOK_DELIVERY_STATUSES).optional(),
+        limit: z.number().optional(),
+      },
+      run: (args) => {
+        const a = args as JsonObject
+        const action = pickString(a, 'action') ?? 'list'
+        const { store, dispatcher } = knowledge.webhooks
+        if (action === 'list') return store.listSubscriptions()
+        if (action === 'deliveries') {
+          const id = pickString(a, 'id', 'subscriptionId', 'subscription_id')
+          const status = pickString(a, 'status')
+          if (status && !(WEBHOOK_DELIVERY_STATUSES as readonly string[]).includes(status)) {
+            throw new Error(`status must be one of ${WEBHOOK_DELIVERY_STATUSES.join(', ')}`)
+          }
+          const limit = pickNumber(a, 'limit')
+          if (limit !== undefined) {
+            if (!Number.isInteger(limit) || limit <= 0) throw new Error('limit must be a positive integer')
+          }
+          const opts = {
+            ...(status ? { status: status as WebhookDeliveryStatus } : {}),
+            ...(limit !== undefined ? { limit } : {}),
+          }
+          return id ? dispatcher.listDeliveries(id, opts) : dispatcher.listDeliveries(opts)
+        }
+        if (action === 'create') {
+          const name = pickString(a, 'name')
+          if (!name) throw new Error('name is required to create a subscription')
+          const webhookUrl = pickString(a, 'webhookUrl', 'webhook_url')
+          if (!webhookUrl) throw new Error('webhook_url (or webhookUrl) is required to create a subscription')
+          const signingSecret = pickString(a, 'signingSecret', 'signing_secret')
+          const enabled = pickBoolean(a, 'enabled')
+          const filter = webhookFilterFrom(pick(a, 'filter'))
+          const created = store.createSubscription({
+            name,
+            webhookUrl,
+            ...(signingSecret ? { signingSecret } : {}),
+            ...(enabled !== undefined ? { enabled } : {}),
+            ...(filter ? { filter } : {}),
+          })
+          const masked = store.getSubscription(created.id) ?? {
+            ...created,
+            signingSecret: 'whsec_****',
+          }
+          return {
+            action: 'create',
+            ...masked,
+            signingSecret: created.signingSecret,
+            subscription: masked,
+          }
+        }
+        const id = pickString(a, 'id', 'subscriptionId', 'subscription_id')
+        if (!id) throw new Error(`id is required for action "${action}"`)
+        if (action === 'update') {
+          if (!store.getSubscription(id)) throw new Error(`Subscription not found: ${id}`)
+          const name = pickString(a, 'name')
+          const webhookUrl = pickString(a, 'webhookUrl', 'webhook_url')
+          const signingSecret = pickString(a, 'signingSecret', 'signing_secret')
+          const enabled = pickBoolean(a, 'enabled')
+          const filter = webhookFilterFrom(pick(a, 'filter'))
+          const updated = store.updateSubscription(id, {
+            ...(name ? { name } : {}),
+            ...(webhookUrl ? { webhookUrl } : {}),
+            ...(signingSecret ? { signingSecret } : {}),
+            ...(enabled !== undefined ? { enabled } : {}),
+            ...(filter ? { filter } : {}),
+          })
+          if (!updated) throw new Error(`Subscription not found: ${id}`)
+          return updated
+        }
+        if (action === 'delete') {
+          if (!store.getSubscription(id)) throw new Error(`Subscription not found: ${id}`)
+          store.deleteSubscription(id)
+          return { id, deleted: true }
+        }
+        throw new Error(`Unsupported action: ${action}`)
+      },
+    },
+    {
+      name: 'stream_feedback',
+      annotations: WRITE,
+      description:
+        'Record anonymized quality feedback for a source into the L5 Beta(α, β) reputation store (`engage | save | cite | quick_skip | false_positive`). Only `{ source_id, signal_id?, action, recorded_at? }` is persisted — no user/account/device PII. Returns the updated source health including `mean`, `status`, `currentPollMinutes`, `alpha` and `beta`.',
+      schema: {
+        source_id: z.string().optional(),
+        sourceId: z.string().optional(),
+        signal_id: z.string().optional(),
+        signalId: z.string().optional(),
+        action: z.enum(FEEDBACK_ACTIONS),
+        recorded_at: z.string().optional(),
+        recordedAt: z.string().optional(),
+      },
+      run: (args) => {
+        const a = args as JsonObject
+        const sourceId = pickString(a, 'sourceId', 'source_id')
+        if (!sourceId) throw new Error('source_id (or sourceId) is required')
+        const signalId = pickString(a, 'signalId', 'signal_id')
+        const action = pickString(a, 'action')
+        if (!action || !(FEEDBACK_ACTIONS as readonly string[]).includes(action)) {
+          throw new Error(`action must be one of ${FEEDBACK_ACTIONS.join(', ')}`)
+        }
+        const recordedAt = pickString(a, 'recordedAt', 'recorded_at')
+        if (recordedAt && !Number.isFinite(Date.parse(recordedAt))) {
+          throw new Error('recordedAt must be an ISO timestamp')
+        }
+        return knowledge.intelligence.reputation.recordFeedback({
+          sourceId,
+          ...(signalId ? { signalId } : {}),
+          action: action as FeedbackAction,
+          ...(recordedAt ? { recordedAt } : {}),
+        })
+      },
+    },
+    {
+      name: 'stream_source_health',
+      annotations: WRITE,
+      description:
+        'Inspect L5 source health: Beta(α, β) reputation, adaptive polling cadence (`currentPollMinutes`), metabolism report (top performers / throttled / quarantined / prune candidates) and 7–14 day sandbox candidates. Optionally pass `sandboxAction:"propose"` with `url` (and `observationDays` 7–14) or `sandboxAction:"evaluate"` with `nowIso` to advance the sandbox lifecycle.',
+      schema: {
+        source_id: z.string().optional(),
+        sourceId: z.string().optional(),
+        status: z.enum(['active', 'throttled', 'quarantined']).optional(),
+        stage: z.enum(SANDBOX_STAGES).optional(),
+        top_n: z.number().optional(),
+        topN: z.number().optional(),
+        now_iso: z.string().optional(),
+        nowIso: z.string().optional(),
+        sandbox_action: z.enum(['propose', 'evaluate']).optional(),
+        sandboxAction: z.enum(['propose', 'evaluate']).optional(),
+        url: z.string().optional(),
+        discovered_from: z.string().optional(),
+        discoveredFrom: z.string().optional(),
+        observation_days: z.number().optional(),
+        observationDays: z.number().optional(),
+      },
+      run: (args) => {
+        const a = args as JsonObject
+        const intelligence = knowledge.intelligence
+        const sourceId = pickString(a, 'sourceId', 'source_id')
+        const status = pickString(a, 'status')
+        if (status && !['active', 'throttled', 'quarantined'].includes(status)) {
+          throw new Error('status must be one of active, throttled, quarantined')
+        }
+        const stage = pickString(a, 'stage')
+        if (stage && !(SANDBOX_STAGES as readonly string[]).includes(stage)) {
+          throw new Error(`stage must be one of ${SANDBOX_STAGES.join(', ')}`)
+        }
+        const nowIso = pickString(a, 'nowIso', 'now_iso')
+        if (nowIso && !Number.isFinite(Date.parse(nowIso))) {
+          throw new Error('nowIso must be an ISO timestamp')
+        }
+        const topN = pickNumber(a, 'topN', 'top_n')
+        if (topN !== undefined && (!Number.isFinite(topN) || topN <= 0)) {
+          throw new Error('topN must be a positive number')
+        }
+        const sandboxAction = pickString(a, 'sandboxAction', 'sandbox_action')
+        if (sandboxAction !== undefined && sandboxAction !== 'propose' && sandboxAction !== 'evaluate') {
+          throw new Error('sandboxAction must be "propose" or "evaluate"')
+        }
+        let candidate: unknown
+        let evaluation: unknown
+        if (sandboxAction === 'propose') {
+          const url = pickString(a, 'url')
+          if (!url) throw new Error('url is required when sandboxAction is "propose"')
+          const discoveredFrom = pickString(a, 'discoveredFrom', 'discovered_from')
+          const observationDays = pickNumber(a, 'observationDays', 'observation_days')
+          candidate = intelligence.sandbox.proposeCandidate({
+            url,
+            ...(discoveredFrom ? { discoveredFrom } : {}),
+            ...(observationDays !== undefined ? { observationDays } : {}),
+          }, nowIso)
+        } else if (sandboxAction === 'evaluate') {
+          evaluation = intelligence.sandbox.evaluateCandidates(nowIso ?? new Date().toISOString())
+        }
+        const sources = sourceId
+          ? (() => {
+              const health = intelligence.reputation.getSourceHealth(sourceId)
+              return health && (!status || health.status === status) ? [health] : []
+            })()
+          : intelligence.reputation.listSourceHealth(status ? { status: status as SourceStatus } : {})
+        const metabolism = intelligence.reputation.generateMetabolismReport({
+          ...(topN !== undefined ? { topN } : {}),
+          ...(nowIso ? { nowIso } : {}),
+        })
+        const sandbox = intelligence.sandbox.listCandidates(stage ? { stage: stage as SandboxStage } : {})
+        return {
+          sources,
+          ...(sourceId ? { source: sources[0] ?? null } : {}),
+          metabolism,
+          sandbox,
+          ...(candidate !== undefined ? { candidate } : {}),
+          ...(evaluation !== undefined ? { evaluation } : {}),
+        }
       },
     },
   ]

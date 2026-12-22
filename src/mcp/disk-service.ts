@@ -220,10 +220,39 @@ function guardKnowledge(
     registerSchema: deny('stream_schema_register'),
     writeRecords: deny('stream_query_records'),
   })
+  // L5 intelligence: reads (source health, metabolism report, sandbox candidates) stay live;
+  // feedback writes and sandbox mutations reject in disk mode.
+  const reputation = Object.assign(Object.create(knowledge.intelligence.reputation) as object, {
+    recordFeedback: deny('stream_feedback'),
+  })
+  const sandbox = Object.assign(Object.create(knowledge.intelligence.sandbox) as object, {
+    proposeCandidate: deny('stream_source_health'),
+    recordCandidateObservation: deny('stream_source_health'),
+    evaluateCandidates: deny('stream_source_health'),
+  })
+  const intelligence = Object.assign(Object.create(knowledge.intelligence) as object, {
+    reputation,
+    sandbox,
+  })
+  // M3-B webhooks: list/deliveries audit reads stay live; subscription mutations and dispatch reject.
+  const webhookStore = Object.assign(Object.create(knowledge.webhooks.store) as object, {
+    createSubscription: deny('stream_webhook_subscribe'),
+    updateSubscription: deny('stream_webhook_subscribe'),
+    deleteSubscription: deny('stream_webhook_subscribe'),
+  })
+  const webhookDispatcher = Object.assign(Object.create(knowledge.webhooks.dispatcher) as object, {
+    dispatchEvent: asyncGuard('stream_webhook_subscribe'),
+  })
+  const webhooks = Object.assign(Object.create(knowledge.webhooks) as object, {
+    store: webhookStore,
+    dispatcher: webhookDispatcher,
+  })
   return Object.assign(Object.create(knowledge) as object, {
     ingestToSchemaOrGraph: deny('stream_query_graph'),
     beliefs,
     schemas,
+    intelligence,
+    webhooks,
   }) as unknown as import('../knowledge/index.ts').KnowledgeMiddlewareStore
 }
 

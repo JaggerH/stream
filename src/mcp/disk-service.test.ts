@@ -1,3 +1,4 @@
+import Database from 'better-sqlite3'
 import { describe, it, expect, beforeEach } from 'vitest'
 import { mkdtempSync, rmSync, existsSync, readdirSync, statSync } from 'fs'
 import { tmpdir } from 'os'
@@ -12,6 +13,7 @@ import { UserStore } from '../store/user-store.ts'
 import { SourceHealthStore } from '../source-health-store.ts'
 import { ProviderStatsStore } from '../providers/stats-store.ts'
 import { DiscoveredChannels } from '../search/discovered.ts'
+import { KnowledgeMiddlewareStore } from '../knowledge/index.ts'
 import type { Adapter } from '../adapters/types.ts'
 import type { SourceManifest } from '../manifest/types.ts'
 import type { Stream } from '../streams/types.ts'
@@ -372,5 +374,42 @@ describe('buildDiskService', () => {
       const out = guarded(withCapabilityTools({ ...noTier, extract: async () => ({}) } as McpExtras, () => []))
       await expect(out.extract!({} as never)).rejects.toThrow(NeedsBackendError)
     })
+  })
+
+  it('guards mutating knowledge/intelligence/webhook operations in disk mode, reads stay live', async () => {
+    const db = new Database(':memory:')
+    const knowledge = new KnowledgeMiddlewareStore(db)
+    knowledge.intelligence.reputation.recordFeedback({ sourceId: 's1', action: 'engage' })
+    knowledge.webhooks.store.createSubscription({
+      name: 'disk hook',
+      webhookUrl: 'https://hooks.example.com/disk',
+    })
+    try {
+      const disk = buildDiskService({
+        service,
+        scheduler,
+        mcpExtras: { ...noTier, knowledge },
+        providerStats,
+        discoveredChannels,
+      })
+      const k = disk.extras.knowledge!
+      expect(() => k.intelligence.reputation.recordFeedback({ sourceId: 's1', action: 'cite' })).toThrow(NeedsBackendError)
+      expect(() => k.intelligence.sandbox.proposeCandidate({ url: 'https://news.example.com/feed' })).toThrow(NeedsBackendError)
+      expect(() => k.webhooks.store.createSubscription({
+        name: 'blocked',
+        webhookUrl: 'https://hooks.example.com/blocked',
+      })).toThrow(NeedsBackendError)
+      await expect(k.webhooks.dispatcher.dispatchEvent({ eventType: 'signals.batch', items: [] }))
+        .rejects.toThrow(NeedsBackendError)
+
+      // Reads remain live from the opened knowledge.db.
+      expect(k.intelligence.reputation.listSourceHealth()).toHaveLength(1)
+      expect(k.intelligence.reputation.generateMetabolismReport().totalSources).toBe(1)
+      expect(k.intelligence.sandbox.listCandidates()).toEqual([])
+      expect(k.webhooks.store.listSubscriptions()).toHaveLength(1)
+      expect(k.webhooks.dispatcher.listDeliveries()).toEqual([])
+    } finally {
+      db.close()
+    }
   })
 })
