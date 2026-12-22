@@ -2,24 +2,98 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-**Let your AI find the way once. Stream writes the route down — then replays it on a schedule, with
-no tokens spent, inside desktop apps too, and calls the AI back only when it breaks.**
+**Stream — Headless Data & Knowledge Middleware for AI Agents (L1–L5).**
 
-Today's agents can drive a browser and a computer for you, but doing the same thing a second time
-is no cheaper and no more reliable than the first. Stream freezes the route an agent got working
-into a **recipe** — executable data, not a prompt — and a local scheduler replays it in **your own
-logged-in Chrome** and in **desktop clients**, with no model in the loop.
+> *Horizon sends you daily briefings. WorldMonitor gives you a geopolitical wallboard. TrendRadar pushes
+> hot-list alerts. Stream drops all human-facing timelines, tabs, and dashboards — it is a headless
+> ingestion, cleaning, and structured knowledge middleware built strictly for AI agents.*
 
-Underneath, it is a self-hostable **information-flow layer**: many sources — RSSHub routes plus
-native adapters (Xiaohongshu, Bilibili, Douyin, podcasts, netdisks, …) — flow into one inbox,
-served to a web UI and to AI agents (MCP) from a single process. All data stays on your machine.
+Stream ingests public feeds and login-gated sources, cleans and traces them, and persists structured
+knowledge for downstream agents to query over MCP or HTTP. Harvest routes are frozen into executable
+**recipes** — data, not prompts — and replayed on schedule with no model in the loop, while the AI is
+called back only when a route breaks.
+
+## The three-repo ecosystem
+
+| Layer | Project | Role |
+|---|---|---|
+| Device execution (L0) | **`omni-use`** | Native browser / desktop / Android / iOS execution hands — zero recipes, zero data |
+| Data middleware (L1–L5) | **`Stream`** (this repo) | Headless ingestion, L0–L3 cleaning & provenance funnel, Graphiti bi-temporal graph + custom JSON Schema storage, L4 anti-bubble / blindspot tagging, L5 Bayesian source reputation & sandbox expansion, and an MCP / HTTP CaaS API |
+| Consumer agents (L6) | **`StreamLine`**, **Orca vertical Bots**, external agents | Personal agents and vertical bots that subscribe to and query Stream |
+
+```mermaid
+flowchart LR
+    OU["omni-use\nBrowser / Desktop / Android / iOS"] -->|login-gated capture| L1
+    subgraph Stream["Stream · Headless Data Middleware (L1–L5)"]
+        L1["L1 Ingestion\nPublic compatibility + omni-use recipes"] --> L2["L2 Cleaning & Provenance\nL0 filter → 72h clustering → first-source tracing"] --> L3["L3 Dual Storage\nBi-temporal graph + custom Schema"] --> L4["L4 Perspective\nCamp tags · bridges · blindspots"] --> L5["L5 Evolution\nBeta(α,β) reputation · sandbox"] --> API["MCP Server + HTTP CaaS API"]
+    end
+    API --> APP["StreamLine · Orca Bots · External Agents"]
+    APP -.->|feedback| L5
+```
+
+Full design, including the L1–L5 contracts and migration roadmap:
+**[docs/design/stream-data-middleware.md](docs/design/stream-data-middleware.md)**.
+
+## Why Stream is different
+
+| Aspect | **Stream** | **Horizon** | **WorldMonitor** | **TrendRadar** | **RSSHub / FreshRSS** | **Graphiti** |
+|---|---|---|---|---|---|---|
+| **First-class user** | **AI agents** (shared multi-bot / multi-tenant middleware) | Human reader (daily briefing) | Human analyst (3D wallboard) | Human operator (hot-list alerts) | Human RSS reader | Developers' memory SDK |
+| **Surface** | **Headless** — MCP + HTTP CaaS API, zero consumer UI | Static Markdown / Pages / email | Tauri + WebGL globe + Redis | Web + chat-bot pushes | XML / Web UI | SDK only |
+| **Login-gated / dynamic sites** | **Yes** — `omni-use` recipes replay zero-token on a schedule | Public sources + paid scraping (Apify) | Public RSS / OSINT APIs | Public hot-list APIs | Fragile cookie routes | None |
+| **Storage model** | **Dual engine**: Graphiti-style bi-temporal graph **+** user-defined Schema tables | Stateless daily files | Redis cache + fixed geo/macro fields | Snapshot tables | Flat article list | Bi-temporal graph (no ingestion) |
+| **Cleaning & provenance (L2)** | L0 deterministic filter + 72h cross-day event clustering + first-source tracing / echo folding | Per-day URL/topic dedupe + LLM scoring | Tier 1–4 tags + geo clustering | Keyword matching | None | Entity merges only |
+| **Anti-bubble (L4)** | Cross-camp bridge score + blindspot radar | None (per-user rubric) | Official-media / propaganda tags | None | None | None |
+| **Source evolution (L5)** | `Beta(α,β)` reputation + adaptive polling + 7–14 day sandbox expansion | Manual `config.json` | Manual community PRs | Manually maintained platforms | Manual subscriptions | None |
+| **License posture** | Business-friendly clean-room interop (no AGPL/GPL source) | MIT | **AGPL-3.0** (clean-room interop only) | **GPL-3.0** (clean-room interop only) | MIT / AGPL | Apache-2.0 |
+
+Stream reuses Horizon's source config format (MIT) directly, and interoperates with WorldMonitor's
+public OSINT feeds and TrendRadar's public hot-list coverage through **clean-room protocol
+compatibility only** — no source code from AGPL-3.0 or GPL-3.0 projects is copied.
+
+## Source compatibility
+
+Every source enters Stream through the L1 `RawSignal` contract, so L2–L5 and storage stay
+source-agnostic.
+
+| Ecosystem / source type | How it connects | Typical sources | Execution path |
+|---|---|---|---|
+| **Horizon** | `stream import horizon <config.json>` | `rss`, `github` (releases / user_events), `hackernews`, `reddit`, `telegram`, `twitter` and profile rules | Native HTTP / RSS connectors |
+| **WorldMonitor public feeds** (clean-room) | `stream import opml` + built-in public OSINT/macro adapters | Tier 1–4 wire RSS, GDELT, USGS, FRED / central-bank open data, CoinGecko, CelesTrak / ADS-B | Native HTTP / JSON / RSS connectors |
+| **Substack / podcasts / columns** | Subscribe `<domain>/feed` + podcast transcription gate | Substack newsletters, Apple/Spotify public podcast RSS | Native RSS + transcription |
+| **RSSHub / standard OPML** | Mount RSSHub routes or import any `.opml` | Thousands of community routes, blogs, journals | Native HTTP / RSS connectors |
+| **Public hot-lists** (TrendRadar-style clean-room) | Public hot-list connector templates | WallstreetCN, Cailianpress, Zhihu, Bilibili, Weibo public rankings (strong L0/L2 denoising) | Native HTTP connector |
+| **Login-gated / dynamic / private sites** | **Harvest Recipes** | Xiaohongshu, Douyin, WeChat Official Accounts, Xueqiu, Xianyu, Vulbox, enterprise portals | **`omni-use` native execution** (AI explores once → zero-token scheduled replay) |
+
+## Dual storage engine (L3)
+
+- **Mode A (default) — Graphiti-style bi-temporal knowledge graph.** Separates valid time
+  (`valid_from` / `valid_to`) from recorded time (`recorded_at` / `last_verified_at`), keeps a
+  `superseded_by` contradiction chain instead of silently deleting facts, and applies three decay
+  half-lives (`ephemeral` 3d, `tactical` 60d, `structural` 365d) with `0.25` / `0.10` activation
+  thresholds.
+- **Mode B (on-demand) — user-defined JSON Schema tables.** Register a schema (primary key, dedupe
+  key, field types, `upsert | append | versioned` policy) and Stream validates and writes matching
+  records. Suited to vertical workflows such as bug-bounty project diffs, macro / filing signals,
+  and e-commerce price snapshots. Every schema automatically gets filtered queries, incremental
+  diffs (`since`), and MCP tools.
+
+## Architecture evolution
+
+Stream is transitioning from a self-hosted information-flow app toward a **pure headless middleware**.
+The legacy Web timeline UI, multi-tab reader, and built-in Chrome extension relay are in
+**maintenance / deprecation** and will be retired; browser and dynamic-page capture moves to
+`omni-use`, while human-facing interaction and approvals live in `StreamLine` / Orca. Until that
+migration lands, the existing runtime, API, and setup below still describe what ships today. See
+**[docs/design/stream-data-middleware.md](docs/design/stream-data-middleware.md)** for the target
+architecture and milestones.
 
 ## Architecture in one paragraph
 
-You subscribe to **Channels** (Timeline / Search / Audio). A Channel aggregates **Streams** —
-scheduled feed members that pull from one or more **Sources** (`strategy: fanout` merges them
-all; `strategy: exclusive` takes the first healthy one). Every Source belongs to exactly one
-**Plugin** (adapter + presenter + optional managed backend container), which is how it actually
+Currently, you subscribe to **Channels** (Timeline / Search / Audio). A Channel aggregates
+**Streams** — scheduled feed members that pull from one or more **Sources** (`strategy: fanout`
+merges them all; `strategy: exclusive` takes the first healthy one). Every Source belongs to exactly
+one **Plugin** (adapter + presenter + optional managed backend container), which is how it actually
 executes. Stateless on-demand capabilities (search, audio download) are **Providers** — global,
 parameterized, internally exclusive over their Sources. Authoritative definitions, invariants,
 and data flow: **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
@@ -161,6 +235,7 @@ form: [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md). Contribution workflow:
 
 | Document | What it answers |
 |---|---|
+| [docs/design/stream-data-middleware.md](docs/design/stream-data-middleware.md) | Target headless data-middleware positioning, L1–L5 design, comparison with Horizon / WorldMonitor / TrendRadar / RSSHub / Graphiti, and roadmap |
 | [cli/README.md](cli/README.md) | The full user guide: install, first stream, capabilities, connecting an agent |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | The model (Channel / Stream / Source / Plugin / Provider), configuration layers, scheduling, serving, ad filtering, where things live in the code |
 | [docs/PACKAGE.md](docs/PACKAGE.md) | Adding a source or a plugin: manifest, recipe, code, container, and credential slots |

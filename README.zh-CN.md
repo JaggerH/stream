@@ -2,22 +2,90 @@
 
 [English](README.md) | **简体中文**
 
-**让你的 AI 探一次路，Stream 把这条路记下来——之后定时跑、不花 token、能进桌面 app，坏了再叫 AI 来修。**
+**Stream —— 面向 AI Agents 的 Headless 数据与知识中台（L1–L5）。**
 
-今天的 agent 都能替你操作浏览器和电脑，但同一件事做第二遍，它不比第一遍便宜、也不比第一遍稳。
-Stream 把 agent 跑通的那条路固化成一份 **recipe**——是可执行的数据，不是提示词——再由本机的调度器
-在你**自己登录着的 Chrome** 和**桌面客户端**里重放，全程不经模型。
+> *Horizon 给你发日报，WorldMonitor 给你看地缘战情大屏，TrendRadar 给你推热搜；Stream 不做任何给人类刷的时间线、Tab 或监控墙——它是专为 AI Agents 打造的 Headless 采集、清洗与结构化知识数据中台。*
 
-底下是一个可自托管的**信息流层**：RSSHub 路由加原生适配器（小红书、B 站、抖音、播客、网盘……）
-汇进同一个收件箱，由同一个进程提供给网页界面和 AI agent（MCP）。所有数据都在你自己机器上。
+Stream 采集公开源与登录态站点，经清洗与溯源后把结构化知识持久化，通过 MCP / HTTP 提供给下游
+Agent 检索与订阅。采集路径被固化成可执行的 **recipe**——是可执行的数据，不是提示词——由调度器定时
+重放，全程零 Token；只有路径失效时才叫回 AI。
+
+## 三仓生态中的分工
+
+| 层次 | 项目 | 职责 |
+|---|---|---|
+| 设备执行手脚（L0） | **`omni-use`** | Browser / Desktop / Android / iOS 原生控制——零配方、零数据 |
+| 数据中台（L1–L5） | **`Stream`**（本仓库） | Headless 采集、L0–L3 清洗与溯源漏斗、Graphiti 双时态图谱 + 用户自定义 JSON Schema 存储、L4 反茧房与盲区标注、L5 贝叶斯信源声誉与沙盒扩源，以及 MCP / HTTP CaaS API |
+| 消费层 Agent（L6） | **`StreamLine`**、**Orca 垂直 Bots**、外部 Agent | 订阅并查询 Stream 的个人 Agent 与垂直 Bot |
+
+```mermaid
+flowchart LR
+    OU["omni-use\nBrowser / Desktop / Android / iOS"] -->|登录态采集| L1
+    subgraph Stream["Stream · Headless 数据中台 (L1–L5)"]
+        L1["L1 原始采集\n公开源兼容 + omni-use Recipe"] --> L2["L2 清洗与溯源\nL0 过滤 → 72h 聚类 → 一手溯源"] --> L3["L3 双引擎存储\n双时态图谱 + 自定义 Schema"] --> L4["L4 视角标注\n阵营标签 · 桥接 · 盲区"] --> L5["L5 信源进化\nBeta(α,β) 声誉 · 沙盒扩源"] --> API["MCP Server + HTTP CaaS API"]
+    end
+    API --> APP["StreamLine · Orca Bots · 外部 Agent"]
+    APP -.->|反馈回流| L5
+```
+
+完整设计、L1–L5 对外契约与迁移路线见：
+**[docs/design/stream-data-middleware.md](docs/design/stream-data-middleware.md)**（中文）。
+
+## 为什么 Stream 不一样
+
+| 维度 | **Stream** | **Horizon** | **WorldMonitor** | **TrendRadar** | **RSSHub / FreshRSS** | **Graphiti** |
+|---|---|---|---|---|---|---|
+| **第一服务对象** | **AI Agents**（多 Bot / 多租户共享中台） | 个人人类读者（每日简报） | 人类分析员（3D 大屏） | 人类运营（热搜推送） | 人类 RSS 阅读器 | 开发者记忆库 SDK |
+| **交互形态** | **纯 Headless**——MCP + HTTP CaaS API，零消费前端 | 静态 Markdown / Pages / 邮件 | Tauri + WebGL 地球 + Redis | 网页 + 聊天机器人推送 | XML / Web UI | 仅 SDK |
+| **穿透登录态 / 动态站点** | **支持**——`omni-use` recipe 定时零 Token 重放 | 公开源 + 付费抓取（Apify） | 公开 RSS / OSINT API | 公开榜单接口 | 脆弱的 Cookie 路由 | 无 |
+| **存储模型** | **双引擎**：Graphiti 风格双时态图谱 **+** 用户自定义 Schema 表 | 无状态每日文件 | Redis 热缓存 + 固定地缘/宏观字段 | 榜单快照表 | 扁平文章列表 | 双时态图谱（无采集） |
+| **客观清洗与溯源（L2）** | L0 确定性过滤 + 72h 跨日事件聚类 + 一手溯源 / 二手回声折叠 | 当日 URL/主题去重 + LLM 打分 | Tier 1–4 标注 + 地理聚类 | 关键词匹配 | 无 | 仅实体合并 |
+| **反茧房（L4）** | 跨阵营桥接分 + 盲区雷达 | 无（按个人 Rubric） | 官媒 / 宣传标签 | 无 | 无 | 无 |
+| **信源自进化（L5）** | `Beta(α,β)` 声誉 + 动态调频 + 7–14 天沙盒扩源 | 手动维护 `config.json` | 社区 PR 手动增删 | 手动维护平台清单 | 手动订阅 | 无 |
+| **协议姿态** | 商业友好，洁净室兼容（零 AGPL/GPL 源码污染） | MIT | **AGPL-3.0**（仅洁净室协议兼容） | **GPL-3.0**（仅洁净室协议兼容） | MIT / AGPL | Apache-2.0 |
+
+Stream 直接兼容 Horizon 的源配置格式（MIT），并对 WorldMonitor 的公开 OSINT 源清单与
+TrendRadar 类公开热榜覆盖只做**洁净室协议兼容**——不拷贝任何 AGPL-3.0 / GPL-3.0 项目的源码。
+
+## 数据源全兼容矩阵
+
+所有外部数据源在 L1 统一转为标准 `RawSignal` 契约，L2–L5 与存储层完全不感知源差异。
+
+| 兼容生态 / 源类型 | 接入方式 | 典型数据源 | 采集通道 |
+|---|---|---|---|
+| **Horizon** | `stream import horizon <config.json>` | `rss`、`github`（releases / user_events）、`hackernews`、`reddit`、`telegram`、`twitter` 及 Profile 规则 | 原生 HTTP / RSS Connector |
+| **WorldMonitor 公开源**（洁净室） | `stream import opml` + 内置公开 OSINT / 宏观适配器 | Tier 1–4 国际通讯社 RSS、GDELT、USGS、FRED / 央行公开数据、CoinGecko、CelesTrak / ADS-B | 原生 HTTP / JSON / RSS Connector |
+| **Substack / 播客 / 专栏** | 订阅 `<domain>/feed` + 播客转写门控 | Substack 专栏、Apple/Spotify 公开播客 RSS | 原生 RSS + 转写门控 |
+| **RSSHub / 标准 OPML** | 挂载 RSSHub 路由或导入任意 `.opml` | 数千条社区路由、博客、期刊 | 原生 HTTP / RSS Connector |
+| **公开热榜**（TrendRadar 类洁净室兼容） | 公开热榜 Connector 模板 | 华尔街见闻、财联社、知乎 / B 站 / 微博等公开热榜（经 L0/L2 强降噪） | 原生 HTTP Connector |
+| **登录态 / 动态页 / 私有站点** | **Harvest Recipe** | 小红书、抖音、微信公众号、雪球、闲鱼、Vulbox、企业内网门户 | **`omni-use` 原生执行**（AI 探路一次 → 零 Token 定时重放） |
+
+## 双引擎结构化存储（L3）
+
+- **模式 A（默认）——Graphiti 风格双时态知识图谱。** 严格区分有效时间（`valid_from` /
+  `valid_to`）与录入时间（`recorded_at` / `last_verified_at`），用 `superseded_by` 作废链替代
+  静默删库，并应用三档遗忘半衰期（`ephemeral` 3 天、`tactical` 60 天、`structural` 365 天）与
+  `0.25` / `0.10` 激活度阈值。
+- **模式 B（按需）——用户自定义 JSON Schema 表。** 注册 Schema（主键、去重键、字段类型、
+  `upsert | append | versioned` 更新策略）后，Stream 自动校验并落库。适用于安全众测项目 diff、
+  宏观 / 财报信号、电商价格快照等垂直业务。每个 Schema 自动获得过滤查询、增量 diff（`since`）
+  与 MCP 工具暴露。
+
+## 架构演进说明
+
+Stream 正在从可自托管的信息流应用演进为**纯 Headless 数据中台**。旧 Web 时间线 UI、多 Tab
+阅读器与内置 Chrome 扩展中继已进入**维护 / 废弃**阶段并将逐步移除；浏览器与动态页采集统一
+移交 `omni-use`，面向人的交互与审批交由 `StreamLine` / Orca。迁移完成前，下文现有的运行时、
+API 与上手步骤仍描述当前随包发布的行为。目标架构与里程碑见
+**[docs/design/stream-data-middleware.md](docs/design/stream-data-middleware.md)**。
 
 ## 一段话讲清架构
 
-你订阅的是**频道（Channel）**（时间线 / 搜索 / 音频）。一个频道聚合若干条**流（Stream）**——
-按计划抓取的成员，每条流从一个或多个**源（Source）**取数（`strategy: fanout` 全部合并；
-`strategy: exclusive` 只取第一个健康的）。每个源只属于一个**插件（Plugin）**（适配器 + 展示器 +
-可选的托管后端容器），源就是靠它执行的。无状态的按需能力（搜索、音频下载）是 **Provider**——
-全局、带参数、内部在它的几个源之间互斥。权威定义、不变量与数据流见
+当前版本中，你订阅的是**频道（Channel）**（时间线 / 搜索 / 音频）。一个频道聚合若干条
+**流（Stream）**——按计划抓取的成员，每条流从一个或多个**源（Source）**取数（`strategy: fanout`
+全部合并；`strategy: exclusive` 只取第一个健康的）。每个源只属于一个**插件（Plugin）**（适配器 +
+展示器 + 可选的托管后端容器），源就是靠它执行的。无状态的按需能力（搜索、音频下载）是
+**Provider**——全局、带参数、内部在它的几个源之间互斥。权威定义、不变量与数据流见
 **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**。
 
 ## 快速上手
@@ -140,10 +208,11 @@ curl -s http://127.0.0.1:8900/api/health     # 起来了就是 {"ok":true}
 
 ## 文档
 
-`docs/` 下的文档是英文的。
+`docs/` 下的文档是英文的（`docs/design/stream-data-middleware.md` 为中文）。
 
 | 文档 | 回答什么 |
 |---|---|
+| [docs/design/stream-data-middleware.md](docs/design/stream-data-middleware.md) | 目标 Headless 数据中台定位、L1–L5 设计、与 Horizon / WorldMonitor / TrendRadar / RSSHub / Graphiti 的对比及路线图 |
 | [cli/README.zh-CN.md](cli/README.zh-CN.md) | 完整的使用指南：安装、第一条流、各项能力、接 agent |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 模型（Channel / Stream / Source / Plugin / Provider）、配置分层、调度、对外服务、广告过滤、代码里各样东西在哪 |
 | [docs/PACKAGE.md](docs/PACKAGE.md) | 加一个源或插件：清单、recipe、代码、容器、凭证各槽位 |
