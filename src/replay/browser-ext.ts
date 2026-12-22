@@ -22,7 +22,7 @@ export interface ExtRelayLike {
  * Runtime.evaluate，保持纯 transport（设计文档 §4）。arg 是纯 JSON（ResolvedFetch），
  * 直接 JSON.stringify 内联。
  */
-function buildExpression(fn: (arg: ResolvedFetch) => unknown, arg: ResolvedFetch): string {
+export function buildExpression(fn: (arg: ResolvedFetch) => unknown, arg: ResolvedFetch): string {
   return `(() => { const __name = (f) => f; return (${fn.toString()})(${JSON.stringify(arg)}); })()`
 }
 

@@ -215,8 +215,14 @@ export type ConfigEnv = Readonly<Record<string, string | undefined>>
 
 /** 环境变量 → `AppConfig.deployment`。今天这些开关只有环境变量一个入口，翻译集中在这一处。 */
 export function deploymentFromEnv(env: ConfigEnv): NonNullable<AppConfig['deployment']> {
+  const relayToken = env.STREAM_OMNI_USE_RELAY_TOKEN ?? env.OMNI_USE_RELAY_TOKEN
   return {
     env,
+    ...(env.STREAM_BROWSER_BACKEND ? { browser_backend: env.STREAM_BROWSER_BACKEND } : {}),
+    ...(env.STREAM_OMNI_USE_RELAY_URL ? { omni_use_relay_url: env.STREAM_OMNI_USE_RELAY_URL } : {}),
+    ...(relayToken ? { omni_use_relay_token: relayToken } : {}),
+    ...(env.STREAM_OMNI_USE_RELAY_HOST ? { omni_use_relay_host: env.STREAM_OMNI_USE_RELAY_HOST } : {}),
+    ...(env.STREAM_OMNI_USE_BROWSER ? { omni_use_browser: env.STREAM_OMNI_USE_BROWSER } : {}),
     desktop_see_model: env.STREAM_DESKTOP_SEE_MODEL !== 'off',
     search_text_fold: env.STREAM_SEARCH_TEXT_FOLD !== '0',
     search_semantic_fold: env.STREAM_SEARCH_SEMANTIC_FOLD !== '0',
@@ -542,6 +548,12 @@ export async function bootstrap(
     hostSessionWaitMs: config.desktop?.session_wait_ms,
     ...(opts.extBindings && { extBindings: opts.extBindings }),
     ...(opts.nodes && { nodes: opts.nodes }),
+    ...(deployment.env ? { env: deployment.env } : {}),
+    ...(deployment.browser_backend ? { browserBackend: deployment.browser_backend } : {}),
+    ...(deployment.omni_use_relay_url ? { omniUseRelayUrl: deployment.omni_use_relay_url } : {}),
+    ...(deployment.omni_use_relay_token ? { omniUseRelayToken: deployment.omni_use_relay_token } : {}),
+    ...(deployment.omni_use_relay_host ? { omniUseRelayHost: deployment.omni_use_relay_host } : {}),
+    ...(deployment.omni_use_browser ? { omniUseBrowser: deployment.omni_use_browser } : {}),
     onDebug: opts.onDebug,
     notify: notifyDefect,
     broadcast: opts.broadcast,

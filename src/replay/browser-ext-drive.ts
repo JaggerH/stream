@@ -11,6 +11,7 @@
  * `shared/browser-relay/page-driver.ts` 的头注）。往下加动词之前先判它属于哪一层。
  */
 import type { PageDriver } from './actions.ts'
+import type { PageDriver as BasePageDriver } from '../../shared/browser-relay/page-driver.ts'
 import type { DomFieldSpec } from './recipe.ts'
 import { extractCards } from './dom-harvest.ts'
 import { CARD_ID_RE_SOURCE, VISIBLE_EL_FN_SOURCE } from './card-id.ts'
@@ -77,15 +78,22 @@ function readItemsExpr(itemSelector: string, fields: Record<string, DomFieldSpec
   )})); return extractCards(els, ${JSON.stringify(fields)}); })()`
 }
 
+/** 编排层只需要页内求值；`ExtRawPage` 和 omni-use 的 rawPage 都满足它。 */
+export interface HarvestEvalPage {
+  evalExpr<T = unknown>(expression: string): Promise<T>
+}
+
 /**
- * 采集用的 `PageDriver`：共享的翻译层 + 本文件这几格编排层动词。
+ * 把本文件的编排层动词挂到任意翻译层 driver 上。
  *
- * 展开顺序是**先共享后本地**——本地这几格不覆盖翻译层的任何一格（它们的名字互不相交，
- * 覆盖了就是分层错了）。`clickAt` 从共享那份拿：`openItem` / `openTarget` 自己算坐标，落到
- * 页面上仍走同一套可信手势与同一份光标位置。
+ * 这是 `makeExtPageDriver` 与 omni-use launcher 共用的那一份：`openItem` / `openTarget` /
+ * `readItems` / `readState` / `readViewport` / `findCard` 一条都不复制。`base.clickAt` 由
+ * 各自的翻译层给出——ext-cdp 走可信鼠标事件，omni-use 走它自己的点击原语。
  */
-export function makeExtPageDriver(raw: ExtRawPage, deps: ExtDriveDeps = {}): PageDriver {
-  const base = makeBasePageDriver(raw, { onDebug: deps.onDebug })
+export function withHarvestMethods(
+  base: BasePageDriver & { clickAt(x: number, y: number): Promise<void> },
+  raw: HarvestEvalPage,
+): PageDriver {
   return {
     ...base,
     async readViewport(selector: string): Promise<Array<{ id: string; top: number; height: number }>> {
@@ -145,4 +153,16 @@ export function makeExtPageDriver(raw: ExtRawPage, deps: ExtDriveDeps = {}): Pag
       return raw.evalExpr(readStateExpr(statePath))
     },
   }
+}
+
+/**
+ * 采集用的 `PageDriver`：共享的翻译层 + 本文件这几格编排层动词。
+ *
+ * 展开顺序是**先共享后本地**——本地这几格不覆盖翻译层的任何一格（它们的名字互不相交，
+ * 覆盖了就是分层错了）。`clickAt` 从共享那份拿：`openItem` / `openTarget` 自己算坐标，落到
+ * 页面上仍走同一套可信手势与同一份光标位置。
+ */
+export function makeExtPageDriver(raw: ExtRawPage, deps: ExtDriveDeps = {}): PageDriver {
+  const base = makeBasePageDriver(raw, { onDebug: deps.onDebug })
+  return withHarvestMethods(base, raw)
 }

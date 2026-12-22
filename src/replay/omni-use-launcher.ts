@@ -1,0 +1,792 @@
+/**
+ * `ReplayLauncher` over an omni-use HTTP Relay — zero Chrome extension.
+ *
+ * Every Harvest Recipe (legacy browser/fetch recipes and canonical browser recipes) reads its
+ * page through a `ReplayLauncher` + `PageDriver`. The extension launcher drives the user's
+ * Chrome via `chrome.debugger`; this launcher drives the same recipes through the six-ish
+ * omni-use relay verbs (`/v1/targets`, `/v1/act`, `/v1/screenshot`) instead, so a deployment
+ * can pick `STREAM_BROWSER_BACKEND=omni-use` without touching a single recipe JSON file.
+ *
+ * The harvest-specific orchestration verbs (`openItem`, `openTarget`, `readItems`, `readState`,
+ * `readViewport`, `findCard`) are NOT reimplemented here: they come from
+ * `withHarvestMethods` in `browser-ext-drive.ts`, sharing the exact same in-page expressions as
+ * the extension driver. This file owns only the transport + translation layer.
+ */
+import { readFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import type { ReplayLauncher, ReplayPage } from './browser-fetch.ts'
+import type { PageDriver } from './actions.ts'
+import { ChallengedError, WalledError } from './actions.ts'
+import type { PageDriver as BasePageDriver } from '../../shared/browser-relay/page-driver.ts'
+import type { ResolvedFetch } from './interpret.ts'
+import { buildExpression } from './browser-ext.ts'
+import { withHarvestMethods } from './browser-ext-drive.ts'
+import type { GroupTab } from '../../shared/browser-relay/relay.ts'
+import { isActionFailureCode, type ActionFailureCode, type ActionReceipt } from '../../shared/browser-relay/actionability.ts'
+import { EnvironmentUnavailableError } from '../../shared/failure/environment.ts'
+
+export type OmniUseBrowser = 'chrome' | 'edge'
+
+export interface OmniUseLauncherOptions {
+  /** Relay base URL, e.g. `http://cortana:8766` (trailing slash optional). */
+  relayUrl: string
+  /** Optional bearer token (`Authorization: Bearer <token>`). */
+  relayToken?: string
+  /** Which browser surface the relay drives. Default `"chrome"`. */
+  browser?: OmniUseBrowser
+  /** Per-request timeout in ms. Default 30_000. */
+  timeoutMs?: number
+  /** Injectable fetch (offline unit tests). */
+  fetchImpl?: typeof fetch
+}
+
+type SideEffectDelivered = 'no' | 'maybe' | 'yes'
+
+interface OmniErrorPayload {
+  code?: string
+  message?: string
+  retryable?: boolean;
+  sideEffectDelivered?: string
+  hint?: string
+}
+
+interface OmniEnvelopeSuccess<T> {
+  ok: true
+  target?: string
+  data?: T
+}
+
+interface OmniEnvelopeFailure {
+  ok: false
+  target?: string
+  error?: OmniErrorPayload
+}
+
+type OmniEnvelope<T> = OmniEnvelopeSuccess<T> | OmniEnvelopeFailure
+
+/** A relay `{ ok:false, error }` envelope, preserved with its machine-readable code. */
+export class OmniUseRelayError extends Error {
+  readonly retryable: boolean;
+  readonly sideEffectDelivered: SideEffectDelivered
+  readonly hint?: string
+  /** Set for relay/environment failures (missing permission, unsupported verb, gone tab): the
+   *  scheduler skips the round instead of recording a source failure/quarantine. */
+  readonly environmentUnavailable?: true
+
+  constructor(
+    readonly code: string,
+    message: string,
+    opts: {
+      retryable?: boolean;
+      sideEffectDelivered?: SideEffectDelivered
+      hint?: string
+      environmentUnavailable?: boolean
+    } = {},
+  ) {
+    super(message)
+    this.name = 'OmniUseRelayError'
+    this.retryable = opts.retryable === true
+    this.sideEffectDelivered = opts.sideEffectDelivered ?? 'no'
+    if (opts.hint) this.hint = opts.hint
+    if (opts.environmentUnavailable) this.environmentUnavailable = true
+  }
+}
+
+/** Relay unreachable / timed out — the harvest environment is not ready, not a source failure. */
+export class OmniUseUnavailableError extends EnvironmentUnavailableError {
+  readonly code = 'target_offline' as const
+  readonly retryable = true
+  readonly sideEffectDelivered: SideEffectDelivered = 'no'
+  readonly environmentUnavailable = true as const
+
+  constructor(message: string) {
+    super(message)
+    this.name = 'OmniUseUnavailableError'
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function normalizeRelayUrl(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) throw new Error('omni-use relay URL must not be empty')
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    throw new Error(`invalid omni-use relay URL "${raw}" (expected http:// or https://)`)
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`invalid omni-use relay URL protocol "${parsed.protocol}" (expected http:// or https://)`)
+  }
+  return trimmed.replace(/\/+$/, '')
+}
+
+function trimmedString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const t = value.trim()
+  return t ? t : undefined
+}
+
+function describeError(error: unknown): string {
+  if (error instanceof Error) {
+    const cause = (error as { cause?: unknown }).cause
+    const causeMsg = cause instanceof Error ? cause.message : typeof cause === 'string' ? cause : ''
+    if (error.name === 'AbortError' || error.name === 'TimeoutError') return error.message || 'request timed out'
+    return causeMsg && !error.message.includes(causeMsg) ? `${error.message}: ${causeMsg}` : error.message
+  }
+  return String(error)
+}
+
+function normalizeSideEffect(value: unknown): SideEffectDelivered {
+  return value === 'maybe' || value === 'yes' ? value : 'no'
+}
+
+/** Turn an `OmniEnvelope` failure payload into the error classes recipe-runner understands. */
+function throwEnvelopeError(error: OmniErrorPayload | undefined, context: string): never {
+  const code = trimmedString(error?.code) ?? 'internal_error'
+  const message = trimmedString(error?.message) ?? 'omni-use relay reported an error'
+  const hint = trimmedString(error?.hint)
+  const detail = `omni-use relay (${context}): ${code}: ${message}${hint ? ` — ${hint}` : ''}`
+  // The recipe-runner's in-page evaluate catches errors and inspects these prefixes before
+  // classifying anything as drift; keep the contract by carrying the prefix in the message.
+  if (code === 'challenge_detected') throw new ChallengedError(`blocked: ${detail}`)
+  if (code === 'needs_login') throw new WalledError(`needs-login: ${detail}`)
+  if (code === 'target_offline') throw new OmniUseUnavailableError(detail)
+  const environmentCodes = code === 'permission_denied' || code === 'unsupported_capability' || code === 'target_not_found'
+  throw new OmniUseRelayError(code, detail, {
+    retryable: error?.retryable === true,
+    sideEffectDelivered: normalizeSideEffect(error?.sideEffectDelivered),
+    ...(hint ? { hint } : {}),
+    ...(environmentCodes ? { environmentUnavailable: true } : {}),
+  })
+}
+
+export interface OmniActResult {
+  kind?: string
+  ref?: string
+  sideEffectDelivered?: SideEffectDelivered
+  message?: string
+  /** Unwrapped `data.data` payload of the ActResult. */
+  data: Record<string, unknown>
+  /** Raw `data` object (the ActResult itself). */
+  raw: Record<string, unknown>
+}
+
+/** The per-tab handle behind a `ReplayPage`; structurally satisfies `ExtRawPage`'s eval/cdp face. */
+export interface OmniUseRawPage {
+  /** Target URI, e.g. `browser:chrome:1`. */
+  target: string
+  /** Raw tab id returned by `tab-open` (without the `browser:<browser>:` prefix). */
+  rawTabId: string
+  /** Present when the relay's tab id is numeric (legacy lane/claim bookkeeping). */
+  tabId?: number
+  evalExpr<T = unknown>(expression: string): Promise<T>
+  /** Relay-backed subset of CDP methods used by `Transport`. */
+  cdp(method: string, params?: unknown): Promise<unknown>
+  /** Run one relay act on this tab. */
+  act(req: Record<string, unknown>): Promise<OmniActResult>
+  /** Viewport screenshot base64. */
+  screenshot(format?: string): Promise<string>
+  /** Build a `ReplayPage` from this raw handle. */
+  page: ReplayPage
+}
+
+interface RelayClient {
+  act(target: string, req: Record<string, unknown>): Promise<OmniActResult>
+  post<T>(path: string, body: Record<string, unknown>): Promise<OmniEnvelopeSuccess<T>>
+  screenshot(target: string, format: string): Promise<string>
+}
+
+function unwrapActEnvelope(env: OmniEnvelopeSuccess<unknown>): OmniActResult {
+  const raw = isRecord(env.data) ? env.data : {}
+  const data = isRecord(raw.data) ? raw.data : raw
+  const side = raw.sideEffectDelivered === 'maybe' || raw.sideEffectDelivered === 'yes' || raw.sideEffectDelivered === 'no'
+    ? raw.sideEffectDelivered
+    : undefined
+  return {
+    data,
+    raw,
+    ...(typeof raw.kind === 'string' ? { kind: raw.kind } : {}),
+    ...(typeof raw.ref === 'string' ? { ref: raw.ref } : {}),
+    ...(side ? { sideEffectDelivered: side } : {}),
+    ...(typeof raw.message === 'string' ? { message: raw.message } : {}),
+  }
+}
+
+function makeRelayClient(options: OmniUseLauncherOptions): RelayClient {
+  const baseUrl = normalizeRelayUrl(options.relayUrl)
+  const fetchImpl = options.fetchImpl ?? globalThis.fetch
+  if (typeof fetchImpl !== 'function') throw new Error('omni-use launcher: no fetch implementation available')
+  const timeoutMs = options.timeoutMs ?? 30_000
+  const token = trimmedString(options.relayToken)
+
+  const post = async <T>(path: string, body: Record<string, unknown>): Promise<OmniEnvelopeSuccess<T>> => {
+    const url = `${baseUrl}${path}`
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      'Content-Type': 'application/json',
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    }
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    timer.unref?.()
+    let response: Response
+    let text: string | undefined
+    let parsedFallback: unknown
+    try {
+      response = await fetchImpl(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      })
+      if (typeof response.text === 'function') text = await response.text()
+      else if (typeof response.json === 'function') parsedFallback = await response.json()
+    } catch (error) {
+      const reason = describeError(error)
+      const timedOut = controller.signal.aborted || /abort|timed? ?out|timeout/i.test(reason)
+      throw new OmniUseUnavailableError(
+        `omni-use relay ${url} unreachable${timedOut ? ` (timeout after ${timeoutMs}ms)` : ''}: ${reason}`,
+      )
+    } finally {
+      clearTimeout(timer)
+    }
+
+    let payload: unknown = parsedFallback
+    if (text !== undefined && text.trim() !== '') {
+      try {
+        payload = JSON.parse(text) as unknown
+      } catch {
+        const code = response.status === 401 ? 'permission_denied' : 'internal_error'
+        throw new OmniUseRelayError(
+          code,
+          `omni-use relay ${path} returned non-JSON (HTTP ${response.status}): ${text.trim().slice(0, 160)}`,
+          { environmentUnavailable: response.status === 401 || response.status === 403 },
+        )
+      }
+    }
+
+    if (isRecord(payload) && payload.ok === false) {
+      throwEnvelopeError(isRecord(payload.error) ? (payload.error as OmniErrorPayload) : undefined, path)
+    }
+    if (!response.ok) {
+      const bodyMsg = isRecord(payload) && typeof payload.error === 'object' && payload.error
+        ? trimmedString((payload.error as OmniErrorPayload).message)
+        : trimmedString(text)?.slice(0, 160)
+      if (response.status === 401 || response.status === 403) {
+        throw new OmniUseRelayError(
+          'permission_denied',
+          `omni-use relay ${path} denied the request (HTTP ${response.status})${bodyMsg ? `: ${bodyMsg}` : ''}`,
+          { retryable: false, sideEffectDelivered: 'no', environmentUnavailable: true },
+        )
+      }
+      throw new OmniUseRelayError(
+        response.status >= 500 ? 'internal_error' : 'invalid_argument',
+        `omni-use relay ${path} failed with HTTP ${response.status}${bodyMsg ? `: ${bodyMsg}` : ''}`,
+        { retryable: response.status >= 500 || response.status === 429, sideEffectDelivered: 'no' },
+      )
+    }
+    if (!isRecord(payload) || payload.ok !== true) {
+      throw new OmniUseRelayError(
+        'internal_error',
+        `omni-use relay ${path} returned an unexpected response (expected OmniEnvelope {ok:true})`,
+      )
+    }
+    return payload as unknown as OmniEnvelopeSuccess<T>
+  }
+
+  const act = async (target: string, req: Record<string, unknown>): Promise<OmniActResult> => {
+    const env = await post<unknown>('/v1/act', { target, ...req })
+    return unwrapActEnvelope(env)
+  }
+
+  const screenshot = async (target: string, format: string): Promise<string> => {
+    const env = await post<unknown>('/v1/screenshot', { target, format })
+    const result = isRecord(env.data) ? env.data : {}
+    const data = typeof result.data === 'string'
+      ? result.data
+      : typeof result.base64 === 'string'
+        ? result.base64
+        : ''
+    if (!data) throw new OmniUseRelayError('internal_error', `omni-use relay screenshot returned no image data for ${target}`)
+    const comma = data.indexOf(',')
+    return data.startsWith('data:') && comma > 0 ? data.slice(comma + 1) : data
+  }
+
+  return { act, post, screenshot }
+}
+
+/** Pull the JS value out of an `eval` act result (`envelope.data.data.value`). */
+function evalValueOf(result: OmniActResult): unknown {
+  if (Object.prototype.hasOwnProperty.call(result.data, 'value')) return result.data.value
+  if (Object.prototype.hasOwnProperty.call(result.data, 'result')) return result.data.result
+  if (Object.prototype.hasOwnProperty.call(result.raw, 'value')) return result.raw.value
+  return null
+}
+
+function makeOmniRawPage(client: RelayClient, target: string, rawTabId: string): OmniUseRawPage {
+  const evalExpr = async <T = unknown>(expression: string): Promise<T> => {
+    const result = await client.act(target, { kind: 'eval', expression })
+    return evalValueOf(result) as T
+  }
+
+  const page: ReplayPage = {
+    evaluate: <T>(fn: (arg: ResolvedFetch) => T | Promise<T>, arg: ResolvedFetch): Promise<T> =>
+      evalExpr<T>(buildExpression(fn as (a: ResolvedFetch) => unknown, arg)),
+  }
+
+  const numericTabId = /^\d+$/.test(rawTabId) ? Number(rawTabId) : undefined
+
+  const rawPage: OmniUseRawPage = {
+    target,
+    rawTabId,
+    ...(numericTabId !== undefined ? { tabId: numericTabId } : {}),
+    page,
+    evalExpr,
+    act: (req) => client.act(target, req),
+    screenshot: (format = 'jpeg') => client.screenshot(target, format),
+    async cdp(method: string, params?: unknown) {
+      const p = isRecord(params) ? params : {}
+      if (method === 'Page.navigate') {
+        const url = typeof p.url === 'string' ? p.url : ''
+        await client.act(target, { kind: 'navigate', url })
+        return {}
+      }
+      if (method === 'Page.captureScreenshot') {
+        const format = p.format === 'png' || p.format === 'webp' ? p.format : 'jpeg'
+        return { data: await client.screenshot(target, format) }
+      }
+      if (method === 'Page.getNavigationHistory') {
+        const href = await evalExpr<string>('location.href').catch(() => '')
+        return { currentIndex: 0, entries: [{ url: String(href ?? '') }] }
+      }
+      if (method === 'Page.bringToFront' || method === 'Emulation.setFocusEmulationEnabled') return {}
+      throw new OmniUseRelayError('unsupported_capability', `omni-use rawPage does not support CDP method ${method}`)
+    },
+  }
+  return rawPage
+}
+
+function failureReceipt(error: unknown): ActionReceipt | null {
+  if (!(error instanceof OmniUseRelayError)) return null
+  const map: Record<string, ActionFailureCode> = {
+    not_found: 'not-found',
+    not_visible: 'not-visible',
+    covered: 'covered',
+    disabled: 'disabled',
+    outside_viewport: 'outside-viewport',
+  }
+  const code = map[error.code]
+  if (!code) return null
+  return { ok: false, reason: { code, reason: error.message } }
+}
+
+function positionClickExpr(selector: string, position: { x: number; y: number }): string {
+  return `(() => {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    if (!el) return { code: 'not-found', reason: 'no element matches the selector' };
+    const cs = getComputedStyle(el);
+    const r = el.getBoundingClientRect();
+    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse' ||
+        parseFloat(cs.opacity || '1') === 0 || !(r.width > 0) || !(r.height > 0)) {
+      return { code: 'not-visible', reason: 'element is not visible' };
+    }
+    try { if (el.matches(':disabled')) return { code: 'disabled', reason: 'element is disabled' }; } catch (e) {}
+    if (el.getAttribute('aria-disabled') === 'true') return { code: 'disabled', reason: 'element is aria-disabled' };
+    const x = Math.floor(r.left + ${JSON.stringify(position.x)});
+    const y = Math.floor(r.top + ${JSON.stringify(position.y)});
+    if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) {
+      return { code: 'outside-viewport', reason: 'target point is outside the viewport' };
+    }
+    const within = (n, target) => {
+      for (let p = n; p; ) {
+        if (p === target) return true;
+        p = p.parentNode || p.host || null;
+      }
+      return false;
+    };
+    const hit = document.elementFromPoint ? document.elementFromPoint(x, y) : el;
+    if (hit && !within(hit, el)) {
+      return { code: 'covered', reason: 'target point is covered by another element' };
+    }
+    const target = hit || el;
+    for (const type of ['mousemove', 'mousedown', 'mouseup']) {
+      target.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, button: 0 }));
+    }
+    if (typeof target.click === 'function') target.click();
+    else target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, clientX: x, clientY: y, button: 0 }));
+    return { ok: true, point: { x, y } };
+  })()`
+}
+
+function clickAtExpr(x: number, y: number): string {
+  return `(() => {
+    const target = (document.elementFromPoint && document.elementFromPoint(${Math.floor(x)}, ${Math.floor(y)})) || document.body;
+    if (!target) return { ok: false };
+    for (const type of ['mousemove', 'mousedown', 'mouseup']) {
+      target.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, clientX: ${Math.floor(x)}, clientY: ${Math.floor(y)}, button: 0 }));
+    }
+    const clickable = (target.closest && target.closest('a,button,[role="button"],input,label,summary,[onclick]')) || target;
+    if (typeof clickable.click === 'function') clickable.click();
+    else clickable.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, clientX: ${Math.floor(x)}, clientY: ${Math.floor(y)}, button: 0 }));
+    return { ok: true };
+  })()`
+}
+
+function evalFillExpr(selector: string, text: string): string {
+  return `(() => {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    if (!el) return { code: 'not-found', reason: 'no element matches the selector' };
+    const cs = getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse' || parseFloat(cs.opacity || '1') === 0) {
+      return { code: 'not-visible', reason: 'element is not visible' };
+    }
+    try { if (el.matches(':disabled')) return { code: 'disabled', reason: 'element is disabled' }; } catch (e) {}
+    const textValue = ${JSON.stringify(text)};
+    const editable = !!el.isContentEditable || (('value' in el) && !el.readOnly);
+    if (!editable) return { code: 'not-editable', reason: 'element is not an editable field' };
+    try { el.focus(); } catch (e) {}
+    if (el.isContentEditable) el.textContent = textValue;
+    else el.value = textValue;
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    return { ok: true };
+  })()`
+}
+
+function readBackExpr(selector: string, text: string): string {
+  return `(() => {
+    const el = document.querySelector(${JSON.stringify(selector)});
+    if (!el || !el.isConnected) return { detached: true };
+    let got = null;
+    if (el.isContentEditable) got = String(el.textContent == null ? '' : el.textContent);
+    else if ('value' in el) got = String(el.value == null ? '' : el.value);
+    return { ok: got === ${JSON.stringify(text)} };
+  })()`
+}
+
+/**
+ * Translation-layer `PageDriver` over an `OmniUseRawPage`, plus the shared harvest orchestration
+ * verbs (`withHarvestMethods`). Every selector action goes through `/v1/act`; position-based
+ * actions use one in-page eval fallback because the relay's click verb takes a selector.
+ */
+export function makeOmniUsePageDriver(raw: OmniUseRawPage): PageDriver {
+  const clickReceipt = async (selector: string, position?: { x: number; y: number }): Promise<ActionReceipt> => {
+    if (position) {
+      const res = await raw.evalExpr<{
+        ok?: boolean;
+        code?: string
+        reason?: string
+        point?: { x: number; y: number }
+      }>(positionClickExpr(selector, position))
+      if (res?.ok) return { ok: true, delivery: 'unconfirmed', ...(res.point ? { point: res.point } : {}) }
+      const code: ActionFailureCode = isActionFailureCode(res?.code) ? res.code : 'not-found'
+      return { ok: false, reason: { code, reason: res?.reason ?? `no element matches ${selector}` } }
+    }
+    try {
+      const res = await raw.act({ kind: 'click', selector })
+      return { ok: true, delivery: res.sideEffectDelivered === 'no' ? 'unconfirmed' : 'confirmed' }
+    } catch (error) {
+      const receipt = failureReceipt(error)
+      if (receipt) return receipt
+      throw error
+    }
+  }
+
+  const typeReceipt = async (
+    selector: string,
+    text: string,
+    opts: { readBack?: boolean } = {},
+  ): Promise<ActionReceipt> => {
+    try {
+      await raw.act({ kind: 'fill', selector, text })
+    } catch (error) {
+      const receipt = failureReceipt(error)
+      if (receipt) return receipt
+      // Some relay drivers predate selector-targeted fill; the in-page path is the same
+      // fill semantics (focus + replace + input/change) and keeps recipes working.
+      if (error instanceof OmniUseRelayError && (error.code === 'unsupported_capability' || error.code === 'invalid_argument')) {
+        const res = await raw.evalExpr<{ ok?: boolean; code?: string; reason?: string }>(
+          evalFillExpr(selector, text),
+        )
+        if (!res?.ok) {
+          const code: ActionFailureCode = isActionFailureCode(res?.code) ? res.code : 'not-found'
+          return { ok: false, reason: { code, reason: res?.reason ?? `no element matches ${selector}` } }
+        }
+      } else {
+        throw error
+      }
+    }
+    if (opts.readBack === false) return { ok: true }
+    const read = await raw.evalExpr<{ ok?: boolean; detached?: boolean }>(readBackExpr(selector, text))
+    if (read?.detached) {
+      return { ok: false, reason: { code: 'detached', reason: `元素在写入过程中被替换：${selector}` } }
+    }
+    if (read?.ok !== true) {
+      return { ok: false, reason: { code: 'value-mismatch', reason: `写入后回读的值与写入值不一致（${selector}）` } }
+    }
+    return { ok: true }
+  }
+
+  const base: BasePageDriver & { clickAt(x: number, y: number): Promise<void> } = {
+    async goto(url: string, _waitUntil?: string): Promise<void> {
+      await raw.act({ kind: 'navigate', url })
+    },
+    async currentUrl(): Promise<string> {
+      return String((await raw.evalExpr<string>('location.href')) ?? '')
+    },
+    async scrollOnce(px: number): Promise<void> {
+      await raw.act({ kind: 'scroll', direction: px >= 0 ? 'down' : 'up', amount: Math.abs(px) })
+    },
+    async scrollProbe() {
+      const g = await raw.evalExpr<{ scrollY?: number; scrollHeight?: number; innerHeight?: number; viewportH?: number }>(
+        '({ scrollY: window.scrollY, scrollHeight: document.documentElement.scrollHeight, innerHeight: window.innerHeight })',
+      )
+      return {
+        scrollY: typeof g?.scrollY === 'number' ? g.scrollY : 0,
+        viewportH: typeof g?.innerHeight === 'number'
+          ? g.innerHeight
+          : typeof g?.viewportH === 'number' ? g.viewportH : 0,
+        scrollHeight: typeof g?.scrollHeight === 'number' ? g.scrollHeight : 0,
+      }
+    },
+    async click(selector: string, position?: { x: number; y: number }): Promise<boolean> {
+      return (await clickReceipt(selector, position)).ok
+    },
+    clickReceipt,
+    async clickAt(x: number, y: number): Promise<void> {
+      await raw.evalExpr(clickAtExpr(x, y))
+    },
+    async type(selector: string, text: string): Promise<boolean> {
+      return (await typeReceipt(selector, text)).ok
+    },
+    typeReceipt,
+    async submit(selector: string): Promise<boolean> {
+      const focused = await raw.evalExpr<boolean>(
+        `(() => { const el = document.querySelector(${JSON.stringify(selector)}); if (!el) return false; try { el.focus(); } catch (e) {} return true; })()`,
+      )
+      if (focused !== true) return false
+      await raw.act({ kind: 'press', key: 'Enter' })
+      return true
+    },
+    async sleep(ms: number): Promise<void> {
+      await new Promise((r) => setTimeout(r, ms))
+    },
+    async exists(selector: string): Promise<boolean> {
+      return !!(await raw.evalExpr<boolean>(`Boolean(document.querySelector(${JSON.stringify(selector)}))`))
+    },
+    async evalJson(expression: string): Promise<unknown> {
+      return raw.evalExpr(expression)
+    },
+    async setFiles(selector: string, paths: string[]): Promise<Array<{ name: string; type: string; size: number }>> {
+      const res = await raw.act({ kind: 'upload', selector, paths })
+      const fromResult = res.data.files
+      if (Array.isArray(fromResult)) {
+        return fromResult
+          .filter(isRecord)
+          .map((f) => ({
+            name: String(f.name ?? ''),
+            type: String(f.type ?? ''),
+            size: typeof f.size === 'number' ? f.size : 0,
+          }))
+      }
+      const fromDom = await raw.evalExpr<Array<{ name?: unknown; type?: unknown; size?: unknown }> | null>(
+        `(() => { const el = document.querySelector(${JSON.stringify(selector)}); if (!el || !el.files) return null;` +
+          `return Array.from(el.files).map((f) => ({ name: String(f.name || ''), type: String(f.type || ''), size: Number(f.size) || 0 })); })()`,
+      ).catch(() => null)
+      if (Array.isArray(fromDom) && fromDom.length > 0) {
+        return fromDom.map((f) => ({ name: String(f.name ?? ''), type: String(f.type ?? ''), size: Number(f.size) || 0 }))
+      }
+      return paths.map((p) => ({ name: p.split(/[\\/]/).pop() || p, type: '', size: 0 }))
+    },
+    async shotViewport(): Promise<string | null> {
+      try {
+        return await raw.screenshot('jpeg')
+      } catch {
+        return null
+      }
+    },
+    async back(): Promise<void> {
+      await raw.evalExpr('history.back()')
+    },
+    async moveMouse(x: number, y: number): Promise<void> {
+      await raw.evalExpr(
+        `(() => { const el = document.elementFromPoint && document.elementFromPoint(${Math.floor(x)}, ${Math.floor(y)});` +
+          `(el || document).dispatchEvent(new MouseEvent('mousemove', { bubbles: true, clientX: ${Math.floor(x)}, clientY: ${Math.floor(y)} })); return null; })()`,
+      )
+    },
+  }
+  return withHarvestMethods(base, raw)
+}
+
+/** environment variable holding the bearer token; also accepted without the STREAM_ prefix. */
+const RELAY_TOKEN_ENV_CANDIDATES = ['STREAM_OMNI_USE_RELAY_TOKEN', 'OMNI_USE_RELAY_TOKEN'] as const
+
+export interface OmniUseBackendConfig {
+  backend?: string
+  relayUrl?: string
+  relayToken?: string
+  relayHost?: string
+  browser?: string
+  timeoutMs?: number
+  fetchImpl?: typeof fetch
+  env?: Readonly<Record<string, string | undefined>>
+  /** Override `~` for the `relays.json` fallback (tests). */
+  homeDir?: string
+}
+
+function readRelayEndpointFile(host: string, homeDir: string): { url?: string; token?: string } | null {
+  try {
+    const parsed = JSON.parse(readFileSync(join(homeDir, '.config', 'omni-use', 'relays.json'), 'utf8')) as unknown
+    if (!isRecord(parsed)) return null
+    const map = isRecord(parsed.relays) ? parsed.relays : isRecord(parsed.hosts) ? parsed.hosts : parsed
+    const entry = map[host]
+    if (typeof entry === 'string') {
+      const url = trimmedString(entry)
+      return url ? { url } : null
+    }
+    if (!isRecord(entry)) return null
+    const url = trimmedString(entry.url) ?? trimmedString(entry.baseUrl)
+    const token = trimmedString(entry.token)
+    return { ...(url ? { url } : {}), ...(token ? { token } : {}) }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Resolve the replay backend from `STREAM_BROWSER_BACKEND` + `STREAM_OMNI_USE_*` (or explicit
+ * config values). Returns `null` for the default `"extension"` backend; throws on an explicit
+ * but unusable omni-use config so the caller can log a clear reason.
+ */
+export function resolveOmniUseLauncherOptions(cfg: OmniUseBackendConfig = {}): OmniUseLauncherOptions | null {
+  const env = cfg.env ?? {}
+  const backend = String(cfg.backend ?? env.STREAM_BROWSER_BACKEND ?? 'extension').trim().toLowerCase()
+  if (backend === '' || backend === 'extension') return null
+  if (backend !== 'omni-use') {
+    throw new Error(`unknown browser backend "${backend}" (expected "extension" or "omni-use")`)
+  }
+
+  const relayHost = trimmedString(cfg.relayHost ?? env.STREAM_OMNI_USE_RELAY_HOST)
+  const fileEndpoint = relayHost ? readRelayEndpointFile(relayHost, cfg.homeDir ?? homedir()) : null
+  let relayUrl = trimmedString(cfg.relayUrl ?? env.STREAM_OMNI_USE_RELAY_URL) ?? fileEndpoint?.url
+  if (!relayUrl && relayHost) {
+    relayUrl = /^https?:\/\//i.test(relayHost) ? relayHost : `http://${relayHost}:8766`
+  }
+  if (!relayUrl) {
+    throw new Error('STREAM_BROWSER_BACKEND=omni-use requires STREAM_OMNI_USE_RELAY_URL (or STREAM_OMNI_USE_RELAY_HOST)')
+  }
+
+  let relayToken = trimmedString(cfg.relayToken)
+  if (!relayToken) {
+    for (const key of RELAY_TOKEN_ENV_CANDIDATES) {
+      relayToken = trimmedString(env[key])
+      if (relayToken) break
+    }
+  }
+  relayToken ??= fileEndpoint?.token
+
+  const browserRaw = String(cfg.browser ?? env.STREAM_OMNI_USE_BROWSER ?? 'chrome').trim().toLowerCase()
+  if (browserRaw !== 'chrome' && browserRaw !== 'edge') {
+    throw new Error(`unknown STREAM_OMNI_USE_BROWSER "${browserRaw}" (expected "chrome" or "edge")`)
+  }
+  const browser: OmniUseBrowser = browserRaw
+
+  return {
+    relayUrl: normalizeRelayUrl(relayUrl),
+    ...(relayToken ? { relayToken } : {}),
+    browser,
+    ...(cfg.timeoutMs != null ? { timeoutMs: cfg.timeoutMs } : {}),
+    ...(cfg.fetchImpl ? { fetchImpl: cfg.fetchImpl } : {}),
+  }
+}
+
+/**
+ * Build a `ReplayLauncher` over an omni-use HTTP relay.
+ *
+ * Launch opens a tab with `{ target: "browser:<browser>", kind: "tab-open", url }`; the returned
+ * raw handle addresses that tab as `browser:<browser>:<rawTabId>`. Closing sends `tab-close`.
+ */
+export function makeOmniUseLauncher(options: OmniUseLauncherOptions): ReplayLauncher {
+  const browser: OmniUseBrowser = options.browser ?? 'chrome'
+  const client = makeRelayClient(options)
+
+  const listTabs = async (): Promise<GroupTab[]> => {
+    const env = await client.post<unknown>('/v1/targets', { surface: 'browser' })
+    const payload = isRecord(env.data) ? env.data : {}
+    const nested = isRecord(payload.data) ? payload.data : {}
+    const list = Array.isArray(payload.targets)
+      ? payload.targets
+      : Array.isArray(nested.targets)
+        ? nested.targets
+        : []
+    const prefix = `browser:${browser}:`
+    const out: GroupTab[] = []
+    for (const raw of list) {
+      if (!isRecord(raw)) continue
+      const target = trimmedString(raw.target)
+      if (!target || !target.startsWith(prefix)) continue
+      const id = target.slice(prefix.length)
+      if (!/^\d+$/.test(id)) continue
+      out.push({
+        tabId: Number(id),
+        url: typeof raw.url === 'string' ? raw.url : '',
+        title: typeof raw.title === 'string' ? raw.title : '',
+        ...(raw.active === true ? { active: true } : {}),
+      })
+    }
+    return out
+  }
+
+  return {
+    driverFactory: (rawPage: unknown) => makeOmniUsePageDriver(rawPage as OmniUseRawPage),
+    listTabs,
+    async adopt(tabId: number) {
+      const rawTabId = String(tabId)
+      const rawPage = makeOmniRawPage(client, `browser:${browser}:${rawTabId}`, rawTabId)
+      return { page: rawPage.page, rawPage, close: async () => {} }
+    },
+    async launch(entryUrl: string, _waitUntil = 'domcontentloaded', _opts) {
+      const env = await client.post<unknown>('/v1/act', {
+        target: `browser:${browser}`,
+        kind: 'tab-open',
+        url: entryUrl,
+      })
+      const act = unwrapActEnvelope(env)
+      const data = act.data
+      const envTarget = typeof env.target === 'string' && env.target ? env.target : undefined
+      const reportedTarget = trimmedString(data.target) ?? trimmedString(act.raw.target) ?? envTarget
+      const prefix = `browser:${browser}:`
+      const fromTarget = reportedTarget?.startsWith(prefix) ? reportedTarget.slice(prefix.length) : undefined
+      const idString = (value: unknown): string | undefined => {
+        if (typeof value === 'string') return value.trim() || undefined
+        if (typeof value === 'number' && Number.isFinite(value)) return String(value)
+        return undefined
+      }
+      const rawTabId = idString(data.tabId)
+        ?? idString(data.rawTabId)
+        ?? idString(act.raw.tabId)
+        ?? idString(data.id)
+        ?? fromTarget
+      if (!rawTabId) {
+        throw new OmniUseRelayError('internal_error', `omni-use tab-open on browser:${browser} returned no tab id`)
+      }
+      const target = reportedTarget?.startsWith(prefix) ? reportedTarget : `${prefix}${rawTabId}`
+      const rawPage = makeOmniRawPage(client, target, rawTabId)
+      let closed = false
+      return {
+        page: rawPage.page,
+        rawPage,
+        close: async () => {
+          if (closed) return
+          closed = true
+          await client.act(target, { kind: 'tab-close' })
+        },
+      }
+    },
+  }
+}

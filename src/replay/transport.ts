@@ -69,6 +69,12 @@ export interface TransportDeps {
    * 上界那一条，见 GOTO_READY_BUDGET_MS）。可选：不给就是不留痕，测试里没人要看这个。
    */
   onDebug?: (entry: DebugEntry) => void
+  /**
+   * Optional network-observer relay override. The extension backend shares `extRelay` (CDP
+   * Network events keyed by extension tab id); the omni-use backend has no extension relay, so
+   * it supplies a factory returning `null` rather than silently subscribing to an unrelated tab.
+   */
+  relayFactory?: (rawPage: unknown) => ObserverRelay | null | undefined
 }
 
 /**
@@ -77,10 +83,16 @@ export interface TransportDeps {
  * cookies — that was CloakBrowser's tax for being a browser the user had never logged into.
  */
 export function resolveTransport(deps: TransportDeps): Transport {
+  const relayFactory = deps.relayFactory ?? (() => deps.extRelay)
   return {
     launcher: deps.extLauncher,
-    driverFactory: (rawPage) => makeExtPageDriver(rawPage as ExtRawPage, { onDebug: deps.onDebug }),
-    relayFactory: () => deps.extRelay,
+    // Prefer the launcher's own driver factory (the omni-use launcher builds an omni-use driver);
+    // the extension launcher's factory is the same makeExtPageDriver, so behavior is unchanged.
+    driverFactory: (rawPage) =>
+      deps.extLauncher?.driverFactory
+        ? deps.extLauncher.driverFactory(rawPage)
+        : makeExtPageDriver(rawPage as ExtRawPage, { onDebug: deps.onDebug }),
+    relayFactory: (rawPage) => relayFactory(rawPage) ?? undefined,
     evaluate: (rawPage, expression) => (rawPage as ExtRawPage).evalExpr(expression),
     screenshot: async (rawPage) => captureJpeg(rawPage as ExtRawPage),
     // Clip to the element's own box: read the rect in-page, then let the BROWSER crop. Doing it
