@@ -15,6 +15,7 @@ import { packagesPlugin } from './kernel/plugins/packages.ts'
 import { sourcesPlugin } from './kernel/plugins/sources.ts'
 import { credentialsPlugin } from './kernel/plugins/credentials.ts'
 import { storagePlugin } from './kernel/plugins/storage.ts'
+import { knowledgePlugin } from './kernel/plugins/knowledge.ts'
 import { eventsPlugin } from './kernel/plugins/events.ts'
 import { lazyNotify, type EventsService } from './events/service.ts'
 import { harvestPlugin } from './kernel/plugins/harvest.ts'
@@ -521,6 +522,9 @@ export async function bootstrap(
     }),
   })
   const stores = kernel.stores
+  // L3 双引擎结构化存储整域进内核：一个 SQLite 句柄（<dataDir>/knowledge.db）登记成 effect，
+  // 关停时随 `quiesceKernel` 关闭。住 storage 之后：没有谁会反向依赖它，保持装配序自然。
+  await kernel.plugin(knowledgePlugin, { dbPath: join(dataDir, 'knowledge.db'), log })
   const { dedup, itemStore, storyFold: storyFoldStore, contentCache, audioArchive: archive,
     sourceHealth, channels, seenStore, collections, watchProgress, downloadQueue,
     discoveredChannels } = stores

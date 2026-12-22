@@ -202,8 +202,34 @@ function overlay(base: McpExtras, overrides: Partial<McpExtras>): McpExtras {
   return Object.defineProperties(out, Object.getOwnPropertyDescriptors(overrides)) as McpExtras
 }
 
+function guardKnowledge(
+  knowledge: import('../knowledge/index.ts').KnowledgeMiddlewareStore,
+): import('../knowledge/index.ts').KnowledgeMiddlewareStore {
+  const deny = (action: string) => (): never => {
+    throw new NeedsBackendError(action)
+  }
+  // Reads (getSchema/listSchemas/queryRecords/queryGraph/get/renderForInjection) stay live;
+  // every mutating entry point rejects before it can touch knowledge.db.
+  const beliefs = Object.assign(Object.create(knowledge.beliefs) as object, {
+    insert: deny('stream_query_graph'),
+    reinforce: deny('stream_query_graph'),
+    applySupersede: deny('stream_query_graph'),
+    runDecay: deny('stream_query_graph'),
+  })
+  const schemas = Object.assign(Object.create(knowledge.schemas) as object, {
+    registerSchema: deny('stream_schema_register'),
+    writeRecords: deny('stream_query_records'),
+  })
+  return Object.assign(Object.create(knowledge) as object, {
+    ingestToSchemaOrGraph: deny('stream_query_graph'),
+    beliefs,
+    schemas,
+  }) as unknown as import('../knowledge/index.ts').KnowledgeMiddlewareStore
+}
+
 function guardExtras(extras: McpExtras): McpExtras {
   return overlay(extras, {
+    knowledge: extras.knowledge ? guardKnowledge(extras.knowledge) : undefined,
     // extract 现在过 digest 层(extract-digest.ts)返回 Promise<unknown> ——同 netdisk.applySpec
     // 下面那条理由：plain guard() 会在调用方拿到 promise 之前就同步抛，`await`/`.rejects` 接不住。
     extract: extras.extract ? asyncGuard('extract') : undefined,
