@@ -141,6 +141,16 @@ export interface AppConfig {
     docker_host?: string
     /** RSSHub 本地 checkout 的 pkg 路径（`RSSHUB_PKG`，开发档才用）。 */
     rsshub_pkg?: string
+    /** 浏览器采集后端：`extension`（默认，扩展中继）| `omni-use`（omni-use HTTP Relay）。 */
+    browser_backend?: string
+    /** omni-use relay 基地址（`STREAM_OMNI_USE_RELAY_URL`）。 */
+    omni_use_relay_url?: string
+    /** omni-use relay Bearer token（`STREAM_OMNI_USE_RELAY_TOKEN` / `OMNI_USE_RELAY_TOKEN`）。 */
+    omni_use_relay_token?: string
+    /** 按 host 从 `~/.config/omni-use/relays.json` 解析 relay（`STREAM_OMNI_USE_RELAY_HOST`）。 */
+    omni_use_relay_host?: string
+    /** omni-use 驱动的浏览器（`chrome` 默认 | `edge`）。 */
+    omni_use_browser?: string
   }
   /** base url of the MinerU document-parsing backend; unset → MINERU_URL env or the
    *  bootstrap-injected plugin target (compose mode: container DNS). A remote relay

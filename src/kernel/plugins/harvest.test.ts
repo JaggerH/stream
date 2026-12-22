@@ -23,6 +23,10 @@ async function mount(opts: {
   seed?: (packagesDir: string) => void
   /** 绑定 id → 设备 id：device 档的 `extRelays.pick` 靠它把设备映射到自己的绑定。 */
   bindings?: Record<string, string>
+  /** 部署环境（浏览器后端选择）。 */
+  env?: Record<string, string>
+  /** omni-use relay 的假 fetch（离线测试）。 */
+  omniUseFetch?: typeof fetch
 } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'stream-harvest-'))
   const packagesDir = join(root, 'packages')
@@ -51,6 +55,8 @@ async function mount(opts: {
     // 与 bootstrap 同一条接线：`call` 步骤的取址 + standby 唤醒。
     backendTargets: kernel.packages.targets,
     ...(opts.llmForTask && { llmForTask: opts.llmForTask }),
+    ...(opts.env && { env: opts.env }),
+    ...(opts.omniUseFetch && { omniUseFetch: opts.omniUseFetch }),
     ...(opts.bindings && {
       extBindings: {
         get: (id: string) => (opts.bindings![id] ? { deviceId: opts.bindings![id]! } : undefined),
@@ -177,6 +183,40 @@ describe('harvestPlugin', () => {
   })
 
   // 接缝 4：desktopDriver 每次现判注册表里有没有桌面设备，不是启动那一刻的快照。
+  it('STREAM_BROWSER_BACKEND=omni-use 选中 omni-use relay launcher，且 ensureHarvestBrowser 不要求扩展在线', async () => {
+    const seen: Array<Record<string, unknown>> = []
+    const fetchImpl = (async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      seen.push(body)
+      if (body.kind === 'tab-open') {
+        return new Response(JSON.stringify({
+          ok: true,
+          data: { kind: 'tab-open', sideEffectDelivered: 'yes', data: { tabId: '7', target: 'browser:chrome:7' } },
+        }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response(JSON.stringify({ ok: true, data: { kind: body.kind, data: {} } }), {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      })
+    }) as unknown as typeof fetch
+    const { kernel } = await mount({
+      env: { STREAM_BROWSER_BACKEND: 'omni-use', STREAM_OMNI_USE_RELAY_URL: 'http://relay.test:8766' },
+      omniUseFetch: fetchImpl,
+    })
+    const h = kernel.harvest
+    // 没连扩展也不该抛（默认扩展后端会抛 ExtRelayDisconnected）。
+    await expect(h.ensureHarvestBrowser()).resolves.toBeUndefined()
+    const launched = await h.extLauncher.launch('https://entry.test')
+    expect(seen[0]).toEqual({ target: 'browser:chrome', kind: 'tab-open', url: 'https://entry.test' })
+    expect((launched.rawPage as { target?: string }).target).toBe('browser:chrome:7')
+    // Transport 的 driverFactory 取自 omni-use launcher（带共享的采集编排层动词）。
+    const driver = h.transport.driverFactory(launched.rawPage)
+    expect(typeof driver.readState).toBe('function')
+    await launched.close()
+    expect(seen.at(-1)).toEqual({ target: 'browser:chrome:7', kind: 'tab-close' })
+    await quiesceKernel(kernel)
+  })
+
   it('desktopDriver 每次现判是否有桌面设备在线', async () => {
     const { kernel } = await mount()
     const h = kernel.harvest

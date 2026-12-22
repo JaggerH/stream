@@ -19,6 +19,8 @@ import { BrowserCapabilityStore } from '../../browser/capability-store.ts'
 import { discoverChromeCandidates, nodeDiscoverFs } from '../../browser/discover-chrome.ts'
 import { harvestBrowserStatus, type HarvestBrowserStatus } from '../../browser/harvest-browser.ts'
 import { makeExtensionLauncher } from '../../replay/browser-ext.ts'
+import { makeOmniUseLauncher, resolveOmniUseLauncherOptions } from '../../replay/omni-use-launcher.ts'
+import type { ReplayLauncher } from '../../replay/browser-fetch.ts'
 import { callPluginService } from '../../replay/call-service.ts'
 import type { PluginTargets } from '../../plugins/plugin-target.ts'
 import { makeDesktopDriver, type DesktopDriver, type EnsureAppSpec } from '../../replay/desktop-driver.ts'
@@ -73,8 +75,8 @@ export interface HarvestService {
     status(): Promise<HarvestBrowserStatus>
     select(exe: string): Promise<HarvestBrowserStatus>
   }
-  /** ext-cdp ReplayLauncher over that relay — `launch(url).rawPage.evalExpr` 供临时求值。 */
-  extLauncher: ReturnType<typeof makeExtensionLauncher>
+  /** ReplayLauncher over the selected browser backend (ext-cdp relay by default, omni-use when configured). */
+  extLauncher: ReplayLauncher
   /** 原生窗口驱动。**没连 Stream Desktop 时返回 undefined**——调用方据此报「桌面这一档不可用」，
    *  而不是静默降级。**每次调用现判注册表里有没有桌面设备**，不是启动那一刻的快照。 */
   desktopDriver: () => DesktopDriver | undefined
@@ -212,6 +214,16 @@ export interface HarvestConfig {
    * 缺席（stream.db 打不开）= 本机多节点照常，只是没有默认节点、不留节点记录。
    */
   nodes?: Pick<import('../../devices/node-store.ts').NodeStore, 'seen' | 'defaultOf'>
+  /** 部署环境（STREAM_BROWSER_BACKEND / STREAM_OMNI_USE_* 等）。库入口不读 process.env，由 bootstrap 递进来。 */
+  env?: Readonly<Record<string, string | undefined>>
+  /** 显式的浏览器后端选择（缺省读 env.STREAM_BROWSER_BACKEND；"extension" 为默认）。 */
+  browserBackend?: string
+  omniUseRelayUrl?: string
+  omniUseRelayToken?: string
+  omniUseRelayHost?: string
+  omniUseBrowser?: string
+  omniUseFetch?: typeof fetch
+  omniHomeDir?: string
 }
 
 /**
@@ -275,7 +287,27 @@ export const harvestPlugin = {
     // 本机的中继门面：每次调用解析到一个节点（见 `LocalExtRelay` 头注）。采集的 Transport / launcher 都建在
     // 它上面——执行内钉住的节点就是这次执行的全部浏览器操作落点。
     const extRelay = extRelays.local
-    const extLauncher = makeExtensionLauncher(extRelay, { onDebug: config.onDebug })
+    // Replay backend selection: default is the extension relay (zero regression). When
+    // STREAM_BROWSER_BACKEND=omni-use (with a relay URL/host), open tabs through the omni-use HTTP
+    // relay instead and never require the Chrome extension to be connected.
+    let omniLauncher: ReplayLauncher | null = null
+    try {
+      const omniOptions = resolveOmniUseLauncherOptions({
+        ...(config.browserBackend !== undefined ? { backend: config.browserBackend } : {}),
+        ...(config.omniUseRelayUrl !== undefined ? { relayUrl: config.omniUseRelayUrl } : {}),
+        ...(config.omniUseRelayToken !== undefined ? { relayToken: config.omniUseRelayToken } : {}),
+        ...(config.omniUseRelayHost !== undefined ? { relayHost: config.omniUseRelayHost } : {}),
+        ...(config.omniUseBrowser !== undefined ? { browser: config.omniUseBrowser } : {}),
+        ...(config.env ? { env: config.env } : {}),
+        ...(config.omniUseFetch ? { fetchImpl: config.omniUseFetch } : {}),
+        ...(config.omniHomeDir ? { homeDir: config.omniHomeDir } : {}),
+      })
+      if (omniOptions) omniLauncher = makeOmniUseLauncher(omniOptions)
+    } catch (error) {
+      log(`[stream] browser backend 配置无效，回退到扩展中继：${error instanceof Error ? error.message : String(error)}`)
+    }
+    const usingOmniUse = omniLauncher !== null
+    const extLauncher: ReplayLauncher = omniLauncher ?? makeExtensionLauncher(extRelay, { onDebug: config.onDebug })
     // host-desktop Engine 中继：每台设备一条（`hello` 报身份），serve.ts 用 attachHostRelay 把
     // /api/host 挂到 http server。没有桌面设备在线时 desktopDriver 返 undefined → kind:'desktop'
     // source 以 miss 落档（不抛）：前置条件不在就是 miss，不是故障。
@@ -313,7 +345,13 @@ export const harvestPlugin = {
     //
     // Single transport seam (CP1): the session manager, the executor and look/act/shot all read
     // the page through this one object rather than each holding a Playwright page.
-    const transport = resolveTransport({ extLauncher, extRelay, onDebug: config.onDebug })
+    const transport = resolveTransport({
+      extLauncher,
+      extRelay,
+      onDebug: config.onDebug,
+      // omni-use has no extension CDP network-event stream; don't subscribe an unrelated ext tab.
+      ...(usingOmniUse ? { relayFactory: () => null } : {}),
+    })
     // 每条绑定一个 Transport，按需建、建了就留（无状态，留着只省一次构造）。被撤销的绑定，
     // registry 已经忘了它的 relay，这里的旧 Transport 发命令会拿到 ExtRelayDisconnected。
     // 兼容槽 `local` 也按绑定建在它自己那条 relay 上，不借门面：lane 记着的绑定是哪条，命令就去哪条。
@@ -322,7 +360,12 @@ export const harvestPlugin = {
       let t = transports.get(bindingId)
       if (!t) {
         const relay = extRelays.relay(bindingId)
-        t = resolveTransport({ extLauncher: makeExtensionLauncher(relay, { onDebug: config.onDebug }), extRelay: relay, onDebug: config.onDebug })
+        t = resolveTransport({
+          extLauncher: usingOmniUse ? extLauncher : makeExtensionLauncher(relay, { onDebug: config.onDebug }),
+          extRelay: relay,
+          onDebug: config.onDebug,
+          ...(usingOmniUse ? { relayFactory: () => null } : {}),
+        })
         transports.set(bindingId, t)
       }
       return t
@@ -640,6 +683,8 @@ export const harvestPlugin = {
      * 那个 500ms 轮询有 deadline 自止，所以不进 effect。
      */
     const ensureHarvestBrowser = async (): Promise<void> => {
+      // omni-use relay owns the browser connection — no Chrome extension has to be connected.
+      if (usingOmniUse) return
       // 落在配对绑定上的执行：那个 Chrome 在别的机器上，这里唤不起它——在线就过，不在线就是环境没就绪。
       // 本机的（兼容槽或某个节点）往下走：门面的 `connected` 看的就是这次执行解析到的那一条。
       const bindingId = bindingOf()

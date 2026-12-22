@@ -13,6 +13,7 @@ import type { Observation, StateGraph } from './state-graph.ts'
 import { DEFAULT_BUDGET } from './state-machine.ts'
 import { captureBrowserScene, type Scene } from './scene.ts'
 import type { RepairRunner } from './repair-runner.ts'
+import { isEnvironmentUnavailable } from '../../shared/failure/environment.ts'
 
 /**
  * 撞上一个已声明为死路的全局状态（CF 封禁页那种）——这一趟没有出路，直接终止。
@@ -618,6 +619,9 @@ async function runEvaluateStep(ctx: StepContext, step: EvaluateStep, index: numb
     try {
       body = await evalWithDetachRetry(driver, expr)
     } catch (e) {
+      // Relay/browser unavailable (e.g. omni-use relay offline) is an environment failure, not
+      // recipe drift: never wrap it into EvaluateDriftError (which would quarantine the source).
+      if (isEnvironmentUnavailable(e)) throw e
       const msg = e instanceof Error ? e.message : String(e)
       // 输入错误排在 drift 前面：recipe 自报「调用方给的输入不成立」（见 INPUT_ERROR_PREFIX）
       // 就**不许**落到 EvaluateDriftError —— 那一档会记漂移，三次把一份完好的 recipe 关进隔离。
@@ -1201,6 +1205,7 @@ export class RecipeRunner {
         // 空收成自带结论（drift / blocked），但仍要走完下面那套认领现场——它只是换了个出口。
         : error instanceof EmptyHarvestError ? error.outcome
         : error instanceof EvaluateInputError ? 'inputError'
+        : isEnvironmentUnavailable(error) ? 'unavailable'
         : error instanceof FeatureDriftError || error instanceof EvaluateDriftError ? 'drift'
         : 'blocked'
       // **失败之后补一次撞墙探测。** 登录墙/拦截页只在 entry 那一刻看过一次，而**它多半是被
@@ -1271,7 +1276,9 @@ export class RecipeRunner {
       // 现场取证：**在 restore / 释放 lease 之前**抓。一次 one-shot 运行失败后 tab 立刻关掉，
       // 现场就没了 —— 剩下一句 reason，而 reason 只说"什么没发生"，从不说"当时页面是什么样"。
       // 排查 groq 那条链路的整整一晚，每一次弯路都是从这里开始的：看不见，就只能猜。
-      const scene = outcome === 'cancelled' ? undefined : await captureScene(driver, recipe.entryUrl)
+      const scene = outcome === 'cancelled' || outcome === 'unavailable'
+        ? undefined
+        : await captureScene(driver, recipe.entryUrl)
       // best-effort context restore — a failed detail open must not leave the
       // persistent tab parked on the target page for the next lease
       await restore(async (fn) => { await fn().catch(() => {}) })

@@ -44,4 +44,22 @@ describe('deploymentFromEnv（收编后的全量键）', () => {
     expect(d.docker_host).toBe('unix:///run/docker.sock')
     expect(d.rsshub_pkg).toBe('/x/rsshub/lib/pkg.ts')
   })
+
+  it('浏览器后端 env 键：STREAM_BROWSER_BACKEND 与 STREAM_OMNI_USE_*', () => {
+    const d = deploymentFromEnv(env({
+      STREAM_BROWSER_BACKEND: 'omni-use',
+      STREAM_OMNI_USE_RELAY_URL: 'http://cortana:8766',
+      STREAM_OMNI_USE_RELAY_TOKEN: 'tok',
+      STREAM_OMNI_USE_RELAY_HOST: 'cortana',
+      STREAM_OMNI_USE_BROWSER: 'edge',
+    }))
+    expect(d.browser_backend).toBe('omni-use')
+    expect(d.omni_use_relay_url).toBe('http://cortana:8766')
+    expect(d.omni_use_relay_token).toBe('tok')
+    expect(d.omni_use_relay_host).toBe('cortana')
+    expect(d.omni_use_browser).toBe('edge')
+    // 缺省时不带这些键（默认 extension 行为不变）
+    expect(deploymentFromEnv(env()).browser_backend).toBeUndefined()
+    expect(deploymentFromEnv(env()).omni_use_relay_url).toBeUndefined()
+  })
 })
