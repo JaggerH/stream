@@ -1,4 +1,4 @@
-# Stream backend+frontend image (one image, two commands). Bakes in the native deps so nothing
+# Stream headless backend image (one image, one command). Bakes in the native deps so nothing
 # is installed at runtime: node deps incl. native better-sqlite3 (.node) + esbuild, built during
 # `pnpm install` because pnpm-workspace.yaml allowlists them.
 #
@@ -26,12 +26,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
 RUN corepack enable
 WORKDIR /app
 
-# Workspace manifests first (cached dep layer). This is a pnpm workspace (pnpm-workspace.yaml
-# lists `app`), so --frozen-lockfile needs the workspace manifest AND every member's package.json
-# or it errors on lockfile mismatch. With the manifests present the install succeeds and — thanks
-# to onlyBuiltDependencies in pnpm-workspace.yaml — builds better-sqlite3 + esbuild in place.
+# Dependency manifest first (cached dep layer). The human Web UI (app/) is retired, so the
+# root package is the only workspace importer; pnpm install therefore needs just these three
+# manifests and builds better-sqlite3 + esbuild in place via pnpm-workspace.yaml allowBuilds.
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
-COPY app/package.json app/package.json
 RUN pnpm install --frozen-lockfile
 
 # prod source; dev overlays a bind-mount + reload command on top of this.

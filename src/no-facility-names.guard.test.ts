@@ -124,8 +124,6 @@ const CAPABILITIES = join(REPO, 'capabilities')
 const ROOTS: Array<{ root: string; min: number }> = [
   { root: 'src', min: 200 },
   { root: 'shared', min: 30 },
-  { root: 'app/src', min: 200 },
-  { root: 'extension/src', min: 20 },
   { root: 'hosts/dsh/src', min: 20 },
   ...readdirSync(CAPABILITIES)
     .filter((d) => statSync(join(CAPABILITIES, d, 'src'), { throwIfNoEntry: false })?.isDirectory())
@@ -133,10 +131,7 @@ const ROOTS: Array<{ root: string; min: number }> = [
 ]
 
 /** 按**完整路径**豁免的生成物。不按目录名豁免——放宽成目录名，就等于在源码里挖一个不报警的口子。 */
-const GENERATED = new Set([
-  // RSSHub 全站命名空间 → 域名的生成表（文件头写着生成脚本 scripts/gen-source-domains.mjs）：整网目录，不是站点知识。
-  'app/src/lib/source-domains.ts',
-])
+const GENERATED = new Set<string>()
 
 function* walk(dir: string): Generator<string> {
   for (const name of readdirSync(dir)) {

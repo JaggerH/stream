@@ -13,7 +13,7 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { createHash, createHmac } from 'node:crypto'
 import { EXT_ORIGIN, PairingFailed, RELAY_PROTOCOL, ServerNotTrusted, bindingProof, pairWithCode, verifyServer } from './pairing.ts'
-import { STREAM_EXTENSION_ID } from '../ext-id.ts'
+import { STREAM_EXTENSION_ID } from '../../shared/browser-relay/extension-id.ts'
 import { VERIFY_PREFIX } from '../../shared/browser-relay/wire.ts'
 
 const TOKEN = 'a'.repeat(64)

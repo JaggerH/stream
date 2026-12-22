@@ -32,17 +32,10 @@ pkill -f 'tsx.*src/serve.ts' 2>/dev/null
 kill_port "${STREAM_PORT:-8900}"
 kill_port 4555
 
-# 2. :5273 曾经是老版 UI 的 Vite。那套已经下线，这里仍然收一次——存量的开发机上可能还留着
-#    一个上一代 dev.sh 起的监听者，收掉它比让它继续占着口好。
-kill_port 5273
-
-# 3. 扩展热重载的 WXT dev server（:5279）。收掉它只是停掉「监视 + 推重载」，不碰浏览器里
-#    已装载的扩展 —— 那是用户 profile 里的东西，dev 收摊无权动。
-kill_port 5279
-pkill -f 'wxt.*extension' 2>/dev/null
+# 2. 老版 UI / 扩展热重载的遗留 dev server（:5273 / :5279）已经下线，不再主动清理。
 
 # 4. stale serve lock
 rm -f /tmp/stream-serve.pid
 
-echo "[dev-stop] cleaned: stream-back.service + backend cage(${UNIT}.scope) + ports(8900/4555/5273/5279) + lock"
+echo "[dev-stop] cleaned: stream-back.service + backend cage(${UNIT}.scope) + ports(8900/4555) + lock"
 exit 0

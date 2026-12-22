@@ -14,7 +14,7 @@ handle /ws {
 handle /_p/* {
 	reverse_proxy serve-backend:4555
 }
-# 兜底全给后端：界面是后端那扇门自己发的那张独立正门页（src/http/standalone-page.ts），
+# 兜底全给后端：Web 时间线 UI 已退役，后端是无头数据/API 服务（GET / 回 headless JSON 状态），
 # 自托管因此只剩后端一个服务。
 handle {
 	reverse_proxy serve-backend:4555

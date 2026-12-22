@@ -18,7 +18,7 @@
  * 网页仍然伪造不了它。要换成另一个专属 Origin，得改服务端的门（网关），那是计划之外的事。
  */
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
-import { STREAM_EXTENSION_ID } from '../ext-id.ts'
+import { STREAM_EXTENSION_ID } from '../../shared/browser-relay/extension-id.ts'
 import { RELAY_PROTOCOL, VERIFY_PREFIX } from '../../shared/browser-relay/wire.ts'
 
 export { RELAY_PROTOCOL }

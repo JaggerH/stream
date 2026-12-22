@@ -9,7 +9,7 @@
  *
  * The harvest-specific orchestration verbs (`openItem`, `openTarget`, `readItems`, `readState`,
  * `readViewport`, `findCard`) are NOT reimplemented here: they come from
- * `withHarvestMethods` in `browser-ext-drive.ts`, sharing the exact same in-page expressions as
+ * `withHarvestMethods` in `harvest-page.ts`, sharing the exact same in-page expressions as
  * the extension driver. This file owns only the transport + translation layer.
  */
 import { readFileSync } from 'node:fs'
@@ -20,8 +20,7 @@ import type { PageDriver } from './actions.ts'
 import { ChallengedError, WalledError } from './actions.ts'
 import type { PageDriver as BasePageDriver } from '../../shared/browser-relay/page-driver.ts'
 import type { ResolvedFetch } from './interpret.ts'
-import { buildExpression } from './browser-ext.ts'
-import { withHarvestMethods } from './browser-ext-drive.ts'
+import { buildExpression, withHarvestMethods } from './harvest-page.ts'
 import type { GroupTab } from '../../shared/browser-relay/relay.ts'
 import { isActionFailureCode, type ActionFailureCode, type ActionReceipt } from '../../shared/browser-relay/actionability.ts'
 import { EnvironmentUnavailableError } from '../../shared/failure/environment.ts'
@@ -623,8 +622,12 @@ export function makeOmniUsePageDriver(raw: OmniUseRawPage): PageDriver {
   return withHarvestMethods(base, raw)
 }
 
-/** environment variable holding the bearer token; also accepted without the STREAM_ prefix. */
-const RELAY_TOKEN_ENV_CANDIDATES = ['STREAM_OMNI_USE_RELAY_TOKEN', 'OMNI_USE_RELAY_TOKEN'] as const
+/** Environment variable holding the bearer token; STREAM_ and unprefixed OMNI_USE_* are accepted. */
+const RELAY_TOKEN_ENV_KEYS = [
+  'STREAM_OMNI_USE_RELAY_TOKEN',
+  'OMNI_USE_RELAY_TOKEN',
+  'OMNI_USE_TOKEN',
+] as const
 
 export interface OmniUseBackendConfig {
   backend?: string
@@ -639,66 +642,94 @@ export interface OmniUseBackendConfig {
   homeDir?: string
 }
 
-function readRelayEndpointFile(host: string, homeDir: string): { url?: string; token?: string } | null {
+function pickRelayEndpoint(entry: unknown): { url?: string; token?: string } | null {
+  if (typeof entry === 'string') {
+    const url = trimmedString(entry)
+    return url ? { url } : null
+  }
+  if (!isRecord(entry)) return null
+  const url = trimmedString(entry.url) ?? trimmedString(entry.baseUrl)
+  const token = trimmedString(entry.token)
+  return url || token ? { ...(url ? { url } : {}), ...(token ? { token } : {}) } : null
+}
+
+/**
+ * Read `~/.config/omni-use/relays.json`. With a host, return that host's entry; without one,
+ * prefer an explicit `default` entry and otherwise accept the sole configured relay (matching
+ * omni-use's relays.json convention of `{ "<host>": { url, token } }` or `{ relays: { ... } }`).
+ */
+function readRelayEndpointFile(host: string | undefined, homeDir: string): { url?: string; token?: string } | null {
   try {
     const parsed = JSON.parse(readFileSync(join(homeDir, '.config', 'omni-use', 'relays.json'), 'utf8')) as unknown
     if (!isRecord(parsed)) return null
     const map = isRecord(parsed.relays) ? parsed.relays : isRecord(parsed.hosts) ? parsed.hosts : parsed
-    const entry = map[host]
-    if (typeof entry === 'string') {
-      const url = trimmedString(entry)
-      return url ? { url } : null
-    }
-    if (!isRecord(entry)) return null
-    const url = trimmedString(entry.url) ?? trimmedString(entry.baseUrl)
-    const token = trimmedString(entry.token)
-    return { ...(url ? { url } : {}), ...(token ? { token } : {}) }
+    if (host) return pickRelayEndpoint(map[host])
+    const def = pickRelayEndpoint(map.default)
+    if (def) return def
+    const entries = Object.values(map)
+      .map(pickRelayEndpoint)
+      .filter((e): e is { url?: string; token?: string } => !!e && !!e.url)
+    return entries.length === 1 ? entries[0]! : null
   } catch {
     return null
   }
 }
 
 /**
- * Resolve the replay backend from `STREAM_BROWSER_BACKEND` + `STREAM_OMNI_USE_*` (or explicit
- * config values). Returns `null` for the default `"extension"` backend; throws on an explicit
- * but unusable omni-use config so the caller can log a clear reason.
+ * Resolve the browser replay backend from `STREAM_BROWSER_BACKEND` + `OMNI_USE_*` /
+ * `STREAM_OMNI_USE_*` env vars (or config values). The default backend is `omni-use`; the
+ * Chrome extension backend is retired. Throws a clear, actionable error when no omni-use relay
+ * is configured (URL/host env or `~/.config/omni-use/relays.json`).
  */
-export function resolveOmniUseLauncherOptions(cfg: OmniUseBackendConfig = {}): OmniUseLauncherOptions | null {
+export function resolveOmniUseLauncherOptions(cfg: OmniUseBackendConfig = {}): OmniUseLauncherOptions {
   const env = cfg.env ?? {}
-  const backend = String(cfg.backend ?? env.STREAM_BROWSER_BACKEND ?? 'extension').trim().toLowerCase()
-  if (backend === '' || backend === 'extension') return null
-  if (backend !== 'omni-use') {
-    throw new Error(`unknown browser backend "${backend}" (expected "extension" or "omni-use")`)
+  const backend = String(cfg.backend ?? env.STREAM_BROWSER_BACKEND ?? 'omni-use').trim().toLowerCase()
+  if (backend === 'extension') {
+    throw new Error(
+      'the Chrome extension browser backend is retired; omni-use is the default. ' +
+      'Configure an omni-use relay via OMNI_USE_RELAY_URL / STREAM_OMNI_USE_RELAY_URL or ' +
+      'OMNI_USE_RELAY_HOST / STREAM_OMNI_USE_RELAY_HOST (or ~/.config/omni-use/relays.json).',
+    )
+  }
+  if (backend !== '' && backend !== 'omni-use') {
+    throw new Error(`unknown browser backend "${backend}" (expected "omni-use")`)
   }
 
-  const relayHost = trimmedString(cfg.relayHost ?? env.STREAM_OMNI_USE_RELAY_HOST)
-  const fileEndpoint = relayHost ? readRelayEndpointFile(relayHost, cfg.homeDir ?? homedir()) : null
-  let relayUrl = trimmedString(cfg.relayUrl ?? env.STREAM_OMNI_USE_RELAY_URL) ?? fileEndpoint?.url
+  const homeDir = cfg.homeDir ?? homedir()
+  const relayHost = trimmedString(cfg.relayHost ?? env.STREAM_OMNI_USE_RELAY_HOST ?? env.OMNI_USE_RELAY_HOST)
+  const fileEndpoint = readRelayEndpointFile(relayHost, homeDir)
+  let relayUrl = trimmedString(cfg.relayUrl)
+    ?? trimmedString(env.STREAM_OMNI_USE_RELAY_URL)
+    ?? trimmedString(env.OMNI_USE_RELAY_URL)
+    ?? fileEndpoint?.url
   if (!relayUrl && relayHost) {
     relayUrl = /^https?:\/\//i.test(relayHost) ? relayHost : `http://${relayHost}:8766`
   }
   if (!relayUrl) {
-    throw new Error('STREAM_BROWSER_BACKEND=omni-use requires STREAM_OMNI_USE_RELAY_URL (or STREAM_OMNI_USE_RELAY_HOST)')
+    throw new Error(
+      'omni-use browser backend requires a configured relay: set OMNI_USE_RELAY_URL ' +
+      '(or STREAM_OMNI_USE_RELAY_URL), OMNI_USE_RELAY_HOST (or STREAM_OMNI_USE_RELAY_HOST), ' +
+      'or add a relay entry to ~/.config/omni-use/relays.json — the retired Chrome extension ' +
+      'backend is no longer used',
+    )
   }
 
-  let relayToken = trimmedString(cfg.relayToken)
-  if (!relayToken) {
-    for (const key of RELAY_TOKEN_ENV_CANDIDATES) {
-      relayToken = trimmedString(env[key])
-      if (relayToken) break
-    }
+  let token = trimmedString(cfg.relayToken)
+  for (const key of RELAY_TOKEN_ENV_KEYS) {
+    if (token) break
+    token = trimmedString(env[key])
   }
-  relayToken ??= fileEndpoint?.token
+  token ??= fileEndpoint?.token
 
-  const browserRaw = String(cfg.browser ?? env.STREAM_OMNI_USE_BROWSER ?? 'chrome').trim().toLowerCase()
+  const browserRaw = String(cfg.browser ?? env.STREAM_OMNI_USE_BROWSER ?? env.OMNI_USE_BROWSER ?? 'chrome').trim().toLowerCase()
   if (browserRaw !== 'chrome' && browserRaw !== 'edge') {
-    throw new Error(`unknown STREAM_OMNI_USE_BROWSER "${browserRaw}" (expected "chrome" or "edge")`)
+    throw new Error(`unknown omni-use browser "${browserRaw}" (expected "chrome" or "edge")`)
   }
   const browser: OmniUseBrowser = browserRaw
 
   return {
     relayUrl: normalizeRelayUrl(relayUrl),
-    ...(relayToken ? { relayToken } : {}),
+    ...(token ? { relayToken: token } : {}),
     browser,
     ...(cfg.timeoutMs != null ? { timeoutMs: cfg.timeoutMs } : {}),
     ...(cfg.fetchImpl ? { fetchImpl: cfg.fetchImpl } : {}),

@@ -1,7 +1,7 @@
 /**
- * HTTP + WS backend entry. Serves the REST API + live WS channel and runs the
- * scheduler in the background. The panel bundles (or any client) talk to this.
- * Logs to stdout.
+ * Headless HTTP + WS backend entry. Serves the REST API, MCP endpoint and live WS
+ * channel and runs the scheduler in the background. No Web timeline UI / SPA is
+ * served (`GET /` returns a minimal headless JSON status). Logs to stdout.
  */
 import './load-env.ts' // make .env the backend secret source (RSSHub telegram session, etc.)
 // owned-outbound 必须在任何 facility（尤其内嵌 RSSHub，其 request-rewriter 会 patch 全局 fetch /

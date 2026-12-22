@@ -93,7 +93,7 @@ stream recipe run qq-send --param contact=Alice --param message="on my way" --ye
 Without `--yes` it only reports what it would do (target app / target site / parameters), exits
 with code 2, and executes nothing. Exit codes: 0 done · 1 ran but no landing receipt was read ·
 2 usage or parameters · 3 did not finish cleanly (**the action may be partly done** — check the
-target app first) · 4 environment (Stream Desktop / the Chrome extension not connected / login
+target app first) · 4 environment (Stream Desktop / omni-use relay not configured / login
 required) · 5 backend unreachable. With `--json`, stdout carries exactly one JSON document.
 
 **To schedule it**: create a task in the scheduling center at <http://127.0.0.1:8900>, with command
@@ -110,39 +110,28 @@ not move on** — every failure mode on this path is silent (guest-level data, a
 gets scheduled, a capability that shows as available but fails when run), and moving on only
 carries a silent failure further.
 
-### 1. Install the Chrome extension — skipping it fails silently
+### 1. Configure the omni-use browser relay — skipping it fails silently
 
-Harvesting **borrows the login state of your own browser** (Stream ships no browser and never
-touches your passwords). Without the extension, sites like Xiaohongshu / Bilibili / Douyin only
-return what a guest can see — **no error, just less and shallower content**.
-
-Opening <http://127.0.0.1:8900> for the first time walks you through it. To do it by hand:
-
-```bash
-curl -s -X POST 127.0.0.1:8900/api/extension/materialize    # → {"dir":"…/.stream/extension"}
-```
-
-Take that `dir` to Chrome: `chrome://extensions` → turn on **Developer mode** (top right) →
-**Load unpacked** → pick that directory. (Chrome removed `--load-extension` in 137, so there is no
-command-line install; the GUI is the only way.)
-
-Before it can connect to the backend, the extension gets a key from the local **Stream Desktop**
-process (the executable is `stream-desktop`). The backend registers it with Chrome and launches it
-on startup — nothing extra to install; a startup log line `[stream-desktop] host-agent → <path>`
-means registration succeeded. **Windows and macOS both have this helper** (on Linux the backend
-logs a warning, the extension cannot pair, and harvesting is guest-level only). On macOS it only
-does the pairing — the extension still gets its key and harvesting carries your login state;
-**driving native desktop windows is Windows-only**.
-
-**Check** (the only trustworthy one — ignore the icon in Chrome):
+Harvesting **borrows the login state of your own browser** through the `omni-use` relay
+(Stream ships no browser and never touches your passwords). Without a configured relay, sites
+like Xiaohongshu / Bilibili / Douyin only return what a guest can see — **no error, just less and
+shallower content**. The legacy Chrome extension backend is retired.
 
 ```bash
-curl -s 127.0.0.1:8900/api/browser-capability     # → {"state":"ready","connected":true,…}
+export OMNI_USE_RELAY_URL=http://127.0.0.1:8766      # or OMNI_USE_RELAY_HOST=cortana
+# OMNI_USE_RELAY_HOST resolves named hosts from ~/.config/omni-use/relays.json;
+# optional token: OMNI_USE_TOKEN (or STREAM_OMNI_USE_RELAY_TOKEN)
 ```
 
-- `"never-seen"` = never connected → not installed yet, or installed in a different Chrome.
-- `"disconnected"` = installed, not connected right now → click the extension icon to wake it
-  (Chrome puts it to sleep, especially after a backend restart).
+**Check** (health reports the active browser backend; legacy relay diagnostics remain available):
+
+```bash
+curl -s 127.0.0.1:8900/api/health              # → {"ok":true,…,"browserBackend":"omni-use"}
+curl -s 127.0.0.1:8900/api/browser-capability  # legacy relay state; {"state":"never-seen",…} when no legacy relay is connected
+```
+
+If the relay is unreachable, Harvest runs fail with an actionable `omni-use` configuration error
+rather than looking for the retired Chrome extension.
 
 ### 2. Subscribe your first stream — remember to give it a channel
 

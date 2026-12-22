@@ -83,7 +83,7 @@ TrendRadar 类公开热榜覆盖只做**洁净室协议兼容**——不拷贝�
 ## 架构演进说明
 
 Stream 正在从可自托管的信息流应用演进为**纯 Headless 数据中台**。旧 Web 时间线 UI、多 Tab
-阅读器与内置 Chrome 扩展中继已进入**维护 / 废弃**阶段并将逐步移除；浏览器与动态页采集统一
+阅读器与内置 Chrome 扩展中继已在 M1-B 移除；浏览器与动态页采集统一
 移交 `omni-use`，面向人的交互与审批交由 `StreamLine` / Orca。迁移完成前，下文现有的运行时、
 API 与上手步骤仍描述当前随包发布的行为。目标架构与里程碑见
 **[docs/design/stream-data-middleware.md](docs/design/stream-data-middleware.md)**。
@@ -128,7 +128,7 @@ connected (`/api/browser-capability` is not "ready"), walk me through loading it
 | 它真采到东西了吗 | `POST /api/streams/<id>/refresh` | `fetched > 0` **且** `written > 0` |
 | 这个能力现在能用吗 | `curl -s 127.0.0.1:8900/api/conversion-kinds` | 那条的 `available` / `branches.*` 为 true |
 
-- **没装 Chrome 扩展，要登录的站点只回游客看得见的内容——而且不报错。** 采集借的是你自己浏览器的
+- **没配置 omni-use relay，要登录的站点只回游客看得见的内容——而且不报错。** 采集经 omni-use 借的是你自己浏览器的
   登录态；Stream 不自带浏览器，也不存你的密码。
 - **建流时带上 `channel_id`。** 不属于任何频道的流这次会跑，重启之后就没了。
 - **`fetched: 0` 不等于「没有新内容」**——更常见的是源解析不到、参数不对、或者缺登录态。
@@ -229,7 +229,7 @@ curl -s http://127.0.0.1:8900/api/health     # 起来了就是 {"ok":true}
 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | 从源码跑、日常运维、发布形态 |
 | [docs/GATEWAY.md](docs/GATEWAY.md) | 插件网关与端口规则 |
 | [docs/AGENT-TOOLING.md](docs/AGENT-TOOLING.md) | 给对话 agent 加工具，并验证它真的照做 |
-| [extension/README.md](extension/README.md) | 浏览器扩展 |
+| [docs/changes/stream-m1b-headless-omni.md](docs/changes/stream-m1b-headless-omni.md) | M1-B Headless 去壳与 omni-use 迁移报告 |
 
 ## 状态
 

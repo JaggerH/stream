@@ -322,6 +322,8 @@ export interface HttpDeps {
   extRelayStatus?: () => { connected: boolean; since: string | null }
   /** 本机扩展连接与构建信息（给 `/api/health` 组装 `extension` 漂移摘要用）。缺席则 `/api/health` 省略 `extension`。 */
   extHealth?: () => { connected: boolean; extVersion: string | null; extBuildCommit: string | null }
+  /** Active browser backend reported by `/api/health` (default `omni-use`; Chrome extension retired). */
+  browserBackend?: string
   /** 后端此刻真正骑着的浏览器标签 id（`GET /api/ext/claimed-tabs`）。扩展拿它对账、
    *  回收后端重启后留在用户 Chrome 里的孤儿采集标签。 */
   claimedTabs?: (bindingId?: string) => number[]
@@ -329,27 +331,6 @@ export interface HttpDeps {
    *  纯读，**不探测、不等待、不唤醒**，永远秒回。全量诊断是另一个端点（见 harvestBrowser）。
    *  absent → 端点 404（同 relay-status：后端没接 relay 就别伪装成"扩展没连"）。 */
   browserCapability?: () => import('../browser/capability-store.ts').BrowserCapabilitySnapshot
-  /** 扩展安装引导的三个动作（`POST /api/extension/{materialize,install,decline}`）。
-   *  absent → 三个端点 404。**别伪装成"装不了"**：后端根本没接这条能力，和"试过了没成功"
-   *  是两回事，前者要去看接线，后者要去看 Chrome。 */
-  extensionOnboarding?: {
-    /** 用户的引导态（`GET /api/extension/onboarding`）：拒绝过没有。**首启横幅的挂载条件
-     *  是「never-seen 且没拒绝过」，而 `browser-capability` 只回答前半句**——后半句存在
-     *  settings 里，得有一口读得到它，否则拒绝了也照样天天弹。 */
-    state(): { declinedAt?: string }
-    materialize(): { dir: string; source: string }
-    install(): Promise<import('../browser/extension-install.ts').InstallOutcome>
-    /** 反向那一趟（`POST /api/extension/uninstall`）：把扩展从用户的 Chrome 里移除。
-     *  和 install 一样会**动用户的桌面**，所以同在门之后。 */
-    uninstall(): Promise<import('../browser/extension-uninstall.ts').UninstallOutcome>
-    /** 重载（`POST /api/extension/reload`）：在扩展详情页点「重新加载」，全程走 Stream Desktop、
-     *  不经中继——扩展断连时它是唯一够得着扩展的路。同样动用户的桌面，所以同在门之后。 */
-    reload(): Promise<import('../browser/extension-reload.ts').ReloadOutcome>
-    /** 读扩展后台控制台（`POST /api/extension/console`）：扩展连不上时它往 debug bus 写日志的路也断了，
-     *  这是唯一还在的现场。同样全程走 Stream Desktop、动用户的桌面，所以同在门之后。 */
-    readConsole(): Promise<import('../browser/extension-console.ts').ConsoleOutcome>
-    decline(): void
-  }
   /** 「采集用哪个 Chrome」：列候选 / 选一个。全量诊断（POST /api/browser-capability/diagnose）
    *  和设置页（/api/settings/harvest-browser）共用它——**发现要摸文件系统，所以永远不进快判**。 */
   harvestBrowser?: {
@@ -1189,6 +1170,10 @@ function videoLookupIdentity(stream: StreamRecord, items: StoredItem[]): VideoLo
 export function createHttpApp(deps: HttpDeps): Hono {
   const app = new Hono()
 
+  // Headless root: the Web timeline UI / SPA assets are retired. Report a machine-readable
+  // status payload instead of HTML; all data and MCP surfaces live under /api/*.
+  app.get('/', (c) => c.json({ ok: true, service: 'stream', mode: 'headless', health: '/api/health' }))
+
   // 未捕获错误必须有主人:不注册 onError 时走 Hono 默认打印——裸栈、没有方法/路径/时间,
   // 下次再出现照样查不到腿上(2026-08-24 一次 UND_ERR_BODY_TIMEOUT 只留下一段 undici 内部栈,
   // 归因只能靠时间线旁证)。这里只补上下文再交回同样的 500,不吞、不改任何路由的既有行为。
@@ -1274,6 +1259,7 @@ export function createHttpApp(deps: HttpDeps): Hono {
       ...(lastHarvestAt ? { last_harvest_at: lastHarvestAt } : {}),
       ...(pendingRestart === undefined ? {} : { pending_restart: pendingRestart }),
       ...(extension ? { extension } : {}),
+      ...(deps.browserBackend ? { browserBackend: deps.browserBackend } : {}),
     })
   })
 
@@ -1425,72 +1411,6 @@ export function createHttpApp(deps: HttpDeps): Hono {
       // 端口取自本次请求的 Host（就是用户实际访问的那个口，兼容 IPv6 `[::1]:8900`），地址取本机的非 loopback 网卡。
       const port = hostHeaderPort(c.req.header('Host'))
       return c.json({ token: guardToken, urls: lanUrls(port, guardToken) })
-    })
-  }
-
-  // 扩展安装引导的三个动作（spec 2026-08-30-extension-onboarding §8）。
-  //
-  // **注册在门之后**，和只读的 `/api/browser-capability` 不一样：那个是快判，装机引导要在拿到
-  // 凭证之前就能读；这三个里有两个会**动用户的桌面**（install 驱动他自己的 Chrome）和落盘
-  // （decline）。凡是有副作用的都不进免检名单。
-  if (deps.extensionOnboarding) {
-    const onboarding = deps.extensionOnboarding
-
-    app.get('/api/extension/onboarding', (c) => c.json(onboarding.state()))
-
-    // 把扩展目录物化出来，回绝对路径。手动装那条路也调它——**两条路必须指向同一个目录**，
-    // 否则排查时会出现两个路径，而用户念的和 agent 选的分家。
-    app.post('/api/extension/materialize', (c) => {
-      try {
-        return c.json(onboarding.materialize())
-      } catch (e) {
-        return c.json(errorBody('internal', (e as Error).message), 500)
-      }
-    })
-
-    // 代装。**不做超时包裹**：引擎自己有等待上界（等窗口、等中继），在这里再套一层只会
-    // 制造一个"超时了但那边还在点用户的浏览器"的窗口。三态回执原样透出，`blocked` 的
-    // reason 一个字都不改——它指名了是哪一步的哪个控件，收窄成"装不上"就等于扔掉排查线索。
-    app.post('/api/extension/install', async (c) => {
-      try {
-        return c.json(await onboarding.install())
-      } catch (e) {
-        // 抛出来 = 这一趟**根本没跑起来**（Stream Desktop 没连、租约拿不到）。它和 `blocked`
-        // （跑了、卡在某一步）是两件事，混成一个回答会把排查引向错误的一端。
-        return c.json(errorBody('internal', (e as Error).message), 500)
-      }
-    })
-
-    // 卸载。同 install：三态回执原样透出，`blocked` 的 reason 一个字都不改。
-    app.post('/api/extension/uninstall', async (c) => {
-      try {
-        return c.json(await onboarding.uninstall())
-      } catch (e) {
-        return c.json(errorBody('internal', (e as Error).message), 500)
-      }
-    })
-
-    // 重载。同 install：三态回执原样透出。调用方先 materialize，再调这个。
-    app.post('/api/extension/reload', async (c) => {
-      try {
-        return c.json(await onboarding.reload())
-      } catch (e) {
-        return c.json(errorBody('internal', (e as Error).message), 500)
-      }
-    })
-
-    // 读扩展后台控制台。POST 不是 GET：它会在用户的 Chrome 里开窗、点链接。
-    app.post('/api/extension/console', async (c) => {
-      try {
-        return c.json(await onboarding.readConsole())
-      } catch (e) {
-        return c.json(errorBody('internal', (e as Error).message), 500)
-      }
-    })
-
-    app.post('/api/extension/decline', (c) => {
-      onboarding.decline()
-      return c.body(null, 204)
     })
   }
 

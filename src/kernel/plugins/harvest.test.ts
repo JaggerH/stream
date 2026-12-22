@@ -57,6 +57,7 @@ async function mount(opts: {
     ...(opts.llmForTask && { llmForTask: opts.llmForTask }),
     ...(opts.env && { env: opts.env }),
     ...(opts.omniUseFetch && { omniUseFetch: opts.omniUseFetch }),
+    omniHomeDir: join(root, 'home'),
     ...(opts.bindings && {
       extBindings: {
         get: (id: string) => (opts.bindings![id] ? { deviceId: opts.bindings![id]! } : undefined),
@@ -256,34 +257,12 @@ describe('harvestPlugin', () => {
     await quiesceKernel(kernel)
   })
 
-  // 确保 ensureHarvestBrowser 的 ensureApp 调用使用短的排队等待上界（不是默认的 180s）——
-  // best-effort 的浏览器唤起不该被无关 recipe 的会话租约卡住。采集轮次有 deadline，
-  // 上游不该因为排队超时而整轮挂掉。
-  it('ensureApp 用短等待上界（20s），不是默认的 180s', async () => {
+  it('未配置 omni-use relay 时 ensureHarvestBrowser 给出可执行的配置错误（而不是去找已退役的 Chrome 扩展）', async () => {
     const { kernel } = await mount()
     const h = kernel.harvest
-    const capturedWaitMs: number[] = []
-    // 替换 withSession 以拦截 waitMs 参数
-    const relay = h.hostRelays.connect({ send: () => {} } as any, {
-      deviceId: 'desktop:pc', platform: 'windows', name: 'PC', agentVersion: '0.1.0', ops: ['ensureApp'],
-    } as any)
-    relay.withSession = vi.fn(async (fn: any, opts: any) => {
-      capturedWaitMs.push(opts?.waitMs ?? 180_000)
-      return fn()
-    }) as typeof relay.withSession
-    // Mock makeDesktopDriver 返回一个 mock driver，ensureApp 返回进程未启动
-    const mockDriver = {
-      ensureApp: vi.fn(async () => ({ running: false, started: false })),
-    }
-    vi.spyOn(DesktopDriver, 'makeDesktopDriver').mockReturnValue(mockDriver as any)
-    // 模拟 extRelay 未连接但 hostRelay 已连接的情况
-    Object.defineProperty(h.extRelay, 'connected', { value: false, writable: true, configurable: true })
-    // ensureApp 返回 running: false 会导致快速抛错
-    await expect(h.ensureHarvestBrowser()).rejects.toThrow()
-    // 验证至少一次 withSession 调用用的是短上界（20_000ms）
-    expect(capturedWaitMs.length).toBeGreaterThan(0)
-    expect(capturedWaitMs.some((ms) => ms === 20_000)).toBe(true)
-    expect(capturedWaitMs.every((ms) => ms !== 180_000)).toBe(true)
+    await expect(h.ensureHarvestBrowser()).rejects.toThrow(/omni-use browser backend is not configured/)
+    await expect(h.ensureHarvestBrowser()).rejects.toThrow(/OMNI_USE_RELAY_URL|STREAM_OMNI_USE_RELAY_URL/)
+    await expect(h.extLauncher.launch('https://entry.test')).rejects.toThrow(/omni-use browser backend is not configured/)
     await quiesceKernel(kernel)
   })
 })

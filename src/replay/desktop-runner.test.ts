@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { runDesktopRecipe, stepStatusText, HARD_SEE_ERRORS, type DesktopRunOutcome } from './desktop-runner.ts'
+import { runDesktopRecipe, stepStatusText, type DesktopRunOutcome } from './desktop-runner.ts'
 import type { DesktopArea, DesktopRecipe, DesktopStep, See } from './desktop-recipe.ts'
 import { makeDesktopDriver, type DesktopDriver, type A11yElement, type A11yQuery, type ReadSpec, type AppMatch, type Rect, type WindowCapture, type ScreenText, type SeeElement, type ImageHit } from './desktop-driver.ts'
 import { WsHostRelay, type HostSocket } from '../http/host-relay.ts'
@@ -1641,33 +1641,6 @@ describe('runDesktopRecipe: expect / else', () => {
     )
     expect(out.outcome).toBe('drift')
     expect(out.driftReason).toContain('没有交集')
-  })
-
-  /**
-   * **这一条盯的是"名单和 agent 分家"这件事本身**，不是某一次具体的失败。
-   *
-   * `HARD_SEE_ERRORS` 是按前缀字面匹配的：op 改名（`readScreen` → `readText`/`readElements`）
-   * 或错误措辞改了，名单里那条就永远匹配不上，而**它失效的样子是安静的**——硬失败退化成
-   * "当作没找到、轮询到超时"，每步白等三秒，唯一有用的那句话仍然没人看见。`no-window:` 就
-   * 这么躺了很久：agent 从来只发 `no-window-match:`。
-   *
-   * 判据是拿 host agent 的**源码**对账：名单里的每个前缀都得在那儿真的出现过。**必须先砍掉
-   * 每个文件的测试模块**（`mod tests { ... }`，从它前面那个 `#[cfg(test)]` 起）再拼——不然一条
-   * 前缀只活在测试段的字面量里（agent 早就不发它了）也能把这条守卫骗绿。注意不能拿"文件里第
-   * 一个 `#[cfg(test)]`"当分界：这个属性也会单独挂在测试专用的小函数/thread_local 上（如
-   * `see.rs` 的 `note_full_positions`），出现在 `mod tests` 之前的正常代码区里，见 `see.rs:96`。
-   */
-  it('HARD_SEE_ERRORS 的每个前缀都在 host agent 源码里真的存在', async () => {
-    const dir = join(dirname(fileURLToPath(import.meta.url)), '../../app/host-agent/src')
-    const src = readdirSync(dir)
-      .filter((f) => f.endsWith('.rs'))
-      .map((f) => {
-        const text = readFileSync(join(dir, f), 'utf8')
-        const modMatch = /#\[cfg\(test\)\]\s*\n(?:pub\(crate\)\s+)?mod tests \{/.exec(text)
-        return modMatch ? text.slice(0, modMatch.index) : text
-      })
-      .join('\n')
-    for (const prefix of HARD_SEE_ERRORS) expect(src, `agent 不再发 ${prefix}`).toContain(prefix)
   })
 
   /** 不认识的异常照抛：把它吞成 drift，等于把一个我们还不认识的 bug 记成"界面变了"。 */

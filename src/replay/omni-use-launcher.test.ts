@@ -615,9 +615,15 @@ describe('RecipeRunner compatibility over omni-use', () => {
 })
 
 describe('resolveOmniUseLauncherOptions', () => {
-  it('defaults to the extension backend (null)', () => {
-    expect(resolveOmniUseLauncherOptions({})).toBeNull()
-    expect(resolveOmniUseLauncherOptions({ env: { STREAM_BROWSER_BACKEND: 'extension' } })).toBeNull()
+  it('defaults to omni-use and fails loudly when no relay is configured (Chrome extension retired)', () => {
+    const home = mkdtempSync(join(tmpdir(), 'omni-relays-empty-'))
+    try {
+      expect(() => resolveOmniUseLauncherOptions({ homeDir: home })).toThrow(/OMNI_USE_RELAY_URL|OMNI_USE_RELAY_HOST|relays\.json/)
+      expect(() => resolveOmniUseLauncherOptions({ env: { STREAM_BROWSER_BACKEND: 'extension' }, homeDir: home }))
+        .toThrow(/retired/i)
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
   })
 
   it('reads STREAM_BROWSER_BACKEND=omni-use + URL/token/browser env vars', () => {
@@ -640,13 +646,28 @@ describe('resolveOmniUseLauncherOptions', () => {
     expect(clean).toEqual({ relayUrl: 'http://cortana:8766', browser: 'chrome' })
   })
 
+  it('reads unprefixed OMNI_USE_RELAY_URL / OMNI_USE_TOKEN / OMNI_USE_BROWSER env vars', () => {
+    const options = resolveOmniUseLauncherOptions({
+      env: {
+        OMNI_USE_RELAY_URL: 'http://omni.test:8766',
+        OMNI_USE_TOKEN: 'otok',
+        OMNI_USE_BROWSER: 'edge',
+      },
+    })
+    expect(options).toEqual({
+      relayUrl: 'http://omni.test:8766',
+      relayToken: 'otok',
+      browser: 'edge',
+    })
+  })
+
   it('falls back to ~/.config/omni-use/relays.json when STREAM_OMNI_USE_RELAY_HOST is set', () => {
     const home = mkdtempSync(join(tmpdir(), 'omni-relays-'))
     try {
       mkdirSync(join(home, '.config', 'omni-use'), { recursive: true })
       writeFileSync(
         join(home, '.config', 'omni-use', 'relays.json'),
-        JSON.stringify({ cortana: { url: 'http://cortana:8766', token: 'file-tok' } }),
+        JSON.stringify({ cortana: { url: 'http://cortana:8766', token: 'ftok' } }),
       )
       const options = resolveOmniUseLauncherOptions({
         env: { STREAM_BROWSER_BACKEND: 'omni-use', STREAM_OMNI_USE_RELAY_HOST: 'cortana' },
@@ -654,7 +675,33 @@ describe('resolveOmniUseLauncherOptions', () => {
       })
       expect(options).toEqual({
         relayUrl: 'http://cortana:8766',
-        relayToken: 'file-tok',
+        relayToken: 'ftok',
+        browser: 'chrome',
+      })
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  it('auto-loads a sole / default entry from ~/.config/omni-use/relays.json without a host env', () => {
+    const home = mkdtempSync(join(tmpdir(), 'omni-relays-default-'))
+    try {
+      mkdirSync(join(home, '.config', 'omni-use'), { recursive: true })
+      writeFileSync(
+        join(home, '.config', 'omni-use', 'relays.json'),
+        JSON.stringify({ default: 'http://sole.test:8766' }),
+      )
+      expect(resolveOmniUseLauncherOptions({ homeDir: home })).toEqual({
+        relayUrl: 'http://sole.test:8766',
+        browser: 'chrome',
+      })
+      writeFileSync(
+        join(home, '.config', 'omni-use', 'relays.json'),
+        JSON.stringify({ relays: { local: { url: 'http://single.test:8766', token: 'stok' } } }),
+      )
+      expect(resolveOmniUseLauncherOptions({ homeDir: home })).toEqual({
+        relayUrl: 'http://single.test:8766',
+        relayToken: 'stok',
         browser: 'chrome',
       })
     } finally {
@@ -664,7 +711,12 @@ describe('resolveOmniUseLauncherOptions', () => {
 
   it('throws on an unknown backend or an omni-use backend without a relay address', () => {
     expect(() => resolveOmniUseLauncherOptions({ env: { STREAM_BROWSER_BACKEND: 'nope' } })).toThrow(/unknown browser backend/)
-    expect(() => resolveOmniUseLauncherOptions({ env: { STREAM_BROWSER_BACKEND: 'omni-use' } })).toThrow(/RELAY_URL|RELAY_HOST/)
+    const home = mkdtempSync(join(tmpdir(), 'omni-relays-missing-'))
+    try {
+      expect(() => resolveOmniUseLauncherOptions({ env: { STREAM_BROWSER_BACKEND: 'omni-use' }, homeDir: home })).toThrow(/RELAY_URL|RELAY_HOST|relays\.json/)
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
   })
 })
 
