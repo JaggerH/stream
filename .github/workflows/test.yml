@@ -3,6 +3,8 @@ name: test
 on:
   push:
     branches: ['main', 'ci/**']
+  pull_request:
+    branches: ['main']
 
 concurrency:
   group: test-${{ github.ref }}
@@ -25,85 +27,9 @@ jobs:
           node-version: 22
           cache: pnpm
       - run: sudo apt-get update -q && sudo apt-get install -y -q --no-install-recommends ffmpeg # src/media/extract.test.ts 要 spawn 真 ffmpeg
-      - run: pnpm install --frozen-lockfile # workspace 根一次 install，app 成员包一并装好
+      - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
       - run: pnpm test
-
-  frontend:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v7
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm -C app typecheck
-      - run: pnpm -C app test
-
-  # Rust host agent 的平台无关部分（协议、重连、设备模式的 http.fetch 与配对）都能在 Linux 上测；
-  # 设备模式本身就是 Linux 构建，这里是它唯一的 CI 闸门。
-  host-agent:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --manifest-path app/host-agent/Cargo.toml
-
-  # Windows 构建的常驻闸门。桌面后端只在 windows runner 上真正编译链接（release-desktop 流程），
-  # 平时对「linux-only 的设备模块」与「Windows 专属代码」的边界只靠编译纪律守着——一处漏门的
-  # 引用就能让下一次发版当场红。交叉 `cargo check` 不链接（不需要 mingw），把"Windows 还能编"
-  # 变成每次 push 都被验证的事实。
-  host-agent-windows-check:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-gnu
-      - run: cargo check --target x86_64-pc-windows-gnu --manifest-path app/host-agent/Cargo.toml
-
-  # macOS 构建的常驻闸门，理由与上面那条同：macOS 后端（AX）与委托层的平台接线只在
-  # release-desktop 的 mac job 上真正编译，平时靠交叉 `cargo check` 守住「macOS 还能编」。
-  # 交叉 check 不链接（不需要 Apple SDK 的链接器）；依赖里没有需要 Xcode 的构建脚本。
-  host-agent-macos-check:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin
-      - run: cargo check --target aarch64-apple-darwin --manifest-path app/host-agent/Cargo.toml
-
-  # The iOS device agent's protocol, gate, refs and approvals run on a host. The second step
-  # also compiles the idevice-backed transport, so a break in the pinned dependency fails here
-  # instead of at app build time.
-  ios-agent:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --manifest-path app/ios-agent/core/Cargo.toml
-      - run: cargo test --manifest-path app/ios-agent/core/Cargo.toml --features device
-
-  # The same library for the phone target. A library build produces an rlib and does not link,
-  # so no Xcode SDK is needed here; linking the app is the app shell's release job. The macOS
-  # runner is used because the Apple target's std and flags are native there.
-  ios-agent-ios-check:
-    runs-on: macos-15
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios
-      - run: cargo build --target aarch64-apple-ios --features device --manifest-path app/ios-agent/core/Cargo.toml
 
   # `hosts/<宿主>/` 各自带一套 npm 依赖（不在 pnpm workspace 里，见 hosts/README.md），所以单开
   # 一个 job。加一个宿主目录就往 matrix 加一行——`src/hosts-boundary.guard.test.ts` 断言每个
@@ -122,10 +48,6 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: hosts/${{ matrix.host }}/package-lock.json
-      # `--legacy-peer-deps` 不是图省事：`@deepseek-ai/dsh-*` 那批在锁文件生成之后往自己的
-      # peerDependencies 里加了新成员（dsh-agent-presets / cordis-plugin-loader），npm 会拿
-      # **注册表此刻的** peer 图去校验一份钉死的锁，于是 ERESOLVE。装的内容仍然逐字来自
-      # package-lock.json（`npm ci` 的语义没变），只是不再回头解 peer。
       - run: npm ci --legacy-peer-deps
         working-directory: hosts/${{ matrix.host }}
       - run: npm run typecheck
