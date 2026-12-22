@@ -241,6 +241,7 @@ export function deploymentFromEnv(env: ConfigEnv): NonNullable<AppConfig['deploy
     ...(env.STREAM_DESKTOP_SEE_TRACE ? { desktop_see_trace: true } : {}),
     desktop_status: env.STREAM_DESKTOP_STATUS !== '0',
     recipe_probe: env.RECIPE_PROBE !== '0',
+    ...(env.STREAM_WEBHOOK_ALLOW_PRIVATE_HOSTS === '1' ? { webhook_allow_private_hosts: true } : {}),
     ...(env.STREAM_NPM_REGISTRY ? { npm_registry: env.STREAM_NPM_REGISTRY } : {}),
     ...(env.DOCKER_HOST ? { docker_host: env.DOCKER_HOST } : {}),
     ...(env.RSSHUB_PKG ? { rsshub_pkg: env.RSSHUB_PKG } : {}),
@@ -524,7 +525,11 @@ export async function bootstrap(
   const stores = kernel.stores
   // L3 双引擎结构化存储整域进内核：一个 SQLite 句柄（<dataDir>/knowledge.db）登记成 effect，
   // 关停时随 `quiesceKernel` 关闭。住 storage 之后：没有谁会反向依赖它，保持装配序自然。
-  await kernel.plugin(knowledgePlugin, { dbPath: join(dataDir, 'knowledge.db'), log })
+  await kernel.plugin(knowledgePlugin, {
+    dbPath: join(dataDir, 'knowledge.db'),
+    log,
+    ...(deployment.webhook_allow_private_hosts ? { allowPrivateHosts: true } : {}),
+  })
   const { dedup, itemStore, storyFold: storyFoldStore, contentCache, audioArchive: archive,
     sourceHealth, channels, seenStore, collections, watchProgress, downloadQueue,
     discoveredChannels } = stores

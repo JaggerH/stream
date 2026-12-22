@@ -9,6 +9,28 @@
  * 400 / 404 / 500 errors instead of leaking an unhandled exception.
  */
 import type { Context, Hono } from 'hono'
+import { z } from 'zod'
+import {
+  FEEDBACK_ACTIONS,
+  SANDBOX_STAGES,
+  type AttributionOptions,
+  type AttributionSignal,
+  type BlindspotEvent,
+  type BlindspotOptions,
+  type BridgingPolicy,
+  type BridgingSignal,
+  type FeedbackAction,
+  type SandboxStage,
+  type SourceStatus,
+} from '../intelligence/index.ts'
+import {
+  WEBHOOK_DELIVERY_STATUSES,
+  WEBHOOK_EVENT_TYPES,
+  type WebhookDeliveryRecord,
+  type WebhookDeliveryStatus,
+  type WebhookEventType,
+  type WebhookFilter,
+} from '../webhooks/index.ts'
 import {
   importSources,
   parseChangeDetectionWebhook,
@@ -266,6 +288,267 @@ function parseQueryRecordsOptions(query: Record<string, string>): QueryRecordsOp
   const offset = parseIntegerParam(query.offset, 'offset', 0)
   if (offset !== undefined) opts.offset = offset
   return opts
+}
+
+// ── Stream M3 Wave 2 request schemas ─────────────────────────────────────────────
+
+const signalRecordSchema = z.record(z.string(), z.unknown())
+
+const webhookFilterSchema = z.object({
+  schemaId: z.string().optional(),
+  schema_id: z.string().optional(),
+  sourceIds: z.array(z.string()).optional(),
+  source_ids: z.array(z.string()).optional(),
+  namespace: z.string().optional(),
+  campTags: z.array(z.string()).optional(),
+  camp_tags: z.array(z.string()).optional(),
+  eventTypes: z.array(z.enum(WEBHOOK_EVENT_TYPES)).optional(),
+  event_types: z.array(z.enum(WEBHOOK_EVENT_TYPES)).optional(),
+  minBridgingMultiplier: z.number().finite().optional(),
+  min_bridging_multiplier: z.number().finite().optional(),
+  blindspotOnly: z.boolean().optional(),
+  blindspot_only: z.boolean().optional(),
+})
+
+type WebhookFilterInput = z.infer<typeof webhookFilterSchema>
+
+function toWebhookFilter(input: WebhookFilterInput): WebhookFilter {
+  const filter: WebhookFilter = {}
+  const schemaId = input.schemaId ?? input.schema_id
+  if (schemaId !== undefined) filter.schemaId = schemaId
+  const sourceIds = input.sourceIds ?? input.source_ids
+  if (sourceIds !== undefined) filter.sourceIds = sourceIds
+  if (input.namespace !== undefined) filter.namespace = input.namespace
+  const campTags = input.campTags ?? input.camp_tags
+  if (campTags !== undefined) filter.campTags = campTags
+  const eventTypes = input.eventTypes ?? input.event_types
+  if (eventTypes !== undefined) filter.eventTypes = eventTypes
+  const minBridgingMultiplier = input.minBridgingMultiplier ?? input.min_bridging_multiplier
+  if (minBridgingMultiplier !== undefined) filter.minBridgingMultiplier = minBridgingMultiplier
+  const blindspotOnly = input.blindspotOnly ?? input.blindspot_only
+  if (blindspotOnly !== undefined) filter.blindspotOnly = blindspotOnly
+  return filter
+}
+
+const createSubscriptionSchema = z.object({
+  id: z.string().trim().min(1).optional(),
+  name: z.string().trim().min(1),
+  webhookUrl: z.string().trim().min(1).optional(),
+  webhook_url: z.string().trim().min(1).optional(),
+  signingSecret: z.string().trim().min(1).optional(),
+  signing_secret: z.string().trim().min(1).optional(),
+  enabled: z.boolean().optional(),
+  filter: webhookFilterSchema.optional(),
+}).refine((value) => (value.webhookUrl ?? value.webhook_url) !== undefined, {
+  message: 'webhookUrl is required',
+  path: ['webhookUrl'],
+})
+
+const updateSubscriptionSchema = z.object({
+  name: z.string().trim().min(1).optional(),
+  webhookUrl: z.string().trim().min(1).optional(),
+  webhook_url: z.string().trim().min(1).optional(),
+  signingSecret: z.string().trim().min(1).optional(),
+  signing_secret: z.string().trim().min(1).optional(),
+  enabled: z.boolean().optional(),
+  filter: webhookFilterSchema.optional(),
+})
+
+const dispatchBodySchema = z.object({
+  eventType: z.enum(WEBHOOK_EVENT_TYPES).optional(),
+  event_type: z.enum(WEBHOOK_EVENT_TYPES).optional(),
+  items: z.array(z.unknown()),
+  schemaId: z.string().optional(),
+  schema_id: z.string().optional(),
+  sourceId: z.string().optional(),
+  source_id: z.string().optional(),
+  namespace: z.string().optional(),
+  campTag: z.string().optional(),
+  camp_tag: z.string().optional(),
+  bridgingMultiplier: z.number().finite().optional(),
+  bridging_multiplier: z.number().finite().optional(),
+  isBlindspot: z.boolean().optional(),
+  is_blindspot: z.boolean().optional(),
+}).refine((value) => (value.eventType ?? value.event_type) !== undefined, {
+  message: 'eventType is required',
+  path: ['eventType'],
+})
+
+const feedbackBodySchema = z.object({
+  sourceId: z.string().trim().min(1).optional(),
+  source_id: z.string().trim().min(1).optional(),
+  signalId: z.string().trim().min(1).optional(),
+  signal_id: z.string().trim().min(1).optional(),
+  action: z.enum(FEEDBACK_ACTIONS),
+  recordedAt: z.string().trim().min(1).optional(),
+  recorded_at: z.string().trim().min(1).optional(),
+}).refine((value) => (value.sourceId ?? value.source_id) !== undefined, {
+  message: 'sourceId is required',
+  path: ['sourceId'],
+})
+
+const sandboxBodySchema = z.object({
+  action: z.enum(['propose', 'observe', 'evaluate']),
+  url: z.string().trim().min(1).optional(),
+  discoveredFrom: z.string().trim().min(1).optional(),
+  discovered_from: z.string().trim().min(1).optional(),
+  observationDays: z.number().finite().optional(),
+  observation_days: z.number().finite().optional(),
+  candidateId: z.string().trim().min(1).optional(),
+  candidate_id: z.string().trim().min(1).optional(),
+  signalsDelta: z.number().finite().nonnegative().optional(),
+  signals_delta: z.number().finite().nonnegative().optional(),
+  positiveDelta: z.number().finite().nonnegative().optional(),
+  positive_delta: z.number().finite().nonnegative().optional(),
+  negativeDelta: z.number().finite().nonnegative().optional(),
+  negative_delta: z.number().finite().nonnegative().optional(),
+  nowIso: z.string().trim().min(1).optional(),
+  now: z.string().trim().min(1).optional(),
+})
+
+const attributionOptionsSchema = z.object({
+  officialDomains: z.array(z.string()).optional(),
+  official_domains: z.array(z.string()).optional(),
+  firstPartyAuthors: z.array(z.string()).optional(),
+  first_party_authors: z.array(z.string()).optional(),
+  replaceOfficialDomains: z.boolean().optional(),
+  replace_official_domains: z.boolean().optional(),
+})
+
+const bridgingPairSchema = z.tuple([z.string(), z.string()])
+
+const bridgingPolicySchema = z.object({
+  declaredCamps: z.array(z.string()).optional(),
+  declared_camps: z.array(z.string()).optional(),
+  bridgingPairs: z.array(bridgingPairSchema).optional(),
+  bridging_pairs: z.array(bridgingPairSchema).optional(),
+  minTotalSamples: z.number().finite().optional(),
+  min_total_samples: z.number().finite().optional(),
+  minPerCampSamples: z.number().finite().optional(),
+  min_per_camp_samples: z.number().finite().optional(),
+  minNetApprovalRatio: z.number().finite().optional(),
+  min_net_approval_ratio: z.number().finite().optional(),
+  echoPenalty: z.number().finite().optional(),
+  echo_penalty: z.number().finite().optional(),
+  crossCampBoost: z.number().finite().optional(),
+  cross_camp_boost: z.number().finite().optional(),
+  bridgingPairBoost: z.number().finite().optional(),
+  bridging_pair_boost: z.number().finite().optional(),
+})
+
+const blindspotOptionsSchema = z.object({
+  declaredCamps: z.array(z.string()).optional(),
+  declared_camps: z.array(z.string()).optional(),
+  bridgingPairs: z.array(bridgingPairSchema).optional(),
+  bridging_pairs: z.array(bridgingPairSchema).optional(),
+  minLeadingCampSamples: z.number().int().nonnegative().optional(),
+  min_leading_camp_samples: z.number().int().nonnegative().optional(),
+})
+
+const evaluateBodySchema = z.object({
+  signals: z.array(signalRecordSchema).optional(),
+  cluster: z.array(signalRecordSchema).optional(),
+  attributionSignals: z.array(signalRecordSchema).optional(),
+  attribution_signals: z.array(signalRecordSchema).optional(),
+  attributionOptions: attributionOptionsSchema.optional(),
+  attribution_options: attributionOptionsSchema.optional(),
+  bridgingSignals: z.array(signalRecordSchema).optional(),
+  bridging_signals: z.array(signalRecordSchema).optional(),
+  bridgingPolicy: bridgingPolicySchema.optional(),
+  bridging_policy: bridgingPolicySchema.optional(),
+  events: z.array(signalRecordSchema).optional(),
+  blindspotOptions: blindspotOptionsSchema.optional(),
+  blindspot_options: blindspotOptionsSchema.optional(),
+  declaredCamps: z.array(z.string()).optional(),
+  declared_camps: z.array(z.string()).optional(),
+  bridgingPairs: z.array(bridgingPairSchema).optional(),
+  bridging_pairs: z.array(bridgingPairSchema).optional(),
+  minLeadingCampSamples: z.number().int().nonnegative().optional(),
+  min_leading_camp_samples: z.number().int().nonnegative().optional(),
+  dispatchWebhooks: z.boolean().optional(),
+  dispatch_webhooks: z.boolean().optional(),
+  sourceId: z.string().optional(),
+  source_id: z.string().optional(),
+  schemaId: z.string().optional(),
+  schema_id: z.string().optional(),
+  namespace: z.string().optional(),
+  campTag: z.string().optional(),
+  camp_tag: z.string().optional(),
+})
+
+function parseWithSchema<T>(schema: z.ZodType<T>, input: unknown): T {
+  const result = schema.safeParse(input)
+  if (!result.success) {
+    const details = result.error.issues.map((issue) => {
+      const path = issue.path.length > 0 ? issue.path.join('.') : 'body'
+      return `${path}: ${issue.message}`
+    })
+    throw new RouteInputError(details.join('; '))
+  }
+  return result.data
+}
+
+function toAttributionOptions(input: z.infer<typeof attributionOptionsSchema> | undefined): AttributionOptions {
+  if (!input) return {}
+  const officialDomains = input.officialDomains ?? input.official_domains
+  const firstPartyAuthors = input.firstPartyAuthors ?? input.first_party_authors
+  const replaceOfficialDomains = input.replaceOfficialDomains ?? input.replace_official_domains
+  return {
+    ...(officialDomains !== undefined ? { officialDomains } : {}),
+    ...(firstPartyAuthors !== undefined ? { firstPartyAuthors } : {}),
+    ...(replaceOfficialDomains !== undefined ? { replaceOfficialDomains } : {}),
+  }
+}
+
+function toBridgingPolicy(input: z.infer<typeof bridgingPolicySchema> | undefined): BridgingPolicy {
+  if (!input) return {}
+  const declaredCamps = input.declaredCamps ?? input.declared_camps
+  const bridgingPairs = input.bridgingPairs ?? input.bridging_pairs
+  const minTotalSamples = input.minTotalSamples ?? input.min_total_samples
+  const minPerCampSamples = input.minPerCampSamples ?? input.min_per_camp_samples
+  const minNetApprovalRatio = input.minNetApprovalRatio ?? input.min_net_approval_ratio
+  const echoPenalty = input.echoPenalty ?? input.echo_penalty
+  const crossCampBoost = input.crossCampBoost ?? input.cross_camp_boost
+  const bridgingPairBoost = input.bridgingPairBoost ?? input.bridging_pair_boost
+  return {
+    ...(declaredCamps !== undefined ? { declaredCamps } : {}),
+    ...(bridgingPairs !== undefined ? { bridgingPairs } : {}),
+    ...(minTotalSamples !== undefined ? { minTotalSamples } : {}),
+    ...(minPerCampSamples !== undefined ? { minPerCampSamples } : {}),
+    ...(minNetApprovalRatio !== undefined ? { minNetApprovalRatio } : {}),
+    ...(echoPenalty !== undefined ? { echoPenalty } : {}),
+    ...(crossCampBoost !== undefined ? { crossCampBoost } : {}),
+    ...(bridgingPairBoost !== undefined ? { bridgingPairBoost } : {}),
+  }
+}
+
+function parseDeliveryStatus(raw: string | undefined): WebhookDeliveryStatus | undefined {
+  if (raw === undefined || raw.trim() === '') return undefined
+  const value = raw.trim()
+  if (!(WEBHOOK_DELIVERY_STATUSES as readonly string[]).includes(value)) {
+    throw new RouteInputError(`status must be one of ${WEBHOOK_DELIVERY_STATUSES.join(', ')}`)
+  }
+  return value as WebhookDeliveryStatus
+}
+
+interface DispatchSummary {
+  eventType: WebhookEventType
+  matched: number
+  delivered: number
+  failed: number
+}
+
+function summarizeDispatch(result: {
+  eventType: WebhookEventType
+  matched: number
+  deliveries: WebhookDeliveryRecord[]
+}): DispatchSummary {
+  return {
+    eventType: result.eventType,
+    matched: result.matched,
+    delivered: result.deliveries.filter((delivery) => delivery.status === 'delivered').length,
+    failed: result.deliveries.filter((delivery) => delivery.status === 'failed').length,
+  }
 }
 
 function handle(fn: (c: Context) => Response | Promise<Response>) {
@@ -547,8 +830,25 @@ export function mountMiddlewareRoutes(app: Hono, deps: MiddlewareRoutesDeps): vo
     const observedAtRaw = optionalString(body, ['observedAt', 'observed_at'], 'observedAt')
     if (observedAtRaw !== undefined) opts.observedAt = parseTimestamp(observedAtRaw, 'observedAt')
 
+    const dispatchWebhooks = optionalBoolean(body, ['dispatchWebhooks', 'dispatch_webhooks'], 'dispatchWebhooks') ?? false
+
     try {
       const result = knowledge.schemas.writeRecords(schemaId, records, opts)
+      if (dispatchWebhooks && result.inserted + result.updated > 0) {
+        const dispatched = await knowledge.webhooks.dispatcher.dispatchEvent({
+          eventType: 'records.changed',
+          items: result.rows as unknown as Array<Record<string, unknown>>,
+          schemaId,
+          ...(opts.sourceId !== undefined ? { sourceId: opts.sourceId } : {}),
+        })
+        const summary = summarizeDispatch(dispatched)
+        return c.json({
+          ok: true,
+          data: { ...result, errors: [], webhookDeliveries: dispatched.deliveries, webhookSummary: summary },
+          webhookDeliveries: dispatched.deliveries,
+          webhookSummary: summary,
+        })
+      }
       return c.json({ ok: true, data: { ...result, errors: [] } })
     } catch (error) {
       if (error instanceof SchemaValidationError) {
@@ -593,6 +893,23 @@ export function mountMiddlewareRoutes(app: Hono, deps: MiddlewareRoutesDeps): vo
         return fail(c, 400, 'entityId, entityName and claimText are required to insert a belief')
       }
       const belief = knowledge.beliefs.insert(fields as BeliefInsertInput)
+      const dispatchWebhooks = optionalBoolean(body, ['dispatchWebhooks', 'dispatch_webhooks'], 'dispatchWebhooks') ?? false
+      if (dispatchWebhooks) {
+        const dispatched = await knowledge.webhooks.dispatcher.dispatchEvent({
+          eventType: 'beliefs.updated',
+          items: [belief] as unknown as Array<Record<string, unknown>>,
+          namespace: belief.namespace,
+          ...(typeof belief.campTag === 'string' ? { campTag: belief.campTag } : {}),
+        })
+        const summary = summarizeDispatch(dispatched)
+        return c.json({
+          ok: true,
+          action: 'insert',
+          data: { ...belief, webhookDeliveries: dispatched.deliveries, webhookSummary: summary },
+          webhookDeliveries: dispatched.deliveries,
+          webhookSummary: summary,
+        })
+      }
       return c.json({ ok: true, action: 'insert', data: belief })
     }
 
@@ -632,6 +949,23 @@ export function mountMiddlewareRoutes(app: Hono, deps: MiddlewareRoutesDeps): vo
           next: nextFields as SupersedeReplacementInput,
           validAt,
         })
+        const dispatchWebhooks = optionalBoolean(body, ['dispatchWebhooks', 'dispatch_webhooks'], 'dispatchWebhooks') ?? false
+        if (dispatchWebhooks) {
+          const dispatched = await knowledge.webhooks.dispatcher.dispatchEvent({
+            eventType: 'beliefs.updated',
+            items: [result.old, result.next] as unknown as Array<Record<string, unknown>>,
+            namespace: result.next.namespace,
+            ...(typeof result.next.campTag === 'string' ? { campTag: result.next.campTag } : {}),
+          })
+          const summary = summarizeDispatch(dispatched)
+          return c.json({
+            ok: true,
+            action: 'supersede',
+            data: { ...result, webhookDeliveries: dispatched.deliveries, webhookSummary: summary },
+            webhookDeliveries: dispatched.deliveries,
+            webhookSummary: summary,
+          })
+        }
         return c.json({ ok: true, action: 'supersede', data: result })
       } catch (error) {
         return fail(c, 400, errorMessage(error))
@@ -723,5 +1057,316 @@ export function mountMiddlewareRoutes(app: Hono, deps: MiddlewareRoutesDeps): vo
       ? knowledge.beliefs.runDecay()
       : knowledge.beliefs.runDecay(nowIso)
     return c.json({ ok: true, data: result })
+  }))
+
+  // ── M3-B one-way subscriptions & signed webhook dispatch ──────────────────────────
+  app.post('/api/v1/subscriptions', handle(async (c) => {
+    const body = await readJsonObject(c)
+    const input = parseWithSchema(createSubscriptionSchema, body)
+    const webhookUrl = input.webhookUrl ?? input.webhook_url
+    if (!webhookUrl) return fail(c, 400, 'webhookUrl is required')
+    const signingSecret = input.signingSecret ?? input.signing_secret
+    let created
+    try {
+      created = knowledge.webhooks.store.createSubscription({
+        ...(input.id !== undefined ? { id: input.id } : {}),
+        name: input.name,
+        webhookUrl,
+        ...(signingSecret !== undefined ? { signingSecret } : {}),
+        ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
+        ...(input.filter ? { filter: toWebhookFilter(input.filter) } : {}),
+      })
+    } catch (error) {
+      return fail(c, 400, errorMessage(error))
+    }
+    const masked = knowledge.webhooks.store.getSubscription(created.id) ?? {
+      ...created,
+      signingSecret: 'whsec_****',
+    }
+    return c.json({
+      ok: true,
+      data: {
+        ...masked,
+        signingSecret: created.signingSecret,
+        subscription: masked,
+      },
+    })
+  }))
+
+  app.get('/api/v1/subscriptions', handle((c) => {
+    return c.json({ ok: true, data: knowledge.webhooks.store.listSubscriptions() })
+  }))
+
+  app.patch('/api/v1/subscriptions/:id', handle(async (c) => {
+    const id = c.req.param('id') ?? ''
+    if (!knowledge.webhooks.store.getSubscription(id)) {
+      return fail(c, 404, `Subscription not found: ${id}`)
+    }
+    const body = await readJsonObject(c)
+    const input = parseWithSchema(updateSubscriptionSchema, body)
+    const webhookUrl = input.webhookUrl ?? input.webhook_url
+    const signingSecret = input.signingSecret ?? input.signing_secret
+    let updated
+    try {
+      updated = knowledge.webhooks.store.updateSubscription(id, {
+        ...(input.name !== undefined ? { name: input.name } : {}),
+        ...(webhookUrl !== undefined ? { webhookUrl } : {}),
+        ...(signingSecret !== undefined ? { signingSecret } : {}),
+        ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
+        ...(input.filter ? { filter: toWebhookFilter(input.filter) } : {}),
+      })
+    } catch (error) {
+      return fail(c, 400, errorMessage(error))
+    }
+    if (!updated) return fail(c, 404, `Subscription not found: ${id}`)
+    return c.json({ ok: true, data: updated })
+  }))
+
+  app.delete('/api/v1/subscriptions/:id', handle((c) => {
+    const id = c.req.param('id') ?? ''
+    const deleted = knowledge.webhooks.store.deleteSubscription(id)
+    if (!deleted) return fail(c, 404, `Subscription not found: ${id}`)
+    return c.json({ ok: true, data: { id, deleted: true } })
+  }))
+
+  app.get('/api/v1/subscriptions/:id/deliveries', handle((c) => {
+    const id = c.req.param('id') ?? ''
+    if (!knowledge.webhooks.store.getSubscription(id)) {
+      return fail(c, 404, `Subscription not found: ${id}`)
+    }
+    const query = c.req.query()
+    try {
+      const status = parseDeliveryStatus(query.status)
+      const limit = parseIntegerParam(query.limit, 'limit', 1)
+      const deliveries = knowledge.webhooks.dispatcher.listDeliveries(id, {
+        ...(status !== undefined ? { status } : {}),
+        ...(limit !== undefined ? { limit } : {}),
+      })
+      return c.json({ ok: true, data: deliveries })
+    } catch (error) {
+      if (error instanceof RouteInputError) return fail(c, 400, error.message)
+      return fail(c, 400, errorMessage(error))
+    }
+  }))
+
+  app.post('/api/v1/webhooks/dispatch', handle(async (c) => {
+    const body = await readJsonObject(c)
+    const input = parseWithSchema(dispatchBodySchema, body)
+    const eventType = input.eventType ?? input.event_type
+    if (!eventType) return fail(c, 400, 'eventType is required')
+    const schemaId = input.schemaId ?? input.schema_id
+    const sourceId = input.sourceId ?? input.source_id
+    const campTag = input.campTag ?? input.camp_tag
+    const bridgingMultiplier = input.bridgingMultiplier ?? input.bridging_multiplier
+    const isBlindspot = input.isBlindspot ?? input.is_blindspot
+    try {
+      const result = await knowledge.webhooks.dispatcher.dispatchEvent({
+        eventType,
+        items: input.items as unknown as Array<Record<string, unknown>>,
+        ...(schemaId !== undefined ? { schemaId } : {}),
+        ...(sourceId !== undefined ? { sourceId } : {}),
+        ...(input.namespace !== undefined ? { namespace: input.namespace } : {}),
+        ...(campTag !== undefined ? { campTag } : {}),
+        ...(bridgingMultiplier !== undefined ? { bridgingMultiplier } : {}),
+        ...(isBlindspot !== undefined ? { isBlindspot } : {}),
+      })
+      return c.json({ ok: true, data: result })
+    } catch (error) {
+      return fail(c, 400, errorMessage(error))
+    }
+  }))
+
+  // ── M3-A L5 anonymized feedback & source health / sandbox ──────────────────────────
+  app.post('/api/v1/feedback', handle(async (c) => {
+    const body = await readJsonObject(c)
+    const input = parseWithSchema(feedbackBodySchema, body)
+    const sourceId = input.sourceId ?? input.source_id
+    if (!sourceId) return fail(c, 400, 'sourceId is required')
+    const signalId = input.signalId ?? input.signal_id
+    const recordedAt = input.recordedAt ?? input.recorded_at
+    if (recordedAt !== undefined && !Number.isFinite(Date.parse(recordedAt))) {
+      return fail(c, 400, 'recordedAt must be an ISO timestamp')
+    }
+    try {
+      const result = knowledge.intelligence.reputation.recordFeedback({
+        sourceId,
+        ...(signalId !== undefined ? { signalId } : {}),
+        action: input.action as FeedbackAction,
+        ...(recordedAt !== undefined ? { recordedAt } : {}),
+      })
+      return c.json({ ok: true, data: result })
+    } catch (error) {
+      return fail(c, 400, errorMessage(error))
+    }
+  }))
+
+  app.get('/api/v1/sources/health', handle((c) => {
+    const query = c.req.query()
+    const sourceId = query.sourceId?.trim() || query.source_id?.trim() || undefined
+    const statusRaw = query.status?.trim()
+    if (statusRaw && !['active', 'throttled', 'quarantined'].includes(statusRaw)) {
+      return fail(c, 400, 'status must be one of active, throttled, quarantined')
+    }
+    const status = statusRaw as SourceStatus | undefined
+    try {
+      const reputation = knowledge.intelligence.reputation
+      const sources = sourceId
+        ? (() => {
+            const health = reputation.getSourceHealth(sourceId)
+            return health && (!status || health.status === status) ? [health] : []
+          })()
+        : reputation.listSourceHealth(status ? { status } : {})
+      return c.json({
+        ok: true,
+        data: {
+          sources,
+          ...(sourceId ? { source: sources[0] ?? null } : {}),
+          metabolism: reputation.generateMetabolismReport(),
+          sandbox: knowledge.intelligence.sandbox.listCandidates(),
+        },
+      })
+    } catch (error) {
+      return fail(c, 400, errorMessage(error))
+    }
+  }))
+
+  app.post('/api/v1/sources/sandbox', handle(async (c) => {
+    const body = await readJsonObject(c)
+    const input = parseWithSchema(sandboxBodySchema, body)
+    const nowIso = input.nowIso ?? input.now
+    if (nowIso !== undefined && !Number.isFinite(Date.parse(nowIso))) {
+      return fail(c, 400, 'nowIso must be an ISO timestamp')
+    }
+    const sandbox = knowledge.intelligence.sandbox
+    try {
+      if (input.action === 'propose') {
+        if (!input.url) return fail(c, 400, 'url is required for action "propose"')
+        const discoveredFrom = input.discoveredFrom ?? input.discovered_from
+        const observationDays = input.observationDays ?? input.observation_days
+        const candidate = sandbox.proposeCandidate({
+          url: input.url,
+          ...(discoveredFrom !== undefined ? { discoveredFrom } : {}),
+          ...(observationDays !== undefined ? { observationDays } : {}),
+        }, nowIso)
+        return c.json({ ok: true, action: 'propose', data: candidate })
+      }
+      if (input.action === 'observe') {
+        let candidateId = input.candidateId ?? input.candidate_id
+        if (!candidateId && input.url) {
+          candidateId = sandbox.getCandidateByUrl(input.url)?.candidateId
+        }
+        if (!candidateId) return fail(c, 400, 'candidateId (or url) is required for action "observe"')
+        if (!sandbox.getCandidate(candidateId)) {
+          return fail(c, 404, `Sandbox candidate not found: ${candidateId}`)
+        }
+        const signalsDelta = input.signalsDelta ?? input.signals_delta
+        const positiveDelta = input.positiveDelta ?? input.positive_delta
+        const negativeDelta = input.negativeDelta ?? input.negative_delta
+        const candidate = sandbox.recordCandidateObservation(candidateId, {
+          ...(signalsDelta !== undefined ? { signalsDelta } : {}),
+          ...(positiveDelta !== undefined ? { positiveDelta } : {}),
+          ...(negativeDelta !== undefined ? { negativeDelta } : {}),
+        }, nowIso)
+        return c.json({ ok: true, action: 'observe', data: candidate })
+      }
+      const evaluation = sandbox.evaluateCandidates(nowIso ?? new Date().toISOString())
+      return c.json({ ok: true, action: 'evaluate', data: evaluation })
+    } catch (error) {
+      return fail(c, 400, errorMessage(error))
+    }
+  }))
+
+  // ── M3-A L2/L4 intelligence evaluation ───────────────────────────────────────────
+  app.post('/api/v1/intelligence/evaluate', handle(async (c) => {
+    const body = await readJsonObject(c)
+    const input = parseWithSchema(evaluateBodySchema, body)
+    const intelligence = knowledge.intelligence
+    const rawSignals = input.signals ?? input.cluster ?? input.attributionSignals ?? input.attribution_signals
+    const attribution = rawSignals
+      ? intelligence.attributePrimarySource(
+          rawSignals as AttributionSignal[],
+          toAttributionOptions(input.attributionOptions ?? input.attribution_options),
+        )
+      : null
+    const bridgingSignals = input.bridgingSignals ?? input.bridging_signals ?? input.signals ?? input.cluster ?? []
+    const policy = toBridgingPolicy(input.bridgingPolicy ?? input.bridging_policy)
+    const bridging = intelligence.evaluateBridging(bridgingSignals as BridgingSignal[], policy)
+    const events = input.events ?? []
+    const blindspotInput = input.blindspotOptions ?? input.blindspot_options
+    const declaredCamps =
+      blindspotInput?.declaredCamps ??
+      blindspotInput?.declared_camps ??
+      input.declaredCamps ??
+      input.declared_camps ??
+      policy.declaredCamps ??
+      []
+    const bridgingPairs =
+      blindspotInput?.bridgingPairs ??
+      blindspotInput?.bridging_pairs ??
+      input.bridgingPairs ??
+      input.bridging_pairs ??
+      policy.bridgingPairs ??
+      []
+    const minLeadingCampSamples =
+      blindspotInput?.minLeadingCampSamples ??
+      blindspotInput?.min_leading_camp_samples ??
+      input.minLeadingCampSamples ??
+      input.min_leading_camp_samples
+    const blindspotOpts: BlindspotOptions = {
+      declaredCamps,
+      ...(bridgingPairs.length > 0 ? { bridgingPairs } : {}),
+      ...(minLeadingCampSamples !== undefined ? { minLeadingCampSamples } : {}),
+    }
+    const blindspots = intelligence.detectBlindspots(events as BlindspotEvent[], blindspotOpts)
+
+    const dispatchWebhooks = input.dispatchWebhooks ?? input.dispatch_webhooks ?? false
+    const webhookDeliveries: WebhookDeliveryRecord[] = []
+    const webhookDispatches: DispatchSummary[] = []
+    if (dispatchWebhooks) {
+      const sourceId = input.sourceId ?? input.source_id
+      const schemaId = input.schemaId ?? input.schema_id
+      const campTag = input.campTag ?? input.camp_tag
+      const base = {
+        ...(schemaId !== undefined ? { schemaId } : {}),
+        ...(sourceId !== undefined ? { sourceId } : {}),
+        ...(input.namespace !== undefined ? { namespace: input.namespace } : {}),
+        ...(campTag !== undefined ? { campTag } : {}),
+        bridgingMultiplier: bridging.multiplier,
+      }
+      try {
+        if (blindspots.length > 0) {
+          const result = await knowledge.webhooks.dispatcher.dispatchEvent({
+            eventType: 'blindspot.detected',
+            items: blindspots as unknown as Array<Record<string, unknown>>,
+            ...base,
+            isBlindspot: true,
+          })
+          webhookDeliveries.push(...result.deliveries)
+          webhookDispatches.push(summarizeDispatch(result))
+        } else {
+          const items = events.length > 0 ? events : (rawSignals ?? [])
+          if (items.length > 0) {
+            const result = await knowledge.webhooks.dispatcher.dispatchEvent({
+              eventType: 'signals.batch',
+              items: items as Array<Record<string, unknown>>,
+              ...base,
+            })
+            webhookDeliveries.push(...result.deliveries)
+            webhookDispatches.push(summarizeDispatch(result))
+          }
+        }
+      } catch (error) {
+        return fail(c, 400, errorMessage(error))
+      }
+    }
+    return c.json({
+      ok: true,
+      data: {
+        attribution,
+        bridging,
+        blindspots,
+        ...(dispatchWebhooks ? { webhookDeliveries, webhookDispatches } : {}),
+      },
+    })
   }))
 }

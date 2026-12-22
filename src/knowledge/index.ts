@@ -1,6 +1,14 @@
 import type Database from 'better-sqlite3'
 import { BeliefGraphStore, type Belief, type BeliefInsertInput } from './belief-store.ts'
 import { CustomSchemaStore, type WriteRecordsResult } from './record-store.ts'
+import { IntelligenceMiddlewareStore } from '../intelligence/index.ts'
+import {
+  WebhookDispatcher,
+  WebhookSubscriptionStore,
+  type WebhookDispatcherOptions,
+  type WebhookFetch,
+  type WebhookSubscriptionStoreOptions,
+} from '../webhooks/index.ts'
 
 export * from './sqlite-schema.ts'
 export * from './belief-formula.ts'
@@ -42,18 +50,50 @@ function toRecordArray(value: unknown): Array<Record<string, unknown>> | null {
   return null
 }
 
+export interface KnowledgeWebhookRuntime {
+  store: WebhookSubscriptionStore
+  dispatcher: WebhookDispatcher
+}
+
+export interface KnowledgeStoreOptions {
+  /** Permit localhost / private webhook targets (tests, Tailscale deployments). */
+  allowPrivateHosts?: boolean
+  /** Injectable fetch used by the webhook dispatcher (tests). */
+  fetch?: WebhookFetch
+  /** Extra subscription-store options (clock / id / secret generators). */
+  webhookStore?: Omit<WebhookSubscriptionStoreOptions, 'allowPrivateHosts'>
+  /** Extra dispatcher options (retries / timeout / clock / sleep). */
+  dispatcher?: Omit<WebhookDispatcherOptions, 'fetch'>
+}
+
 /**
- * Unified L3 facade combining Mode A (bi-temporal beliefs) and Mode B (custom JSON schemas).
+ * Unified L3 facade combining Mode A (bi-temporal beliefs) and Mode B (custom JSON schemas),
+ * plus the co-located Stream M3-A intelligence stores (L2/L4/L5) and M3-B signed webhook engine.
+ * Everything shares one SQLite handle so the kernel plugin closes it exactly once.
  */
 export class KnowledgeMiddlewareStore {
   readonly db: Database.Database
   readonly beliefs: BeliefGraphStore
   readonly schemas: CustomSchemaStore
+  readonly intelligence: IntelligenceMiddlewareStore
+  readonly webhooks: KnowledgeWebhookRuntime
 
-  constructor(db: Database.Database) {
+  constructor(db: Database.Database, opts: KnowledgeStoreOptions = {}) {
     this.db = db
     this.beliefs = new BeliefGraphStore(db)
     this.schemas = new CustomSchemaStore(db)
+    this.intelligence = new IntelligenceMiddlewareStore(db)
+    const webhookStore = new WebhookSubscriptionStore(db, {
+      ...(opts.webhookStore ?? {}),
+      ...(opts.allowPrivateHosts !== undefined ? { allowPrivateHosts: opts.allowPrivateHosts } : {}),
+    })
+    this.webhooks = {
+      store: webhookStore,
+      dispatcher: new WebhookDispatcher(webhookStore, {
+        ...(opts.dispatcher ?? {}),
+        ...(opts.fetch ? { fetch: opts.fetch } : {}),
+      }),
+    }
   }
 
   /** Route structured ingestion to a custom schema when `targetSchema` names one, else Mode A. */

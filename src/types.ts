@@ -135,6 +135,8 @@ export interface AppConfig {
     desktop_status?: boolean
     /** false = 不跑 recipe 探针（`RECIPE_PROBE=0`）。缺省开。 */
     recipe_probe?: boolean
+    /** true = 允许 webhook 订阅指向 localhost / RFC1918 / 内网主机（本地测试或 Tailscale 部署）。 */
+    webhook_allow_private_hosts?: boolean
     /** npm 镜像源（`STREAM_NPM_REGISTRY`），包安装/更新走它。 */
     npm_registry?: string
     /** Docker 端点（`DOCKER_HOST`），容器接管用。 */

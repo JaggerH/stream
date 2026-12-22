@@ -6,6 +6,7 @@ import { createMcpServer, type McpExtras } from './server.ts'
 import { toolCatalog } from './tool-catalog.ts'
 import type { StreamServiceLike } from './tools.ts'
 import { KnowledgeMiddlewareStore, type JsonSchema } from '../knowledge/index.ts'
+import { verifyWebhookSignature, type WebhookFetch } from '../webhooks/index.ts'
 
 const fakeService = {} as StreamServiceLike
 
@@ -48,10 +49,16 @@ describe('MCP Stream M2 middleware tools', () => {
   let knowledge: KnowledgeMiddlewareStore
   let client: Client
   let extras: McpExtras
+  let webhookCalls: Array<{ url: string; init: RequestInit }>
 
   beforeEach(async () => {
     db = new Database(':memory:')
-    knowledge = new KnowledgeMiddlewareStore(db)
+    webhookCalls = []
+    const mockFetch: WebhookFetch = async (url, init) => {
+      webhookCalls.push({ url, init })
+      return { status: 200, ok: true, text: async () => 'ok' }
+    }
+    knowledge = new KnowledgeMiddlewareStore(db, { fetch: mockFetch, allowPrivateHosts: true })
     extras = { isCommunitySource: () => false, knowledge }
     client = await makeClient(extras)
   })
@@ -61,17 +68,21 @@ describe('MCP Stream M2 middleware tools', () => {
     db.close()
   })
 
-  it('registers the four middleware tools only when a knowledge store is wired', async () => {
+  it('registers the seven middleware tools only when a knowledge store is wired', async () => {
     const names = (await client.listTools()).tools.map((t) => t.name)
-    expect(names).toEqual(expect.arrayContaining([
+    const expected = [
       'stream_source_import',
       'stream_schema_register',
       'stream_query_records',
       'stream_query_graph',
-    ]))
+      'stream_webhook_subscribe',
+      'stream_feedback',
+      'stream_source_health',
+    ]
+    expect(names).toEqual(expect.arrayContaining(expected))
 
     const withoutKnowledge = toolCatalog(fakeService, { isCommunitySource: () => false }).map((t) => t.name)
-    for (const name of ['stream_source_import', 'stream_schema_register', 'stream_query_records', 'stream_query_graph']) {
+    for (const name of expected) {
       expect(withoutKnowledge).not.toContain(name)
     }
   })
@@ -292,5 +303,161 @@ describe('MCP Stream M2 middleware tools', () => {
     })
     expect(missing.isError).toBe(true)
     expect(textOf(missing)).toMatch(/Belief not found/)
+  })
+
+  it('stream_webhook_subscribe creates masked subscriptions, updates, inspects deliveries, and deletes', async () => {
+    const createdRes = await client.callTool({
+      name: 'stream_webhook_subscribe',
+      arguments: {
+        action: 'create',
+        name: 'records hook',
+        webhook_url: 'http://127.0.0.1:9999/hook',
+        filter: { event_types: ['records.changed'] },
+      },
+    })
+    expect(createdRes.isError).not.toBe(true)
+    const created = parseText(createdRes) as {
+      action: string
+      id: string
+      signingSecret: string
+      subscription: { signingSecret: string; filter: { eventTypes: string[] } }
+    }
+    expect(created.action).toBe('create')
+    expect(created.signingSecret).toMatch(/^whsec_/)
+    expect(created.subscription.signingSecret).toMatch(/^whsec_\*\*\*\*/)
+    expect(created.subscription.filter.eventTypes).toEqual(['records.changed'])
+
+    const listed = parseText(await client.callTool({
+      name: 'stream_webhook_subscribe',
+      arguments: { action: 'list' },
+    })) as Array<{ id: string; signingSecret: string }>
+    expect(listed).toHaveLength(1)
+    expect(listed[0].signingSecret).toMatch(/^whsec_\*\*\*\*/)
+
+    const updated = parseText(await client.callTool({
+      name: 'stream_webhook_subscribe',
+      arguments: { action: 'update', id: created.id, name: 'renamed', enabled: false },
+    })) as { name: string; enabled: boolean; signingSecret: string }
+    expect(updated).toMatchObject({ name: 'renamed', enabled: false })
+    expect(updated.signingSecret).toMatch(/^whsec_\*\*\*\*/)
+
+    const disabledDispatch = await knowledge.webhooks.dispatcher.dispatchEvent({
+      eventType: 'records.changed',
+      items: [{ id: 'r1' }],
+      schemaId: 'vulbox_project',
+    })
+    expect(disabledDispatch.matched).toBe(0)
+    expect(webhookCalls).toHaveLength(0)
+
+    await client.callTool({
+      name: 'stream_webhook_subscribe',
+      arguments: { action: 'update', id: created.id, enabled: true },
+    })
+    const dispatched = await knowledge.webhooks.dispatcher.dispatchEvent({
+      eventType: 'records.changed',
+      items: [{ id: 'r1' }],
+      schemaId: 'vulbox_project',
+    })
+    expect(dispatched.matched).toBe(1)
+    expect(dispatched.deliveries[0].status).toBe('delivered')
+    expect(webhookCalls).toHaveLength(1)
+    const headers = webhookCalls[0].init.headers as Record<string, string>
+    const rawBody = String(webhookCalls[0].init.body)
+    expect(verifyWebhookSignature({
+      rawBody,
+      secret: created.signingSecret,
+      timestampSec: headers['X-Stream-Timestamp'],
+      signature: headers['X-Stream-Signature'],
+    })).toBe(true)
+
+    const deliveries = parseText(await client.callTool({
+      name: 'stream_webhook_subscribe',
+      arguments: { action: 'deliveries', subscription_id: created.id, status: 'delivered', limit: 5 },
+    })) as Array<{ deliveryId: string; status: string; subscriptionId: string }>
+    expect(deliveries).toHaveLength(1)
+    expect(deliveries[0]).toMatchObject({ status: 'delivered', subscriptionId: created.id })
+
+    const deleted = parseText(await client.callTool({
+      name: 'stream_webhook_subscribe',
+      arguments: { action: 'delete', id: created.id },
+    })) as { id: string; deleted: boolean }
+    expect(deleted).toEqual({ id: created.id, deleted: true })
+    const afterDelete = parseText(await client.callTool({
+      name: 'stream_webhook_subscribe',
+      arguments: { action: 'list' },
+    })) as unknown[]
+    expect(afterDelete).toEqual([])
+
+    const invalid = await client.callTool({
+      name: 'stream_webhook_subscribe',
+      arguments: { action: 'create', name: 'bad' },
+    })
+    expect(invalid.isError).toBe(true)
+  })
+
+  it('stream_feedback records anonymized reputation and stream_source_health exposes health + sandbox', async () => {
+    const fb = await client.callTool({
+      name: 'stream_feedback',
+      arguments: {
+        source_id: 'src:mcp',
+        signal_id: 'sig:9',
+        action: 'cite',
+        recorded_at: '2026-12-01T00:00:00.000Z',
+      },
+    })
+    expect(fb.isError).not.toBe(true)
+    const feedback = parseText(fb) as {
+      alpha: number
+      beta: number
+      mean: number
+      status: string
+      currentPollMinutes: number
+      action: string
+    }
+    expect(feedback).toMatchObject({ alpha: 4, beta: 2, status: 'active', currentPollMinutes: 60, action: 'cite' })
+    expect(feedback.mean).toBeCloseTo(4 / 6)
+
+    const health = parseText(await client.callTool({
+      name: 'stream_source_health',
+      arguments: {},
+    })) as {
+      sources: Array<{ sourceId: string; mean: number; currentPollMinutes: number }>
+      metabolism: { totalSources: number; active: number }
+      sandbox: unknown[]
+    }
+    expect(health.sources).toHaveLength(1)
+    expect(health.sources[0]).toMatchObject({ sourceId: 'src:mcp', currentPollMinutes: 60 })
+    expect(health.metabolism).toMatchObject({ totalSources: 1, active: 1 })
+    expect(health.sandbox).toEqual([])
+
+    const proposed = parseText(await client.callTool({
+      name: 'stream_source_health',
+      arguments: {
+        sandboxAction: 'propose',
+        url: 'https://news.example.com/feed',
+        discoveredFrom: 'mcp',
+        observationDays: 8,
+        nowIso: '2026-01-01T00:00:00.000Z',
+      },
+    })) as { candidate: { candidateId: string; stage: string; observationDays: number }; sandbox: unknown[] }
+    expect(proposed.candidate).toMatchObject({ stage: 'candidate', observationDays: 8 })
+    expect(proposed.sandbox).toHaveLength(1)
+
+    const evaluated = parseText(await client.callTool({
+      name: 'stream_source_health',
+      arguments: { sandboxAction: 'evaluate', nowIso: '2026-01-10T00:00:00.000Z' },
+    })) as {
+      evaluation: { evaluated: number; rejected: Array<{ candidateId: string }> }
+      sandbox: Array<{ stage: string }>
+    }
+    expect(evaluated.evaluation.evaluated).toBe(1)
+    expect(evaluated.evaluation.rejected.map((c) => c.candidateId)).toEqual([proposed.candidate.candidateId])
+    expect(evaluated.sandbox[0].stage).toBe('rejected')
+
+    const invalid = await client.callTool({
+      name: 'stream_feedback',
+      arguments: { source_id: 'src:mcp', action: 'bogus' },
+    })
+    expect(invalid.isError).toBe(true)
   })
 })

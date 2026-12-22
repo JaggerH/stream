@@ -2,6 +2,7 @@ import Database from 'better-sqlite3'
 import { Hono } from 'hono'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { KnowledgeMiddlewareStore, type JsonSchema } from '../knowledge/index.ts'
+import { verifyWebhookSignature, type WebhookFetch } from '../webhooks/index.ts'
 import { mountMiddlewareRoutes } from './middleware-routes.ts'
 
 const VULBOX_SCHEMA: JsonSchema = {
@@ -51,9 +52,9 @@ const WEBHOOK = {
   ts: 1700000000,
 }
 
-function makeApp() {
+function makeApp(opts: { allowPrivateHosts?: boolean; fetch?: WebhookFetch } = {}) {
   const db = new Database(':memory:')
-  const knowledge = new KnowledgeMiddlewareStore(db)
+  const knowledge = new KnowledgeMiddlewareStore(db, opts)
   const app = new Hono()
   mountMiddlewareRoutes(app, { knowledge })
   return { app, db, knowledge }
@@ -546,6 +547,597 @@ describe('/api/v1 middleware CaaS routes', () => {
       }))
       expect(unsafe.status).toBe(400)
       expect(await unsafe.json()).toMatchObject({ ok: false, error: expect.stringMatching(/watch_url/) })
+    })
+  })
+
+  describe('M3-B subscriptions & signed webhook dispatch', () => {
+    it('creates masked subscriptions, dispatches signed records.changed on writes, and audits deliveries', async () => {
+      const calls: Array<{ url: string; init: RequestInit }> = []
+      const mockFetch: WebhookFetch = async (url, init) => {
+        calls.push({ url, init })
+        return { status: 200, ok: true, text: async () => 'ok' }
+      }
+      const local = makeApp({ fetch: mockFetch })
+      try {
+        await local.app.request('/api/v1/schemas', jsonRequest({
+          schemaId: 'vulbox_project',
+          name: 'Vulbox Project',
+          primaryKey: 'project_id',
+          dedupKey: 'project_id',
+          updatePolicy: 'upsert',
+          jsonSchema: VULBOX_SCHEMA,
+        }))
+
+        const createdRes = await local.app.request('/api/v1/subscriptions', jsonRequest({
+          name: 'records hook',
+          webhookUrl: 'https://hooks.example.com/stream',
+          filter: { eventTypes: ['records.changed'], schemaId: 'vulbox_project' },
+        }))
+        expect(createdRes.status).toBe(200)
+        const created = await createdRes.json() as {
+          ok: boolean
+          data: { id: string; signingSecret: string; subscription: { signingSecret: string } }
+        }
+        expect(created.ok).toBe(true)
+        expect(created.data.signingSecret).toMatch(/^whsec_/)
+        expect(created.data.subscription.signingSecret).toMatch(/^whsec_\*\*\*\*/)
+        expect(created.data.signingSecret).not.toBe(created.data.subscription.signingSecret)
+        const subId = created.data.id
+
+        const listRes = await local.app.request('/api/v1/subscriptions')
+        expect(listRes.status).toBe(200)
+        const list = (await listRes.json() as { data: Array<{ signingSecret: string }> }).data
+        expect(list).toHaveLength(1)
+        expect(list[0].signingSecret).toMatch(/^whsec_\*\*\*\*/)
+
+        const patchRes = await local.app.request(`/api/v1/subscriptions/${subId}`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ name: 'renamed', enabled: true }),
+        })
+        expect(patchRes.status).toBe(200)
+        expect((await patchRes.json() as { data: { name: string; enabled: boolean } }).data).toMatchObject({
+          name: 'renamed',
+          enabled: true,
+        })
+
+        const badPatch = await local.app.request(`/api/v1/subscriptions/${subId}`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ webhookUrl: 'ftp://example.com/x' }),
+        })
+        expect(badPatch.status).toBe(400)
+        const missingPatch = await local.app.request('/api/v1/subscriptions/sub_missing', {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ name: 'x' }),
+        })
+        expect(missingPatch.status).toBe(404)
+
+        const writeRes = await local.app.request('/api/v1/schemas/vulbox_project/records', jsonRequest({
+          records: [{ project_id: 'p1', name: 'Alpha', min_bounty: 500, status: 'open' }],
+          sourceId: 'src:vulbox',
+          dispatchWebhooks: true,
+        }))
+        expect(writeRes.status).toBe(200)
+        const writeBody = await writeRes.json() as {
+          ok: boolean
+          data: {
+            inserted: number
+            webhookDeliveries: Array<{ status: string; subscriptionId: string; deliveryId: string }>
+            webhookSummary: { eventType: string; matched: number; delivered: number; failed: number }
+          }
+          webhookDeliveries: Array<{ status: string }>
+        }
+        expect(writeBody.ok).toBe(true)
+        expect(writeBody.data).toMatchObject({
+          inserted: 1,
+          webhookSummary: { eventType: 'records.changed', matched: 1, delivered: 1, failed: 0 },
+        })
+        expect(writeBody.data.webhookDeliveries).toHaveLength(1)
+        expect(writeBody.data.webhookDeliveries[0]).toMatchObject({ status: 'delivered', subscriptionId: subId })
+        expect(writeBody.webhookDeliveries).toHaveLength(1)
+        expect(calls).toHaveLength(1)
+        const headers = calls[0].init.headers as Record<string, string>
+        const rawBody = String(calls[0].init.body)
+        expect(headers['X-Stream-Event']).toBe('records.changed')
+        expect(verifyWebhookSignature({
+          rawBody,
+          secret: created.data.signingSecret,
+          timestampSec: headers['X-Stream-Timestamp'],
+          signature: headers['X-Stream-Signature'],
+        })).toBe(true)
+        const envelope = JSON.parse(rawBody) as {
+          schema: string
+          eventType: string
+          subscriptionId: string
+          items: Array<{ data: { project_id: string } }>
+          meta: { schemaId: string; sourceId: string; totalItems: number }
+        }
+        expect(envelope).toMatchObject({
+          schema: 'stream.webhook.delivery.v1',
+          eventType: 'records.changed',
+          subscriptionId: subId,
+          meta: { schemaId: 'vulbox_project', sourceId: 'src:vulbox', totalItems: 1 },
+        })
+        expect(envelope.items[0].data.project_id).toBe('p1')
+
+        // Unchanged writes must not dispatch anything.
+        const unchangedRes = await local.app.request('/api/v1/schemas/vulbox_project/records', jsonRequest({
+          records: [{ project_id: 'p1', name: 'Alpha', min_bounty: 500, status: 'open' }],
+          dispatchWebhooks: true,
+        }))
+        const unchangedBody = await unchangedRes.json() as {
+          data: { inserted: number; updated: number; webhookDeliveries?: unknown }
+        }
+        expect(unchangedBody.data).toMatchObject({ inserted: 0, updated: 0 })
+        expect(unchangedBody.data.webhookDeliveries).toBeUndefined()
+        expect(calls).toHaveLength(1)
+
+        const deliveriesRes = await local.app.request(`/api/v1/subscriptions/${subId}/deliveries?status=delivered&limit=10`)
+        expect(deliveriesRes.status).toBe(200)
+        const deliveries = (await deliveriesRes.json() as { data: Array<{ status: string }> }).data
+        expect(deliveries).toHaveLength(1)
+        expect(deliveries[0].status).toBe('delivered')
+        expect((await local.app.request(`/api/v1/subscriptions/${subId}/deliveries?status=bogus`)).status).toBe(400)
+        expect((await local.app.request(`/api/v1/subscriptions/${subId}/deliveries?limit=0`)).status).toBe(400)
+        expect((await local.app.request('/api/v1/subscriptions/sub_missing/deliveries')).status).toBe(404)
+
+        const delRes = await local.app.request(`/api/v1/subscriptions/${subId}`, { method: 'DELETE' })
+        expect(delRes.status).toBe(200)
+        expect((await local.app.request(`/api/v1/subscriptions/${subId}`, { method: 'DELETE' })).status).toBe(404)
+      } finally {
+        local.db.close()
+      }
+    })
+
+    it('dispatches beliefs.updated on insert/supersede and supports manual webhook dispatch', async () => {
+      const calls: Array<{ url: string; init: RequestInit }> = []
+      const mockFetch: WebhookFetch = async (url, init) => {
+        calls.push({ url, init })
+        return { status: 200, ok: true, text: async () => 'ok' }
+      }
+      const local = makeApp({ fetch: mockFetch })
+      try {
+        const createdRes = await local.app.request('/api/v1/subscriptions', jsonRequest({
+          name: 'beliefs hook',
+          webhookUrl: 'https://hooks.example.com/beliefs',
+          filter: { eventTypes: ['beliefs.updated'], namespace: 'geo' },
+        }))
+        const created = await createdRes.json() as { data: { id: string; signingSecret: string } }
+
+        const insertRes = await local.app.request('/api/v1/graph/beliefs', jsonRequest({
+          action: 'insert',
+          namespace: 'geo',
+          entityId: 'org:openai',
+          entityName: 'OpenAI',
+          claimText: 'OpenAI partnered with Lab A',
+          campTag: 'labs',
+          dispatchWebhooks: true,
+        }))
+        expect(insertRes.status).toBe(200)
+        const inserted = await insertRes.json() as {
+          data: { id: string }
+          webhookDeliveries: Array<{ status: string }>
+          webhookSummary: { eventType: string; matched: number; delivered: number }
+        }
+        expect(inserted.webhookDeliveries).toHaveLength(1)
+        expect(inserted.webhookSummary).toMatchObject({ eventType: 'beliefs.updated', matched: 1, delivered: 1 })
+
+        const supersedeRes = await local.app.request('/api/v1/graph/beliefs', jsonRequest({
+          action: 'supersede',
+          oldId: inserted.data.id,
+          next: { claimText: 'OpenAI partnered with Lab B' },
+          validAt: '2026-06-01T00:00:00.000Z',
+          dispatchWebhooks: true,
+        }))
+        expect(supersedeRes.status).toBe(200)
+        const superseded = await supersedeRes.json() as {
+          webhookDeliveries: Array<{ status: string }>
+          webhookSummary: { matched: number; delivered: number }
+        }
+        expect(superseded.webhookDeliveries).toHaveLength(1)
+        expect(superseded.webhookSummary).toMatchObject({ matched: 1, delivered: 1 })
+        expect(calls).toHaveLength(2)
+        const headers = calls[1].init.headers as Record<string, string>
+        const rawBody = String(calls[1].init.body)
+        expect(verifyWebhookSignature({
+          rawBody,
+          secret: created.data.signingSecret,
+          timestampSec: headers['X-Stream-Timestamp'],
+          signature: headers['X-Stream-Signature'],
+        })).toBe(true)
+        const envelope = JSON.parse(rawBody) as {
+          eventType: string
+          items: Array<{ claimText: string }>
+          meta: { namespace: string; totalItems: number }
+        }
+        expect(envelope).toMatchObject({ eventType: 'beliefs.updated', meta: { namespace: 'geo', totalItems: 2 } })
+        expect(envelope.items).toHaveLength(2)
+
+        const manualRes = await local.app.request('/api/v1/webhooks/dispatch', jsonRequest({
+          eventType: 'beliefs.updated',
+          items: [{ claimText: 'manual' }],
+          namespace: 'geo',
+        }))
+        expect(manualRes.status).toBe(200)
+        const manual = await manualRes.json() as {
+          data: { matched: number; deliveries: Array<{ status: string }> }
+        }
+        expect(manual.data.matched).toBe(1)
+        expect(manual.data.deliveries[0].status).toBe('delivered')
+
+        expect((await local.app.request('/api/v1/webhooks/dispatch', jsonRequest({
+          eventType: 'nope',
+          items: [],
+        }))).status).toBe(400)
+        expect((await local.app.request('/api/v1/webhooks/dispatch', jsonRequest({
+          eventType: 'signals.batch',
+        }))).status).toBe(400)
+      } finally {
+        local.db.close()
+      }
+    })
+
+    it('enforces the SSRF guard by default and honors allowPrivateHosts', async () => {
+      const blocked = await app.request('/api/v1/subscriptions', jsonRequest({
+        name: 'local',
+        webhookUrl: 'http://127.0.0.1:9999/hook',
+      }))
+      expect(blocked.status).toBe(400)
+      expect(await blocked.json()).toMatchObject({
+        ok: false,
+        error: expect.stringMatching(/public address|allowPrivateHosts/),
+      })
+      const local = makeApp({ allowPrivateHosts: true })
+      try {
+        const allowed = await local.app.request('/api/v1/subscriptions', jsonRequest({
+          name: 'local',
+          webhookUrl: 'http://127.0.0.1:9999/hook',
+        }))
+        expect(allowed.status).toBe(200)
+      } finally {
+        local.db.close()
+      }
+    })
+  })
+
+  describe('M3-A L5 feedback, source health & sandbox', () => {
+    it('records anonymized feedback, updates Beta(α,β) polling/metabolism, and runs the sandbox lifecycle', async () => {
+      const first = await app.request('/api/v1/feedback', jsonRequest({
+        sourceId: 'src:alpha',
+        signalId: 'sig:1',
+        action: 'cite',
+        recordedAt: '2026-12-01T00:00:00.000Z',
+        userId: 'user-secret',
+        email: 'x@example.com',
+      }))
+      expect(first.status).toBe(200)
+      const firstBody = await first.json() as {
+        data: { alpha: number; beta: number; mean: number; status: string; currentPollMinutes: number; action: string; weight: number }
+      }
+      expect(firstBody.data).toMatchObject({ alpha: 4, beta: 2, status: 'active', currentPollMinutes: 60, action: 'cite', weight: 2 })
+      expect(firstBody.data.mean).toBeCloseTo(4 / 6)
+
+      const second = await app.request('/api/v1/feedback', jsonRequest({
+        sourceId: 'src:alpha',
+        action: 'cite',
+        recordedAt: '2026-12-01T00:01:00.000Z',
+      }))
+      const secondBody = await second.json() as {
+        data: { alpha: number; beta: number; mean: number; currentPollMinutes: number }
+      }
+      expect(secondBody.data.alpha).toBe(6)
+      expect(secondBody.data.mean).toBeCloseTo(0.75)
+      expect(secondBody.data.currentPollMinutes).toBe(30)
+
+      // Zero user PII persisted: only the anonymized feedback columns exist.
+      const rows = knowledge.intelligence.reputation.listFeedback('src:alpha')
+      expect(rows).toHaveLength(2)
+      expect(Object.keys(rows[0]).sort()).toEqual(['action', 'id', 'recordedAt', 'signalId', 'sourceId', 'weight'])
+      expect(JSON.stringify(rows)).not.toContain('user-secret')
+      expect(JSON.stringify(rows)).not.toContain('x@example.com')
+
+      expect((await app.request('/api/v1/feedback', jsonRequest({ sourceId: 'src:alpha', action: 'share' }))).status).toBe(400)
+      expect((await app.request('/api/v1/feedback', jsonRequest({
+        sourceId: 'src:alpha',
+        action: 'engage',
+        recordedAt: 'not-a-date',
+      }))).status).toBe(400)
+
+      for (let i = 0; i < 10; i++) {
+        const res = await app.request('/api/v1/feedback', jsonRequest({
+          sourceId: 'src:noisy',
+          action: 'false_positive',
+          recordedAt: `2026-12-01T00:${String(i).padStart(2, '0')}:00.000Z`,
+        }))
+        expect(res.status).toBe(200)
+      }
+
+      const healthRes = await app.request('/api/v1/sources/health')
+      expect(healthRes.status).toBe(200)
+      const health = await healthRes.json() as {
+        data: {
+          sources: Array<{ sourceId: string; status: string; mean: number; currentPollMinutes: number }>
+          metabolism: { totalSources: number; active: number; quarantined: Array<{ sourceId: string }>; pruneCandidates: string[] }
+          sandbox: Array<{ candidateId: string }>
+        }
+      }
+      expect(health.data.sources.map((s) => s.sourceId)).toEqual(expect.arrayContaining(['src:alpha', 'src:noisy']))
+      const noisy = health.data.sources.find((s) => s.sourceId === 'src:noisy')!
+      expect(noisy).toMatchObject({ status: 'quarantined', currentPollMinutes: 240 })
+      expect(noisy.mean).toBeLessThan(0.2)
+      expect(health.data.metabolism).toMatchObject({ totalSources: 2, active: 1, pruneCandidates: ['src:noisy'] })
+      expect(health.data.metabolism.quarantined.map((s) => s.sourceId)).toEqual(['src:noisy'])
+
+      const single = await app.request('/api/v1/sources/health?sourceId=src:alpha')
+      const singleBody = await single.json() as {
+        data: { sources: Array<{ sourceId: string }>; source: { sourceId: string } }
+      }
+      expect(singleBody.data.sources).toHaveLength(1)
+      expect(singleBody.data.source.sourceId).toBe('src:alpha')
+      expect((await app.request('/api/v1/sources/health?status=bogus')).status).toBe(400)
+
+      const proposed = await app.request('/api/v1/sources/sandbox', jsonRequest({
+        action: 'propose',
+        url: 'https://news.example.com/feed',
+        discoveredFrom: 'manual',
+        observationDays: 10,
+        nowIso: '2026-01-01T00:00:00.000Z',
+      }))
+      expect(proposed.status).toBe(200)
+      const candidate = (await proposed.json() as {
+        data: { candidateId: string; stage: string; observationDays: number }
+      }).data
+      expect(candidate).toMatchObject({ stage: 'candidate', observationDays: 10 })
+
+      const observed = await app.request('/api/v1/sources/sandbox', jsonRequest({
+        action: 'observe',
+        candidateId: candidate.candidateId,
+        signalsDelta: 3,
+        positiveDelta: 4,
+        nowIso: '2026-01-02T00:00:00.000Z',
+      }))
+      expect(observed.status).toBe(200)
+      expect((await observed.json() as { data: { stage: string; signalsSeen: number } }).data).toMatchObject({
+        stage: 'observing',
+        signalsSeen: 3,
+      })
+
+      const evaluated = await app.request('/api/v1/sources/sandbox', jsonRequest({
+        action: 'evaluate',
+        nowIso: '2026-01-12T00:00:00.000Z',
+      }))
+      expect(evaluated.status).toBe(200)
+      const evalBody = await evaluated.json() as {
+        data: {
+          evaluated: number
+          graduated: Array<{ candidateId: string; stage: string }>
+          rejected: Array<{ candidateId: string }>
+        }
+      }
+      expect(evalBody.data.evaluated).toBe(1)
+      expect(evalBody.data.graduated.map((c) => c.candidateId)).toEqual([candidate.candidateId])
+
+      const proposed2 = await app.request('/api/v1/sources/sandbox', jsonRequest({
+        action: 'propose',
+        url: 'https://idle.example.com/feed',
+        observationDays: 7,
+        nowIso: '2026-02-01T00:00:00.000Z',
+      }))
+      const candidate2 = (await proposed2.json() as { data: { candidateId: string } }).data
+      const evaluated2 = await app.request('/api/v1/sources/sandbox', jsonRequest({
+        action: 'evaluate',
+        nowIso: '2026-02-10T00:00:00.000Z',
+      }))
+      const evalBody2 = await evaluated2.json() as {
+        data: { rejected: Array<{ candidateId: string; decisionReason: string }> }
+      }
+      expect(evalBody2.data.rejected.map((c) => c.candidateId)).toEqual([candidate2.candidateId])
+
+      const finalHealth = await app.request('/api/v1/sources/health')
+      const finalBody = await finalHealth.json() as { data: { sandbox: Array<{ candidateId: string; stage: string }> } }
+      expect(finalBody.data.sandbox).toHaveLength(2)
+
+      expect((await app.request('/api/v1/sources/sandbox', jsonRequest({ action: 'bogus' }))).status).toBe(400)
+      expect((await app.request('/api/v1/sources/sandbox', jsonRequest({
+        action: 'observe',
+        candidateId: 'sbx_missing',
+      }))).status).toBe(404)
+      expect((await app.request('/api/v1/sources/sandbox', jsonRequest({
+        action: 'propose',
+        url: 'not a url',
+      }))).status).toBe(400)
+    })
+  })
+
+  describe('M3-A L2/L4 intelligence evaluate', () => {
+    it('runs official attribution, guarded bridging, blindspots, and signed webhook dispatch', async () => {
+      const calls: Array<{ url: string; init: RequestInit }> = []
+      const mockFetch: WebhookFetch = async (url, init) => {
+        calls.push({ url, init })
+        return { status: 200, ok: true, text: async () => 'ok' }
+      }
+      const local = makeApp({ fetch: mockFetch })
+      try {
+        const subRes = await local.app.request('/api/v1/subscriptions', jsonRequest({
+          name: 'blindspot hook',
+          webhookUrl: 'https://hooks.example.com/blindspot',
+          filter: { eventTypes: ['blindspot.detected'], blindspotOnly: true },
+        }))
+        expect(subRes.status).toBe(200)
+        const sub = (await subRes.json() as { data: { id: string; signingSecret: string } }).data
+
+        const neutralRes = await local.app.request('/api/v1/intelligence/evaluate', jsonRequest({
+          signals: [
+            { signalId: 's-echo', url: 'https://news.example.com/story', camp: 'left', publishedAt: '2025-12-31T00:00:00.000Z' },
+            { signalId: 's-official', canonicalUrl: 'https://openai.com/index/announcement', camp: 'left', publishedAt: '2026-01-01T00:00:00.000Z' },
+          ],
+        }))
+        expect(neutralRes.status).toBe(200)
+        const neutral = await neutralRes.json() as {
+          data: {
+            attribution: {
+              primarySignalId: string
+              reason: string
+              primaryInferred: boolean
+              echoCount: number
+              matchedDomain: string
+            }
+            bridging: { multiplier: number; status: string; isEchoChamber: boolean }
+            blindspots: unknown[]
+          }
+        }
+        expect(neutral.data.attribution).toMatchObject({
+          primarySignalId: 's-official',
+          reason: 'official_domain',
+          primaryInferred: false,
+          echoCount: 1,
+          matchedDomain: 'openai.com',
+        })
+        expect(neutral.data.bridging).toMatchObject({
+          multiplier: 1,
+          status: 'neutral_undeclared',
+          isEchoChamber: false,
+        })
+        expect(neutral.data.blindspots).toEqual([])
+
+        const brigadeRes = await local.app.request('/api/v1/intelligence/evaluate', jsonRequest({
+          signals: [
+            { signalId: 'b1', camp: 'left', approved: true },
+            { signalId: 'b2', camp: 'left', approved: true },
+            { signalId: 'b3', camp: 'left', approved: true },
+            { signalId: 'b4', camp: 'left', approved: true },
+          ],
+          bridgingPolicy: { declaredCamps: ['left', 'right'], bridgingPairs: [['left', 'right']] },
+        }))
+        const brigade = await brigadeRes.json() as {
+          data: { bridging: { multiplier: number; status: string; isEchoChamber: boolean; totalSamples: number } }
+        }
+        expect(brigade.data.bridging).toMatchObject({
+          multiplier: 1,
+          status: 'insufficient_samples',
+          isEchoChamber: false,
+          totalSamples: 4,
+        })
+
+        const pairSignals = [
+          ...Array.from({ length: 3 }, (_, i) => ({ signalId: `p${i}`, camp: 'primary_vc', approved: true })),
+          ...Array.from({ length: 3 }, (_, i) => ({ signalId: `w${i}`, camp: 'wallstreet_credit', approved: true })),
+        ]
+        const pairRes = await local.app.request('/api/v1/intelligence/evaluate', jsonRequest({
+          signals: pairSignals,
+          bridgingPolicy: {
+            declaredCamps: ['primary_vc', 'wallstreet_credit'],
+            bridgingPairs: [['primary_vc', 'wallstreet_credit']],
+          },
+        }))
+        const pair = await pairRes.json() as {
+          data: { bridging: { multiplier: number; status: string; bridgingPair: [string, string] } }
+        }
+        expect(pair.data.bridging).toMatchObject({
+          multiplier: 1.35,
+          status: 'bridging_pair_consensus',
+          bridgingPair: ['primary_vc', 'wallstreet_credit'],
+        })
+
+        const blindRes = await local.app.request('/api/v1/intelligence/evaluate', jsonRequest({
+          events: [
+            { eventId: 'evt-1', title: 'GPU price shock', signals: [{ camp: 'left' }, { camp: 'left' }, { camp: 'left' }] },
+          ],
+          declaredCamps: ['left', 'right'],
+          bridgingPairs: [['left', 'right']],
+          dispatchWebhooks: true,
+          sourceId: 'src:radar',
+        }))
+        expect(blindRes.status).toBe(200)
+        const blind = await blindRes.json() as {
+          data: {
+            blindspots: Array<{
+              eventId: string
+              leadingCamp: string
+              silentCamps: string[]
+              bridgingPair: [string, string]
+              suggestedCounterQuery: string
+            }>
+            webhookDeliveries: Array<{ status: string; subscriptionId: string }>
+            webhookDispatches: Array<{ eventType: string; matched: number; delivered: number; failed: number }>
+          }
+        }
+        expect(blind.data.blindspots).toHaveLength(1)
+        expect(blind.data.blindspots[0]).toMatchObject({
+          eventId: 'evt-1',
+          leadingCamp: 'left',
+          silentCamps: ['right'],
+          bridgingPair: ['left', 'right'],
+        })
+        expect(blind.data.blindspots[0].suggestedCounterQuery).toContain('right')
+        expect(blind.data.webhookDeliveries).toHaveLength(1)
+        expect(blind.data.webhookDispatches).toEqual([
+          { eventType: 'blindspot.detected', matched: 1, delivered: 1, failed: 0 },
+        ])
+        expect(calls).toHaveLength(1)
+        const headers = calls[0].init.headers as Record<string, string>
+        const rawBody = String(calls[0].init.body)
+        expect(verifyWebhookSignature({
+          rawBody,
+          secret: sub.signingSecret,
+          timestampSec: headers['X-Stream-Timestamp'],
+          signature: headers['X-Stream-Signature'],
+        })).toBe(true)
+        const envelope = JSON.parse(rawBody) as {
+          eventType: string
+          items: Array<{ eventId: string }>
+          meta: { sourceId: string; totalItems: number }
+        }
+        expect(envelope).toMatchObject({
+          eventType: 'blindspot.detected',
+          meta: { sourceId: 'src:radar', totalItems: 1 },
+        })
+        expect(envelope.items[0].eventId).toBe('evt-1')
+
+        const sigSubRes = await local.app.request('/api/v1/subscriptions', jsonRequest({
+          name: 'signals hook',
+          webhookUrl: 'https://hooks.example.com/signals',
+          filter: { eventTypes: ['signals.batch'] },
+        }))
+        const sigSub = (await sigSubRes.json() as { data: { signingSecret: string } }).data
+        const batchRes = await local.app.request('/api/v1/intelligence/evaluate', jsonRequest({
+          signals: [{ signalId: 'x1', url: 'https://example.com/a', camp: 'left' }],
+          dispatchWebhooks: true,
+        }))
+        const batch = await batchRes.json() as {
+          data: {
+            webhookDeliveries: Array<{ status: string }>
+            webhookDispatches: Array<{ eventType: string; matched: number; delivered: number; failed: number }>
+          }
+        }
+        expect(batch.data.webhookDispatches).toEqual([
+          { eventType: 'signals.batch', matched: 1, delivered: 1, failed: 0 },
+        ])
+        expect(batch.data.webhookDeliveries).toHaveLength(1)
+        expect(calls).toHaveLength(2)
+        const batchEnvelope = JSON.parse(String(calls[1].init.body)) as {
+          eventType: string
+          items: Array<{ signalId: string }>
+        }
+        expect(batchEnvelope.eventType).toBe('signals.batch')
+        expect(batchEnvelope.items[0].signalId).toBe('x1')
+        const batchHeaders = calls[1].init.headers as Record<string, string>
+        expect(verifyWebhookSignature({
+          rawBody: String(calls[1].init.body),
+          secret: sigSub.signingSecret,
+          timestampSec: batchHeaders['X-Stream-Timestamp'],
+          signature: batchHeaders['X-Stream-Signature'],
+        })).toBe(true)
+
+        expect((await local.app.request('/api/v1/intelligence/evaluate', jsonRequest('{bad-json'))).status).toBe(400)
+        expect((await local.app.request('/api/v1/intelligence/evaluate', jsonRequest({
+          signals: 'not-an-array',
+        }))).status).toBe(400)
+      } finally {
+        local.db.close()
+      }
     })
   })
 })
