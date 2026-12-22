@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ArticleCache } from './extract.ts'
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { ArticleCache, extractArticleFromHtml, selectedArticleExtractor } from './extract.ts'
 
 const articles = new ArticleCache()
 import { ownedFetch } from '../http/owned-outbound.ts'
@@ -110,7 +113,83 @@ describe('articles.extract — 页面元数据的发布时间', () => {
 
   it('页面没写日期 → published 为空', async () => {
     mockPage(`<!DOCTYPE html><html><head><title>D</title></head><body>${BODY}</body></html>`)
-    const a = await articles.extract('https://example.com/meta-4')
+    const a = await articles.extract('https://example.com/meta-5')
     expect(a?.published ?? '').toBe('')
+  })
+
+  it('JSON-LD datePublished 优先于 article:published_time 与 <time datetime>', () => {
+    const a = extractArticleFromHtml(`<!DOCTYPE html><html><head><title>E</title>
+      <meta property="article:published_time" content="2026-03-04T09:30:00+08:00">
+      <script type="application/ld+json">{"@type":"NewsArticle","datePublished":"2026-01-02T08:00:00Z"}</script>
+      </head><body>${BODY}<time datetime="2026-05-06T00:00:00Z">May 6</time></body></html>`, 'https://example.com/meta-6')
+    expect(a?.published?.slice(0, 10)).toBe('2026-01-02')
+    expect(a?.sourceUrl).toBe('https://example.com/meta-6')
+    expect(a?.domain).toBe('example.com')
+  })
+
+  it('extracts author / description / leadImage from JSON-LD and meta tags', () => {
+    const a = extractArticleFromHtml(`<!DOCTYPE html><html><head><title>F</title>
+      <meta property="og:description" content="Page description">
+      <meta property="og:image" content="/cover.jpg">
+      <script type="application/ld+json">{"@type":"BlogPosting","author":{"name":"Jane Doe"},"headline":"Hello F"}</script>
+      </head><body>${BODY}</body></html>`, 'https://example.com/meta-7')
+    expect(a?.author).toBe('Jane Doe')
+    expect(a?.excerpt).toBe('Page description')
+    expect(a?.leadImage).toBe('https://example.com/cover.jpg')
+    expect(a?.title).toBeTruthy()
+  })
+})
+
+describe('extractor engine selection (opt-in trafilatura)', () => {
+  const BODY = '<article><p>Real body paragraph one with enough words to be scored as content here.</p>'
+    + '<p>Second paragraph also with a fair number of words to keep the scorer happy.</p></article>'
+
+  afterEach(() => {
+    delete process.env.STREAM_ARTICLE_EXTRACTOR
+    delete process.env.STREAM_TRAFILATURA_PYTHON
+  })
+
+  it('defaults to pure-Node readability; only explicit trafilatura opts in', () => {
+    expect(selectedArticleExtractor({})).toBe('readability')
+    expect(selectedArticleExtractor({ STREAM_ARTICLE_EXTRACTOR: 'readability' })).toBe('readability')
+    expect(selectedArticleExtractor({ STREAM_ARTICLE_EXTRACTOR: 'nonsense' })).toBe('readability')
+    expect(selectedArticleExtractor({ STREAM_ARTICLE_EXTRACTOR: 'trafilatura' })).toBe('trafilatura')
+  })
+
+  it('falls back to readability when python/trafilatura is absent', async () => {
+    process.env.STREAM_ARTICLE_EXTRACTOR = 'trafilatura'
+    process.env.STREAM_TRAFILATURA_PYTHON = '/nonexistent/python-for-m1a-test'
+    mockPage(`<!DOCTYPE html><html><head><title>Fallback Title</title></head><body>${BODY}</body></html>`)
+    const a = await new ArticleCache().extract('https://example.com/traf-fallback')
+    expect(a?.title).toBe('Fallback Title')
+    expect(a?.html).toContain('Real body paragraph')
+  })
+
+  it('uses trafilatura output when the hook is present and succeeds', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'stream-traf-test-'))
+    const fake = join(dir, 'fake-python')
+    const payload = JSON.stringify({
+      title: 'Traf Title',
+      author: 'Traf Author',
+      date: '2026-09-28',
+      excerpt: 'Traf excerpt',
+      image: 'https://example.com/traf.jpg',
+      text: '第一段：特рафилатура抽出的正文，用于验证可选钩子确实被调用。\n第二段：继续补充足够长的内容，确保守卫放行。',
+    })
+    writeFileSync(fake, `#!/bin/sh\ncat >/dev/null\nprintf '%s' '${payload}'\n`)
+    chmodSync(fake, 0o755)
+    try {
+      process.env.STREAM_ARTICLE_EXTRACTOR = 'trafilatura'
+      process.env.STREAM_TRAFILATURA_PYTHON = fake
+      mockPage(`<!DOCTYPE html><html><head><title>Base Title</title></head><body>${BODY}</body></html>`)
+      const a = await new ArticleCache().extract('https://example.com/traf-ok')
+      expect(a?.title).toBe('Traf Title')
+      expect(a?.author).toBe('Traf Author')
+      expect(a?.published).toBe('2026-09-28')
+      expect(a?.html).toContain('特рафилатура抽出的正文')
+      expect(a?.domain).toBe('example.com')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

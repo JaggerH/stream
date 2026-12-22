@@ -253,7 +253,7 @@ export interface McpExtras {
    *
    *  `published`（如有）是页面元数据里的发布日期，已规范成 YYYY-MM-DD（`fetchArticleText`
    *  出）；认不出就不带——下游靠「在不在」分辨认没认出。 */
-  readUrl?: (url: string) => Promise<{ text?: string; published?: string } | null>
+  readUrl?: (url: string) => Promise<{ text?: string; published?: string; hint?: string } | null>
   /** 采集能力诊断：扩展现在连着吗 / 以前装过吗 / 采集该骑哪个 Chrome。present 时暴露
    *  `harvest_capability`。返回的就是 `POST /api/browser-capability/diagnose` 那个结构
    *  （快判字段 + `chrome` 块），**MCP 侧不另造形状**（spec 2026-07-29 §5）。 */
@@ -732,8 +732,8 @@ export function toolCatalog(service: StreamServiceLike, extras: McpExtras): Tool
       name: 'read_url',
       annotations: RO,
       description:
-        'Read a web page as TEXT (article extraction: local reader first, paid fallback only if it declines). This is how you follow up a web_search hit. ' +
-        'Returns {url, text, chars, truncated} — or {error} when the page yields no article text (paywall, JS-only app, login wall, a bare file). ' +
+        'Read a web page as TEXT (article extraction: local pure-Node reader first; paid fallback is opt-in only). This is how you follow up a web_search hit. ' +
+        'Returns {url, text, chars, truncated} — or {error} when the page yields no article text (paywall, JS-only app, login wall, anti-bot stub, a bare file); for authenticated/dynamic/anti-bot pages, fetch with omni-use instead. ' +
         '`publishedAt` (YYYY-MM-DD), when present, is the page\'s own publish date from its metadata (JSON-LD datePublished, article:published_time, <time datetime>) — not guessed from the text; absent means the page does not state one. ' +
         'NOT the same as stream_fetch_url: that one extracts downloadable MEDIA from platform pages / direct links and returns nothing useful for an ordinary web page.',
       schema: { url: z.string().describe('the page URL to read') },
@@ -745,7 +745,12 @@ export function toolCatalog(service: StreamServiceLike, extras: McpExtras): Tool
             const text = got?.text?.trim() ?? ''
             // 抓不到就说抓不到。回一段空文本冒充成功，模型会当成「这页没内容」而不是「我没读到」，
             // 然后要么编、要么原地重试——两种都比一句实话贵。
-            if (!text) return { url, error: '这个页面没抓到正文（可能是付费墙 / 纯前端渲染 / 需要登录 / 不是文章页）' }
+            if (!text) {
+              return {
+                url,
+                error: got?.hint ?? '这个页面没抓到正文（可能是付费墙 / 纯前端渲染 / 需要登录 / 不是文章页）；如需读取已登录、动态渲染或反爬页面，请改用 omni-use 浏览器抓取。',
+              }
+            }
             const truncated = text.length > READ_URL_MAX_CHARS
             return {
               url,

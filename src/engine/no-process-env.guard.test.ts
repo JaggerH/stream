@@ -28,6 +28,9 @@ const OFFENDERS: Record<string, string> = {
   'src/media/ffmpeg-bin.ts': '进程：ffmpeg 探测子进程继承环境',
   'src/rsshub-worker-log.ts': '进程：worker 子进程自身的日志路径（RSSHUB_WORKER_LOG_PATH，随环境继承）',
   'src/tasks/exec-runner.ts': '进程：任务执行的子进程继承环境（design 附录 A；经 user-tasks 编译口进入实例可达图）',
+  'src/content/extract.ts': '进程：STREAM_ARTICLE_EXTRACTOR / STREAM_TRAFILATURA_PYTHON 选择可选 trafilatura 子进程后端；默认纯 Node 路径不依赖环境',
+  'src/providers/system/article-extract.ts': '进程：STREAM_ENABLE_FIRECRAWL_FALLBACK 控制付费 Firecrawl 降级档是否挂入（默认 OFF，避免 402 额度耗尽成为默认路径）',
+  'src/content/article/article-fetch-dep.ts': '进程：同一 STREAM_ENABLE_FIRECRAWL_FALLBACK 开关在调用点排除存量行里的付费 Firecrawl 成员（默认 OFF）',
 }
 
 /** 运行期的模块说明符：`import … from`、`export … from`、裸 `import '…'`、`import('…')`。`import type` / `export type` 另判。 */

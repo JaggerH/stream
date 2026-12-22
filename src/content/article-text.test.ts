@@ -99,14 +99,14 @@ describe('fetchArticleText', () => {
   })
 
   // 页面元数据里的发布时间随正文一起带出（消费方：细判按时间窗过滤，正文里认不出的日期
-  // 元数据认得出）。Defuddle 只认「年月日齐」的三种来源（JSON-LD datePublished /
+  // 元数据认得出）。extract.ts 认「年月日齐」的三种来源（JSON-LD datePublished /
   // article:published_time / <time datetime>），这里的职责是把它规范成裸 YYYY-MM-DD。
   it('published 规范成 YYYY-MM-DD 随正文带出；三种常见形状都认', async () => {
     extractArticle.mockResolvedValue({ sourceUrl: 'u', html: `<p>${LONG_ZH}</p>`, published: '2026-09-28T08:00:00Z' })
     await expect(fetchArticleText('u', articles)).resolves.toEqual({ text: LONG_ZH, title: undefined, published: '2026-09-28' })
     extractArticle.mockResolvedValue({ sourceUrl: 'u', html: `<p>${LONG_ZH}</p>`, published: '2026-09-28' })
     await expect(fetchArticleText('u', articles)).resolves.toEqual({ text: LONG_ZH, title: undefined, published: '2026-09-28' })
-    // Defuddle 的 <time> 分支会把 datetime 拼上它猜的时区
+    // 有些页面的 datetime 带时区后缀
     extractArticle.mockResolvedValue({ sourceUrl: 'u', html: `<p>${LONG_ZH}</p>`, published: '2026-09-28T00:00:00+00:00' })
     await expect(fetchArticleText('u', articles)).resolves.toEqual({ text: LONG_ZH, title: undefined, published: '2026-09-28' })
   })
@@ -124,5 +124,30 @@ describe('fetchArticleText', () => {
   it('抓不到正文 → null（published 有没有都一样，别为日期单独放行空壳）', async () => {
     extractArticle.mockResolvedValue({ sourceUrl: 'u', html: '', published: '2026-09-28' })
     await expect(fetchArticleText('u', articles)).resolves.toBeNull()
+  })
+
+  // 反爬 / 广告拦截错误桩（ctpost.com 活体 ~209 字）与导航/页脚空壳（sputniknews.com 活体 ~591 字）
+  // 都超过 MIN_ARTICLE_CHARS；必须由 boilerplate guard 在返回成功之前拦掉。
+  it.each([
+    ['ctpost adblock stub', [
+      "A required part of this site couldn't load.",
+      'This may be because of a slow internet connection, a browser extension, or an ad blocker.',
+      "Try disabling your ad blocker and refreshing the page. If that doesn't work, please visit our help page.",
+    ]],
+    ['sputnik nav/footer/loader shell', [
+      'News', 'World', 'Politics', 'Business', 'Tech', 'Sports', 'Opinion', 'Columns',
+      'Radio', 'Photo', 'Video', 'Log in or register', 'Search', 'Trending',
+      'Terms of Use', 'Cookie Policy', 'Privacy Policy', 'Contact Us', 'About Us', 'Feedback',
+      '© 2019 Sputnik. All rights reserved', 'loader.svg',
+    ]],
+  ])('boilerplate guard rejects %s → null', async (_name, paras) => {
+    extractArticle.mockResolvedValue({ sourceUrl: 'u', html: paras.map((p) => `<p>${p}</p>`).join('') })
+    await expect(fetchArticleText('u', articles)).resolves.toBeNull()
+  })
+
+  it('strips standalone Advertisement / [relatedlinks] lines from returned text', async () => {
+    extractArticle.mockResolvedValue({ sourceUrl: 'u', html: `<p>${LONG_ZH}</p><p>Advertisement</p><p>[relatedlinks]</p>` })
+    const got = await fetchArticleText('u', articles)
+    expect(got?.text).toBe(LONG_ZH)
   })
 })
