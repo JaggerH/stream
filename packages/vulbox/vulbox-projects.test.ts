@@ -164,6 +164,89 @@ const SRC = [
     task_etime: '2027-01-05 12:00',
     task_website: 'https://src.vulbox.com/project/302',
     src_url: 'https://src.vulbox.com/project/302',
+    status: 0,
+    task_status: 0,
+    task_shelf: 1,
+    src_cant_submit_vul: false,
+    activities: [],
+  },
+  {
+    id: 303,
+    task_title: '理想 SRC',
+    task_desc: '暂停收集漏洞',
+    reward_range: '100 ~ 2000',
+    difficulty_name: '中',
+    task_stime: '2026-11-01 00:00',
+    task_etime: '2027-02-01 00:00',
+    task_website: 'https://src.vulbox.com/project/303',
+    src_url: 'https://src.vulbox.com/project/303',
+    status: 1,
+    task_status: 1,
+    task_shelf: 1,
+    src_cant_submit_vul: false,
+    activities: [],
+  },
+  {
+    id: 304,
+    task_title: '声网 SRC',
+    task_desc: '暂停收集漏洞',
+    reward_range: '100 ~ 2000',
+    difficulty_name: '中',
+    task_stime: '2026-11-01 00:00',
+    task_etime: '2027-02-01 00:00',
+    task_website: 'https://src.vulbox.com/project/304',
+    src_url: 'https://src.vulbox.com/project/304',
+    status: 1,
+    task_status: 1,
+    task_shelf: 1,
+    src_cant_submit_vul: false,
+    activities: [],
+  },
+  {
+    id: 305,
+    task_title: '美高梅 SRC',
+    task_desc: '暂停收集漏洞',
+    reward_range: '100 ~ 2000',
+    difficulty_name: '中',
+    task_stime: '2026-11-01 00:00',
+    task_etime: '2027-02-01 00:00',
+    task_website: 'https://src.vulbox.com/project/305',
+    src_url: 'https://src.vulbox.com/project/305',
+    status: 1,
+    task_status: 1,
+    task_shelf: 1,
+    src_cant_submit_vul: false,
+    activities: [],
+  },
+  {
+    id: 306,
+    task_title: '已结束的 SRC',
+    task_desc: '活动已结束',
+    reward_range: '100 ~ 2000',
+    difficulty_name: '中',
+    task_stime: '2026-10-01 00:00',
+    task_etime: '2026-11-01 00:00',
+    task_website: 'https://src.vulbox.com/project/306',
+    src_url: 'https://src.vulbox.com/project/306',
+    status: 2,
+    task_status: 2,
+    task_shelf: 1,
+    src_cant_submit_vul: false,
+    activities: [],
+  },
+  {
+    id: 307,
+    task_title: '已下架的 SRC',
+    task_desc: '已下架项目',
+    reward_range: '100 ~ 2000',
+    difficulty_name: '中',
+    task_stime: '2026-11-01 00:00',
+    task_etime: '2027-02-01 00:00',
+    task_website: 'https://src.vulbox.com/project/307',
+    src_url: 'https://src.vulbox.com/project/307',
+    status: 0,
+    task_status: 0,
+    task_shelf: 0,
     src_cant_submit_vul: false,
     activities: [],
   },
@@ -384,7 +467,7 @@ describe('vulbox-projects in-page call: parsing, filtering, output', () => {
       bounty_range_text: '￥5000-￥15000',
       end_time: '2027-01-05T04:00:00.000Z',
       remaining_days: 15.2,
-      status_label: 'open',
+      status_label: '进行中',
       is_src: true,
       url: 'https://src.vulbox.com/project/302',
     })
@@ -401,6 +484,7 @@ describe('vulbox-projects in-page call: parsing, filtering, output', () => {
     })
     expect(closed.items.map((i) => `${i.hall}:${i.project_id}`).sort()).toEqual([
       'flash:201', 'flash:202', 'projects:101', 'projects:102', 'src:301', 'src:302',
+      'src:303', 'src:304', 'src:305', 'src:306', 'src:307',
     ])
     expect(closed.items.find((i) => i.project_id === 102)).toMatchObject({
       status_label: 'ended',
@@ -422,7 +506,7 @@ describe('vulbox-projects in-page call: parsing, filtering, output', () => {
       '/web/account/basic-info',
       '/web/project/enterprise/src',
     ])
-    expect(arrayHall.items.map((i) => i.project_id).sort()).toEqual([101, 301, 302])
+    expect(arrayHall.items.map((i) => i.project_id).sort()).toEqual([101, 301, 302, 303, 304, 305, 306, 307])
 
     const focus = await call('', 20, { only_open: false, focus_only: true })
     expect(focus.items.every((i) => i.focus_matched === true)).toBe(true)
@@ -433,6 +517,84 @@ describe('vulbox-projects in-page call: parsing, filtering, output', () => {
 
     const searched = await call('', 20, { search: 'AI' })
     expect(searched.items.map((i) => i.project_id)).toEqual([101, 202])
+  })
+
+  it('filters paused enterprise src (status=1/task_status=1) out of only_open and labels statuses accurately', async () => {
+    const paused = Array.from({ length: 31 }, (_, i) => ({
+      id: 400 + i,
+      task_title: `暂停中企业 SRC ${i}`,
+      task_desc: '暂停收集漏洞',
+      reward_range: '100 ~ 2000',
+      task_stime: '2026-11-01 00:00',
+      task_etime: '2027-02-01 00:00',
+      src_url: `https://src.vulbox.com/project/${400 + i}`,
+      status: 1,
+      task_status: 1,
+      task_shelf: 1,
+      src_cant_submit_vul: false,
+      activities: [],
+    }))
+    const open = {
+      id: 500,
+      task_title: '真实开放企业 SRC',
+      task_desc: '正常收集漏洞',
+      reward_range: '100 ~ 2000',
+      task_stime: '2026-12-01 00:00',
+      task_etime: '2027-02-01 00:00',
+      src_url: 'https://src.vulbox.com/project/500',
+      status: 0,
+      task_status: 0,
+      task_shelf: 1,
+      src_cant_submit_vul: false,
+      activities: [],
+    }
+    const ended = { ...open, id: 501, task_title: '已结束企业 SRC', status: 2, task_status: 2, src_url: 'https://src.vulbox.com/project/501' }
+    const offShelf = { ...open, id: 502, task_title: '已下架企业 SRC', task_shelf: 0, src_url: 'https://src.vulbox.com/project/502' }
+    const cantSubmit = { ...open, id: 503, task_title: '不可提交企业 SRC', src_cant_submit_vul: true, src_url: 'https://src.vulbox.com/project/503' }
+    const rows = [open, ended, offShelf, cantSubmit, ...paused]
+    installMocks({
+      handler: (url) => {
+        if (url.pathname === '/web/account/basic-info') return basicOk()
+        if (url.pathname === '/web/project/enterprise/src') return json({ code: 200, data: { data: rows, total: rows.length } })
+        return undefined
+      },
+    })
+
+    const openResult = await call('', 20, { halls: 'src' })
+    expect(openResult.items.map((i) => i.project_id)).toEqual([500])
+    expect(openResult.items[0]).toMatchObject({ status_label: '进行中', is_src: true })
+
+    calls = []
+    installMocks({
+      handler: (url) => {
+        if (url.pathname === '/web/account/basic-info') return basicOk()
+        if (url.pathname === '/web/project/enterprise/src') return json({ code: 200, data: { data: rows, total: rows.length } })
+        return undefined
+      },
+    })
+    const allResult = await call('', 20, { halls: 'src', only_open: false })
+    expect(allResult.items).toHaveLength(rows.length)
+    const byId = new Map(allResult.items.map((i) => [i.project_id, i]))
+    expect(byId.get(500)).toMatchObject({ status_label: '进行中' })
+    expect(byId.get(501)).toMatchObject({ status_label: '已结束' })
+    expect(byId.get(502)).toMatchObject({ status_label: '已下架' })
+    expect(byId.get(503)).toMatchObject({ status_label: 'paused' })
+    for (let i = 0; i < 31; i++) {
+      expect(byId.get(400 + i)).toMatchObject({ status_label: '暂停中' })
+    }
+
+    // Default fixture: only_open=true keeps only open src; only_open=false labels every paused/ended/off-shelf row.
+    calls = []
+    installMocks()
+    const srcDefault = await call('', 20, { halls: 'src' })
+    expect(srcDefault.items.map((i) => i.project_id).sort()).toEqual([101, 302])
+    calls = []
+    installMocks()
+    const srcFalse = await call('', 20, { halls: 'src', only_open: false })
+    const srcById = new Map(srcFalse.items.map((i) => [i.project_id, i]))
+    for (const id of [303, 304, 305]) expect(srcById.get(id)).toMatchObject({ status_label: '暂停中' })
+    expect(srcById.get(306)).toMatchObject({ status_label: '已结束' })
+    expect(srcById.get(307)).toMatchObject({ status_label: '已下架' })
   })
 
   it('clamps page_size to 10..50, max_pages to 1..3 and maps enterprise order_by', async () => {
