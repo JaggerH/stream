@@ -1,5 +1,105 @@
 # API Design Standards
 
+## `/api/v1/*` Headless Middleware API
+
+Stream exposes a headless Content-as-a-Service (CaaS) HTTP API under `/api/v1/*` for L1 source importing, changedetection.io webhook ingestion, L3 dual-engine structured storage (custom JSON Schemas & bi-temporal belief graph), L2/L4/L5 intelligence evaluation, HMAC-signed outbound webhooks, and read-only RSS 2.0 / JSON Feed 1.1 feeds.
+
+### Discovery & Machine-Readable Metadata (Public, Unauthenticated)
+
+| Endpoint | Content-Type | Description |
+|---|---|---|
+| `GET /api/health` | `application/json` | Liveness probe and build identity (`ok`, `commit`, `started_at`, `browserBackend`) |
+| `GET /api/v1/openapi.json` | `application/json` | OpenAPI `3.1.0` specification covering all `/api/v1/*` endpoints and Bearer auth |
+| `GET /llms.txt` | `text/markdown; charset=utf-8` | Agent discovery directory pointing to `/api/mcp/v1`, `/api/v1/openapi.json`, `/api/health`, `/api/v1/feeds/:schemaId.{json,rss}`, and `SKILL.md` |
+
+All three discovery routes are registered ahead of the access guard and leak zero secrets.
+
+### Authentication (`STREAM_API_TOKEN`)
+
+- **Loopback (`127.0.0.1`, `::1`)**: no token required.
+- **Remote callers**: must present `Authorization: Bearer <token>` (or `?token=<token>` for RSS readers and WebSockets).
+- **Token precedence**: `STREAM_API_TOKEN` env var > `api_token` in `config.yaml` > auto-generated `<dataDir>/api-token` (`0600`).
+- **Unauthorized response (`401`)**:
+  ```json
+  {
+    "error": {
+      "code": "unauthorized",
+      "message": "Unauthorized: remote requests require Authorization: Bearer <token> (set STREAM_API_TOKEN or read <dataDir>/api-token)."
+    }
+  }
+  ```
+
+### Endpoints
+
+| Method & Path | Purpose |
+|---|---|
+| `POST /api/v1/sources/import` | Parse Horizon / OPML / Substack / OSINT source bundles. Dry-run by default (`apply: false`). Pass `apply: true` to persist idempotently into `imported_sources` and return `{ ...importResult, applied: true, persistedCount, updatedCount }`. |
+| `GET /api/v1/sources/imported` | List persisted imported sources (`?format=horizon\|opml\|substack\|osint&kind=...&enabled=true\|false`). |
+| `DELETE /api/v1/sources/imported/:sourceId` | Remove a persisted imported source (`404` if unknown). |
+| `POST /api/v1/ingest/changedetection` | Ingest a `changedetection.io` webhook payload into L1 `RawSignal` and optionally persist to a custom schema (`targetSchema`) or Mode A belief graph (`namespace` / `persist=true`). |
+| `POST /api/v1/schemas` | Register or update a custom JSON Schema (`schemaId`, `name`, `primaryKey`, `updatePolicy`: `upsert` \| `append` \| `versioned`, `jsonSchema`). |
+| `GET /api/v1/schemas` | List all registered custom JSON Schemas. |
+| `POST /api/v1/schemas/:schemaId/records` | Validate and write records (`records`, optional `sourceId`, `signalId`, `observedAt`, `dispatchWebhooks: true`). |
+| `GET /api/v1/schemas/:schemaId/records` | Query structured records (`?where=<JSON>&sortBy=...&sortDir=asc\|desc&since=<ISO>&includeHistory=true&limit=...&offset=...`). |
+| `POST /api/v1/graph/beliefs` | Mutate Mode A bi-temporal beliefs (`action: "insert" \| "supersede" \| "reinforce"`, optional `dispatchWebhooks: true`). |
+| `GET /api/v1/graph/beliefs` | Query bi-temporal beliefs (`?namespace=...&entityId=...&entityQuery=...&campTag=...&asOfValidAt=...&asOfRecordedAt=...&minActivation=...&limit=...&format=json\|markdown`). |
+| `POST /api/v1/graph/decay` | Run Ebbinghaus decay sweep (`?nowIso=<ISO>` or body `{ nowIso }`). |
+| `POST /api/v1/subscriptions` | Create a one-way webhook subscription (`name`, `webhookUrl`, optional `signingSecret`, `enabled`, `filter`). Returns `signingSecret` once on creation. |
+| `GET /api/v1/subscriptions` | List webhook subscriptions (signing secrets masked). |
+| `PATCH /api/v1/subscriptions/:id` | Update subscription target, filter, secret, or `enabled` state. |
+| `DELETE /api/v1/subscriptions/:id` | Delete a webhook subscription. |
+| `GET /api/v1/subscriptions/:id/deliveries` | List delivery attempts (`?status=pending\|delivered\|failed&limit=...`). |
+| `POST /api/v1/webhooks/dispatch` | Dispatch a signed webhook batch (`eventType`, `items`, optional routing metadata). |
+| `POST /api/v1/feedback` | Record L5 anonymized source feedback (`sourceId`, `action`, optional `signalId`, `recordedAt`). |
+| `GET /api/v1/sources/health` | Inspect L5 source reputation health, metabolism report, and sandbox candidates (`?sourceId=...&status=active\|throttled\|quarantined`). |
+| `POST /api/v1/sources/sandbox` | Manage L5 source discovery sandbox (`action: "propose" \| "observe" \| "evaluate"`). |
+| `POST /api/v1/intelligence/evaluate` | Run L2 primary source attribution, L4 cross-camp bridging, and blindspot detection (optional `dispatchWebhooks: true`). |
+| `GET /api/v1/feeds/:schemaId.json` | Read-only **JSON Feed 1.1** (`application/feed+json; charset=utf-8`) of the latest records for `schemaId` (`?limit=50&since=<ISO>`). Returns `404` JSON if schema does not exist. |
+| `GET /api/v1/feeds/:schemaId.rss` | Read-only **RSS 2.0 XML** (`application/rss+xml; charset=utf-8`, XML-escaped) of the latest records for `schemaId` (`?limit=50&since=<ISO>`). Returns `404` JSON if schema does not exist. |
+
+### Read-Only RSS 2.0 & JSON Feed 1.1 Examples
+
+```bash
+# JSON Feed 1.1 (latest 20 records updated after an ISO watermark)
+curl -H "Authorization: Bearer $STREAM_API_TOKEN" \
+  "http://127.0.0.1:8900/api/v1/feeds/vulbox.json?limit=20&since=2026-01-01T00:00:00Z"
+
+# RSS 2.0 XML (any standard feed reader; remote readers can pass ?token=$STREAM_API_TOKEN)
+curl "http://127.0.0.1:8900/api/v1/feeds/vulbox.rss?limit=50"
+```
+
+### HMAC-SHA256 Webhook Signature Verification
+
+Every outbound delivery from `/api/v1/subscriptions` sends four headers:
+
+- `X-Stream-Delivery-Id`: unique delivery idempotency key
+- `X-Stream-Event`: event type (`records.changed`, `beliefs.updated`, `blindspot.detected`, `signals.batch`)
+- `X-Stream-Timestamp`: Unix epoch seconds (integer string)
+- `X-Stream-Signature`: `sha256=<hex(HMAC-SHA256(signingSecret, "${timestamp}.${rawBody}"))>`
+
+Verify with a constant-time comparison and a replay window (default 300 seconds):
+
+```ts
+import { createHmac, timingSafeEqual } from 'node:crypto'
+
+export function verifyStreamWebhook(
+  rawBody: string,
+  headers: Record<string, string | undefined>,
+  signingSecret: string,
+  maxAgeSec = 300,
+): boolean {
+  const ts = headers['x-stream-timestamp'] ?? headers['X-Stream-Timestamp'] ?? ''
+  const sig = headers['x-stream-signature'] ?? headers['X-Stream-Signature'] ?? ''
+  if (!/^\d+$/.test(ts) || !sig.startsWith('sha256=')) return false
+  if (Math.abs(Math.floor(Date.now() / 1000) - Number(ts)) > maxAgeSec) return false
+
+  const expected = createHmac('sha256', signingSecret).update(`${ts}.${rawBody}`).digest('hex')
+  const provided = sig.slice('sha256='.length).toLowerCase()
+  if (expected.length !== provided.length) return false
+  return timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(provided, 'hex'))
+}
+```
+
 ## Principles & Rules
 
 1. **Eliminate Redundant Endpoints**:
@@ -137,7 +237,7 @@ only Origin can identify it.
 - If the peer address cannot be obtained -> treat it as external (fail closed). "Cannot read the source address" must never become "then treat it as local".
 - Failing this -> **401**, and the frontend shows one input prompt accordingly (`AccessTokenPrompt`).
 
-**Where the token comes from**: `api_token` in `config.yaml` (explicit configuration wins); otherwise it is automatically generated on first startup into `data/api-token`
+**Where the token comes from**: `STREAM_API_TOKEN` environment variable (highest precedence) > `api_token` in `config.yaml` > automatically generated on first startup into `<dataDir>/api-token`
 (0600, same tier as `data/ext-relay-token`). **There must be a lock by default**, not none by default.
 The retrieval point is `GET /api/access-token`, and it **only answers local callers** (non-loopback gets 403 directly, even if the caller already has a token) —
 so other devices cannot let themselves in by "opening the settings page once". It also returns `urls` (each local network interface's `http://<ip>:<port>/?token=...`),

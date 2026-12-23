@@ -112,7 +112,17 @@ import { fetchUrl, makeResolveByLink, scrubUrlQuery, type FetchUrlDeps } from '.
 import { toClientItem, sortKeyOf, encodeCursor, decodeCursor, isAfterCursor } from './client-item.ts'
 import { attachStoryGroups } from '../story-fold/project.ts'
 import type { StoryFoldStore } from '../story-fold/store.ts'
-import { authorizeAccess, peerAddress, isLoopbackAddress, isTrustedHost, isTrustedOrigin, hostHeaderPort, lanUrls } from './access-guard.ts'
+import {
+  authorizeAccess,
+  peerAddress,
+  isLoopbackAddress,
+  isTrustedHost,
+  isTrustedOrigin,
+  hostHeaderPort,
+  lanUrls,
+  UNAUTHORIZED_REMOTE_MESSAGE,
+} from './access-guard.ts'
+import { buildLlmsTxt, buildMiddlewareOpenApiSpec, requestBaseUrl } from './openapi.ts'
 import { tokenEqual } from './secrets.ts'
 import { TOKEN_EXEMPT_ROUTES } from './device-routes.ts'
 import { mountExtPublicRoutes } from './ext-public-routes.ts'
@@ -1172,7 +1182,20 @@ export function createHttpApp(deps: HttpDeps): Hono {
 
   // Headless root: the Web timeline UI / SPA assets are retired. Report a machine-readable
   // status payload instead of HTML; all data and MCP surfaces live under /api/*.
-  app.get('/', (c) => c.json({ ok: true, service: 'stream', mode: 'headless', health: '/api/health' }))
+  app.get('/', (c) => c.json({
+    ok: true,
+    service: 'stream',
+    mode: 'headless',
+    health: '/api/health',
+    openapi: '/api/v1/openapi.json',
+    llms: '/llms.txt',
+  }))
+
+  // Public agent discovery directory (exempt from auth, zero secrets leaked).
+  app.get('/llms.txt', (c) => {
+    const body = buildLlmsTxt({ baseUrl: requestBaseUrl(c) })
+    return c.body(body, 200, { 'Content-Type': 'text/markdown; charset=utf-8' })
+  })
 
   // 未捕获错误必须有主人:不注册 onError 时走 Hono 默认打印——裸栈、没有方法/路径/时间,
   // 下次再出现照样查不到腿上(2026-08-24 一次 UND_ERR_BODY_TIMEOUT 只留下一段 undici 内部栈,
@@ -1332,6 +1355,12 @@ export function createHttpApp(deps: HttpDeps): Hono {
   app.use('/api/*', apiCors)
   app.use('/v1/*', apiCors)
 
+  // Public OpenAPI 3.1 discovery spec: registered after CORS and ahead of the access guard
+  // (same exemption contract as /api/health — pure read-only schema, zero secrets leaked).
+  app.get('/api/v1/openapi.json', (c) => {
+    return c.json(buildMiddlewareOpenApiSpec({ baseUrl: requestBaseUrl(c) }))
+  })
+
   // 这里曾经有一个 credential broker（`GET /api/credential`）：容器带着自己那份
   // `STREAM_CREDENTIAL_TOKEN` 反过来向宿主要某个域的 Cookie。**它已经撤掉，别再加回来。**
   //
@@ -1386,9 +1415,8 @@ export function createHttpApp(deps: HttpDeps): Hono {
         token: guardToken,
       })
       if (verdict === 'denied') {
-        // 说人话 + 说清怎么办：外来访问要 token，而 token 只有在那台机器上才看得到。
         return c.json(
-          errorBody('unauthorized', '来自本机以外的请求需要出示访问令牌（在 Stream 的设置页获取）'),
+          errorBody('unauthorized', UNAUTHORIZED_REMOTE_MESSAGE),
           401
         )
       }

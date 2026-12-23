@@ -34,11 +34,35 @@ export function loadOrCreateExtToken(dir: string): string {
  * **不复用 ext-relay 那个 secret**：这一个是要给用户看的（他得抄到手机上），另一个是
  * "驱动你整个浏览器"的钥匙、设计上全程不可见。共用一份等于把后者印在屏幕上。
  *
- * 用户显式配了 `config.api_token` 时以配置为准（自托管/反代场景要能自己定），
- * 没配就用这个自动生成的——**默认必须有一把锁**，而不是默认没有。
+ * 优先级：`STREAM_API_TOKEN` 环境变量 > `config.api_token` > 自动生成并持久化到 `<dataDir>/api-token`。
+ * 没配时仍必须有一把自动生成的锁——**默认必须有一把锁**，而不是默认没有。
  */
 export function loadOrCreateApiToken(dir: string): string {
   return loadOrCreateSecret(dir, 'api-token')
+}
+
+export interface ResolveApiTokenOptions {
+  /** Token supplied by the `STREAM_API_TOKEN` environment variable (highest precedence). */
+  envToken?: string
+  /** Token configured in `config.yaml` (`api_token`). */
+  configToken?: string
+}
+
+/**
+ * Resolve the server API bearer token with strict precedence:
+ *   1. `STREAM_API_TOKEN` environment value (`opts.envToken`)
+ *   2. `config.api_token` (`opts.configToken`)
+ *   3. Persisted auto-generated `<dir>/api-token` (`loadOrCreateApiToken(dir)`)
+ *
+ * Note: does not read `process.env` directly so library callers (`src/engine/index.ts`)
+ * stay free of ambient environment reads (`no-process-env.guard.test.ts`).
+ */
+export function resolveApiToken(dir: string, opts: ResolveApiTokenOptions = {}): string {
+  const envToken = opts.envToken?.trim()
+  if (envToken) return envToken
+  const configToken = opts.configToken?.trim()
+  if (configToken) return configToken
+  return loadOrCreateApiToken(dir)
 }
 
 // tokenEqual 搬去了 shared/browser-relay/token.ts（中继握手专属，且要能被独立进程 import）。

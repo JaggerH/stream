@@ -283,7 +283,7 @@ export function readConfig(path: string, env: ConfigEnv = {}): AppConfig {
     // 路径从检出常量派生，别在这儿再写一遍那个机器本地路径。
     rsshub_catalog:
       cfg.rsshub_catalog ?? (env.RSSHUB_PKG ? env.RSSHUB_PKG.replace(/\/lib\/pkg\.ts$/, '/assets/build/routes.json') : ''),
-    api_token: cfg.api_token,
+    api_token: env.STREAM_API_TOKEN?.trim() || cfg.api_token?.trim() || undefined,
     ad_filter: cfg.ad_filter,
     audio_archive_db: cfg.audio_archive_db ?? join(dirname(itemDb), 'audio-archive.db'),
     // 缺省落在 Stream 根目录下（和 vault / 各库同一个家）；只有用户自己设了才去别处——要放 NAS 就在

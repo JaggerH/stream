@@ -13,7 +13,7 @@ import { bootstrap, deploymentFromEnv, readConfig, resolveDataDir, type BootOpti
 import { createKernel, quiesceKernel } from '../kernel/context.ts'
 import type { AppConfig } from '../types.ts'
 import { lockDataDir } from './data-dir-lock.ts'
-import { loadOrCreateApiToken, loadOrCreateExtToken } from '../http/secrets.ts'
+import { loadOrCreateExtToken, resolveApiToken } from '../http/secrets.ts'
 import { createRuntime, type StreamRuntime } from './runtime.ts'
 import { openDevices, wireDeviceChanges, type StreamDevices } from './devices.ts'
 import { createCapabilities, loadOptional, provideBrowserCookies, type StreamCapabilities } from './capabilities.ts'
@@ -228,7 +228,10 @@ export async function createStream(opts: CreateStreamOptions): Promise<Stream> {
   const release = lockDataDir(stateDir)
   const secrets: StreamSecrets = {
     extToken: loadOrCreateExtToken(stateDir),
-    apiToken: config.api_token || loadOrCreateApiToken(stateDir),
+    apiToken: resolveApiToken(stateDir, {
+      envToken: config.deployment?.env?.STREAM_API_TOKEN,
+      configToken: config.api_token,
+    }),
   }
   const ownsRuntime = !opts.runtime
   const runtime = opts.runtime ?? createRuntime()

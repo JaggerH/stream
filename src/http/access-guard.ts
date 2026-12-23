@@ -189,6 +189,12 @@ export function lanUrls(port: string, token: string): string[] {
 export type AccessVerdict = 'local' | 'token' | 'denied'
 
 /**
+ * Canonical 401 guidance returned when a non-loopback caller omits or fails bearer auth.
+ */
+export const UNAUTHORIZED_REMOTE_MESSAGE =
+  'Unauthorized: remote requests require Authorization: Bearer <token> (set STREAM_API_TOKEN or read <dataDir>/api-token).'
+
+/**
  * 判 verdict（三态而不是布尔：调用方要能把"本机放行"和"凭 token 放行"分开记日志/分开限流，
  * 而 `denied` 的响应还要告诉前端"去要 token"）。
  *

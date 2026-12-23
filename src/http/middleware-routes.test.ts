@@ -1140,4 +1140,115 @@ describe('/api/v1 middleware CaaS routes', () => {
       }
     })
   })
+
+  describe('M4-B POST /api/v1/sources/import apply persistence & imported sources CRUD', () => {
+    it('stays dry-run by default and persists idempotently when apply: true', async () => {
+      // Dry-run (default): nothing persisted in imported_sources
+      const dryRes = await app.request('/api/v1/sources/import', jsonRequest({
+        format: 'horizon',
+        content: HORIZON_CONFIG,
+      }))
+      expect(dryRes.status).toBe(200)
+      const dryBody = await dryRes.json() as { ok: boolean; data: { applied?: boolean; sources: unknown[] } }
+      expect(dryBody.ok).toBe(true)
+      expect(dryBody.data.applied).toBeUndefined()
+      expect(knowledge.importedSources.list()).toHaveLength(0)
+
+      // Apply first time → inserts all parsed sources
+      const apply1 = await app.request('/api/v1/sources/import', jsonRequest({
+        format: 'horizon',
+        content: HORIZON_CONFIG,
+        apply: true,
+      }))
+      expect(apply1.status).toBe(200)
+      const apply1Body = await apply1.json() as {
+        ok: boolean
+        data: { applied: boolean; persistedCount: number; updatedCount: number; sources: Array<{ sourceId: string }> }
+      }
+      expect(apply1Body.ok).toBe(true)
+      expect(apply1Body.data.applied).toBe(true)
+      expect(apply1Body.data.persistedCount).toBe(apply1Body.data.sources.length)
+      expect(apply1Body.data.updatedCount).toBe(0)
+
+      // Apply second time → idempotent update, zero new inserts
+      const apply2 = await app.request('/api/v1/sources/import', jsonRequest({
+        format: 'horizon',
+        content: HORIZON_CONFIG,
+        apply: true,
+      }))
+      expect(apply2.status).toBe(200)
+      const apply2Body = await apply2.json() as {
+        ok: boolean
+        data: { applied: boolean; persistedCount: number; updatedCount: number; sources: Array<{ sourceId: string }> }
+      }
+      expect(apply2Body.data.applied).toBe(true)
+      expect(apply2Body.data.persistedCount).toBe(0)
+      expect(apply2Body.data.updatedCount).toBe(apply1Body.data.sources.length)
+
+      // Also apply an OPML source to test filtering across formats
+      const opmlApply = await app.request('/api/v1/sources/import', jsonRequest({
+        format: 'opml',
+        content: OPML,
+        apply: true,
+      }))
+      expect(opmlApply.status).toBe(200)
+
+      // GET /api/v1/sources/imported with filters
+      const allRes = await app.request('/api/v1/sources/imported')
+      expect(allRes.status).toBe(200)
+      const allBody = await allRes.json() as { ok: boolean; data: Array<{ sourceId: string; format: string; kind: string; enabled: boolean }> }
+      expect(allBody.data).toHaveLength(apply1Body.data.sources.length + 1)
+
+      const opmlOnly = await app.request('/api/v1/sources/imported?format=opml&kind=rss&enabled=true')
+      expect(opmlOnly.status).toBe(200)
+      const opmlOnlyBody = await opmlOnly.json() as { data: Array<{ sourceId: string; format: string }> }
+      expect(opmlOnlyBody.data).toHaveLength(1)
+      expect(opmlOnlyBody.data[0].format).toBe('opml')
+
+      const targetId = opmlOnlyBody.data[0].sourceId
+      const delRes = await app.request(`/api/v1/sources/imported/${encodeURIComponent(targetId)}`, { method: 'DELETE' })
+      expect(delRes.status).toBe(200)
+      expect(await delRes.json()).toEqual({ ok: true, data: { sourceId: targetId, deleted: true } })
+
+      // Second delete returns 404
+      const delAgain = await app.request(`/api/v1/sources/imported/${encodeURIComponent(targetId)}`, { method: 'DELETE' })
+      expect(delAgain.status).toBe(404)
+
+      // Invalid filter values return 400
+      expect((await app.request('/api/v1/sources/imported?format=invalid')).status).toBe(400)
+      expect((await app.request('/api/v1/sources/imported?kind=invalid')).status).toBe(400)
+      expect((await app.request('/api/v1/sources/imported?enabled=maybe')).status).toBe(400)
+    })
+  })
+
+  describe('M4-B outbound feeds mounted in mountMiddlewareRoutes', () => {
+    it('serves JSON Feed 1.1 and RSS 2.0 XML for registered schemas', async () => {
+      await app.request('/api/v1/schemas', jsonRequest({
+        schemaId: 'vulbox',
+        name: 'Vulbox Programs',
+        primaryKey: 'project_id',
+        updatePolicy: 'upsert',
+        jsonSchema: VULBOX_SCHEMA,
+      }))
+      await app.request('/api/v1/schemas/vulbox/records', jsonRequest({
+        records: [{ project_id: 'v1', name: 'ACME <Core>', min_bounty: 1000, status: 'open' }],
+      }))
+
+      const jsonFeedRes = await app.request('/api/v1/feeds/vulbox.json')
+      expect(jsonFeedRes.status).toBe(200)
+      expect(jsonFeedRes.headers.get('content-type')).toBe('application/feed+json; charset=utf-8')
+      const jsonFeed = await jsonFeedRes.json() as { version: string; items: Array<{ title: string }> }
+      expect(jsonFeed.version).toBe('https://jsonfeed.org/version/1.1')
+      expect(jsonFeed.items[0].title).toBe('ACME <Core>')
+
+      const rssFeedRes = await app.request('/api/v1/feeds/vulbox.rss')
+      expect(rssFeedRes.status).toBe(200)
+      expect(rssFeedRes.headers.get('content-type')).toBe('application/rss+xml; charset=utf-8')
+      const rssXml = await rssFeedRes.text()
+      expect(rssXml).toContain('<title>ACME &lt;Core&gt;</title>')
+
+      expect((await app.request('/api/v1/feeds/missing.json')).status).toBe(404)
+      expect((await app.request('/api/v1/feeds/missing.rss')).status).toBe(404)
+    })
+  })
 })

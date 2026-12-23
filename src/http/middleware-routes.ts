@@ -33,10 +33,13 @@ import {
 } from '../webhooks/index.ts'
 import {
   importSources,
+  importedSourceKindSchema,
   parseChangeDetectionWebhook,
   type CredibilityTier,
   type ImportFormat,
+  type ImportedSourceKind,
 } from '../middleware/index.ts'
+import { mountFeedRoutes } from './feeds.ts'
 import {
   SchemaValidationError,
   type BeliefInsertInput,
@@ -60,6 +63,7 @@ class RouteInputError extends Error {}
 const TIERS = new Set(['ephemeral', 'tactical', 'structural'])
 const LIFECYCLES = new Set(['active', 'stale', 'archived', 'superseded', 'retracted'])
 const IMPORT_FORMATS = new Set(['horizon', 'opml', 'substack', 'osint'])
+const IMPORTED_SOURCE_KINDS = new Set<string>(importedSourceKindSchema.options)
 
 function isPlainObject(value: unknown): value is JsonObject {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -605,6 +609,8 @@ export function mountMiddlewareRoutes(app: Hono, deps: MiddlewareRoutesDeps): vo
       substackOptions = rawSubstackOptions
     }
 
+    const apply = optionalBoolean(body, ['apply'], 'apply') ?? false
+
     let result
     try {
       result = importSources({
@@ -618,7 +624,58 @@ export function mountMiddlewareRoutes(app: Hono, deps: MiddlewareRoutesDeps): vo
     } catch (error) {
       return fail(c, 400, errorMessage(error))
     }
+
+    if (apply) {
+      const persisted = knowledge.importedSources.upsertBatch(format, result.sources)
+      return c.json({
+        ok: true,
+        data: {
+          ...result,
+          applied: true,
+          persistedCount: persisted.persistedCount,
+          updatedCount: persisted.updatedCount,
+        },
+      })
+    }
     return c.json({ ok: true, data: result })
+  }))
+
+  app.get('/api/v1/sources/imported', handle((c) => {
+    const query = c.req.query()
+    const formatRaw = query.format?.trim()
+    let format: ImportFormat | undefined
+    if (formatRaw) {
+      if (!IMPORT_FORMATS.has(formatRaw)) {
+        return fail(c, 400, 'format must be one of horizon, opml, substack, osint')
+      }
+      format = formatRaw as ImportFormat
+    }
+
+    const kindRaw = query.kind?.trim()
+    let kind: ImportedSourceKind | undefined
+    if (kindRaw) {
+      if (!IMPORTED_SOURCE_KINDS.has(kindRaw)) {
+        return fail(c, 400, `kind must be one of ${[...IMPORTED_SOURCE_KINDS].join(', ')}`)
+      }
+      kind = kindRaw as ImportedSourceKind
+    }
+
+    const enabled = parseBooleanParam(query.enabled, 'enabled')
+    const items = knowledge.importedSources.list({
+      ...(format !== undefined ? { format } : {}),
+      ...(kind !== undefined ? { kind } : {}),
+      ...(enabled !== undefined ? { enabled } : {}),
+    })
+    return c.json({ ok: true, data: items })
+  }))
+
+  app.delete('/api/v1/sources/imported/:sourceId', handle((c) => {
+    const sourceId = c.req.param('sourceId') ?? ''
+    const deleted = knowledge.importedSources.delete(sourceId)
+    if (!deleted) {
+      return fail(c, 404, `Imported source not found: ${sourceId}`)
+    }
+    return c.json({ ok: true, data: { sourceId, deleted: true } })
   }))
 
   // ── changedetection.io webhook ingestion ─────────────────────────────────────────
@@ -1369,4 +1426,7 @@ export function mountMiddlewareRoutes(app: Hono, deps: MiddlewareRoutesDeps): vo
       },
     })
   }))
+
+  // ── M4-B read-only RSS 2.0 & JSON Feed 1.1 outbound feeds ────────────────────────
+  mountFeedRoutes(app, { knowledge })
 }
