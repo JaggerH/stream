@@ -481,6 +481,58 @@ describe('Stream M4-A clean Middleware MCP (/api/mcp/v1 + ?profile=middleware)',
     expect(mdText).not.toContain(first.belief.id)
     expect(mdText).not.toContain('org:acme')
     expect(mdText.startsWith('{')).toBe(false)
+
+    // Historical-intent query routes automatically to superseded timeline with zero ID leakage
+    const histView = await v1Client.callTool({
+      name: 'stream_query_graph',
+      arguments: {
+        namespace: 'markets',
+        query: 'What was the previous price of Acme Pro before the change?',
+      },
+    })
+    expect(histView.isError).not.toBe(true)
+    const histData = jsonOf(histView) as {
+      count: number
+      history_routing_applied: boolean
+      matched_triggers: string[]
+      beliefs: Array<{ id: string; lifecycle: string }>
+      markdown: string
+    }
+    expect(histData.count).toBe(2)
+    expect(histData.history_routing_applied).toBe(true)
+    expect(histData.matched_triggers).toContain('previous')
+    expect(histData.markdown).toContain('Acme Pro costs $29/mo')
+    expect(histData.markdown).toContain('Acme Pro costs $39/mo')
+    expect(histData.markdown).toContain('superseded')
+    expect(histData.markdown).not.toContain(first.belief.id)
+    expect(histData.markdown).not.toContain(supData.next.id)
+
+    // Explicit include_history: false suppresses auto-routing
+    const suppressedView = await v1Client.callTool({
+      name: 'stream_query_graph',
+      arguments: {
+        namespace: 'markets',
+        query: 'What was the previous price of Acme Pro?',
+        include_history: false,
+      },
+    })
+    expect(jsonOf(suppressedView)).toMatchObject({
+      count: 1,
+      history_routing_applied: false,
+    })
+
+    // Explicit include_history: true without query includes history
+    const explicitHistView = await v1Client.callTool({
+      name: 'stream_query_graph',
+      arguments: {
+        namespace: 'markets',
+        include_history: true,
+      },
+    })
+    expect(jsonOf(explicitHistView)).toMatchObject({
+      count: 2,
+      history_routing_applied: true,
+    })
   })
 
   it('end-to-end L5 feedback & source health: stream_record_feedback -> stream_source_health', async () => {

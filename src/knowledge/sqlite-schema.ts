@@ -25,6 +25,8 @@ CREATE TABLE IF NOT EXISTS knowledge_beliefs (
   lifecycle TEXT NOT NULL CHECK (lifecycle IN ('active','stale','archived','superseded','retracted')),
   valid_from TEXT NOT NULL,
   valid_to TEXT,
+  session_date TEXT,
+  event_date TEXT,
   recorded_at TEXT NOT NULL,
   last_verified_at TEXT NOT NULL,
   superseded_by TEXT,
@@ -97,9 +99,22 @@ CREATE INDEX IF NOT EXISTS idx_imported_sources_format_kind_enabled
   ON imported_sources(format, kind, enabled);
 `
 
-/** Create all L3 tables/indexes if they do not exist. Idempotent. */
+/** Create all L3 tables/indexes if they do not exist, and run safe idempotent migrations. */
 export function bootstrapKnowledgeSchema(db: Database.Database): void {
   db.exec(KNOWLEDGE_SCHEMA_SQL)
+
+  // Safe idempotent migration for SQLite DBs created before P0-2 (session_date / event_date).
+  const beliefCols = new Set(
+    (db.prepare('PRAGMA table_info(knowledge_beliefs)').all() as Array<{ name: string }>).map(
+      (col) => col.name,
+    ),
+  )
+  if (!beliefCols.has('session_date')) {
+    db.exec('ALTER TABLE knowledge_beliefs ADD COLUMN session_date TEXT')
+  }
+  if (!beliefCols.has('event_date')) {
+    db.exec('ALTER TABLE knowledge_beliefs ADD COLUMN event_date TEXT')
+  }
 }
 
 /** Backwards-friendly aliases for callers that prefer ensure/init naming. */

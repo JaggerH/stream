@@ -184,6 +184,8 @@ function formatBelief(b: Belief) {
     lifecycle: b.lifecycle,
     valid_from: b.validFrom,
     valid_to: b.validTo,
+    session_date: b.sessionDate,
+    event_date: b.eventDate,
     recorded_at: b.recordedAt,
     last_verified_at: b.lastVerifiedAt,
     superseded_by: b.supersededBy,
@@ -445,12 +447,21 @@ export function buildMiddlewareToolSpecs(deps: MiddlewareMcpDeps): MiddlewareToo
       name: 'stream_query_graph',
       annotations: RO_V1,
       description:
-        'Query the Graphiti-style bi-temporal belief graph. Supports namespace, entity_id, entity_query, camp_tag, event-time travel (`as_of_valid_at`), ingestion-time travel (`as_of_recorded_at`), activation threshold (`min_activation`), and `format:"json" | "markdown"` (clean ID-free prompt context).',
+        'Query the Graphiti-style bi-temporal belief graph. Supports namespace, entity_id, entity_query, camp_tag, natural-language `query` (auto-routes historical/comparison questions to include superseded timelines), `include_history`, event-time travel (`as_of_valid_at`), ingestion-time travel (`as_of_recorded_at`), activation threshold (`min_activation`), and `format:"json" | "markdown"` (clean ID-free prompt context).',
       schema: {
         namespace: z.string().min(1).optional().describe('Belief namespace filter'),
         entity_id: z.string().min(1).optional().describe('Exact entity ID filter'),
         entity_query: z.string().min(1).optional().describe('Case-insensitive substring match against entity_name'),
         camp_tag: z.string().min(1).optional().describe('Editorial / camp tag filter'),
+        query: z
+          .string()
+          .min(1)
+          .optional()
+          .describe('Optional natural-language question for automatic historical-intent routing'),
+        include_history: z
+          .boolean()
+          .optional()
+          .describe('Explicitly include (true) or suppress (false) historical/superseded timeline routing'),
         as_of_valid_at: z
           .string()
           .min(1)
@@ -478,6 +489,8 @@ export function buildMiddlewareToolSpecs(deps: MiddlewareMcpDeps): MiddlewareToo
         if (args.entity_id !== undefined) opts.entityId = args.entity_id as string
         if (args.entity_query !== undefined) opts.entityQuery = args.entity_query as string
         if (args.camp_tag !== undefined) opts.campTag = args.camp_tag as string
+        if (args.query !== undefined) opts.query = args.query as string
+        if (args.include_history !== undefined) opts.includeHistory = args.include_history as boolean
         if (args.as_of_valid_at !== undefined) {
           opts.asOfValidAt = assertIsoTimestamp(args.as_of_valid_at as string, 'as_of_valid_at')
         }
@@ -490,13 +503,17 @@ export function buildMiddlewareToolSpecs(deps: MiddlewareMcpDeps): MiddlewareToo
         if (args.min_activation !== undefined) opts.minActivation = args.min_activation as number
         if (args.limit !== undefined) opts.limit = args.limit as number
 
-        const beliefs = knowledge.beliefs.queryGraph(opts)
-        const markdown = knowledge.beliefs.renderForInjection(beliefs)
+        const { beliefs, metadata } = knowledge.beliefs.queryGraphWithMetadata(opts)
+        const markdown = knowledge.beliefs.renderForInjection(beliefs, {
+          historyMode: metadata.historyRoutingApplied,
+        })
         if (args.format === 'markdown') {
           return textResult(markdown)
         }
         return jsonResult({
           count: beliefs.length,
+          history_routing_applied: metadata.historyRoutingApplied,
+          matched_triggers: metadata.matchedTriggers,
           beliefs: beliefs.map(formatBelief),
           markdown,
         })
@@ -771,6 +788,18 @@ export function buildMiddlewareToolSpecs(deps: MiddlewareMcpDeps): MiddlewareToo
         confidence: z.number().min(0).max(1).optional().describe('Belief confidence in [0, 1]'),
         valid_from: z.string().min(1).optional().describe('Event-time start ISO-8601 timestamp'),
         valid_to: z.string().min(1).nullable().optional().describe('Event-time end ISO-8601 timestamp'),
+        session_date: z
+          .string()
+          .min(1)
+          .nullable()
+          .optional()
+          .describe('Session/discussion ISO-8601 date when the belief was noted'),
+        event_date: z
+          .string()
+          .min(1)
+          .nullable()
+          .optional()
+          .describe('Actual event ISO-8601 date when the event occurred (distinct from session_date)'),
         recorded_at: z.string().min(1).optional().describe('Ingestion-time ISO-8601 timestamp'),
         valid_at: z
           .string()
@@ -814,6 +843,18 @@ export function buildMiddlewareToolSpecs(deps: MiddlewareMcpDeps): MiddlewareToo
           if (args.valid_to !== undefined) {
             fields.validTo =
               args.valid_to === null ? null : assertIsoTimestamp(args.valid_to as string, 'valid_to')
+          }
+          if (args.session_date !== undefined) {
+            fields.sessionDate =
+              args.session_date === null
+                ? null
+                : assertIsoTimestamp(args.session_date as string, 'session_date')
+          }
+          if (args.event_date !== undefined) {
+            fields.eventDate =
+              args.event_date === null
+                ? null
+                : assertIsoTimestamp(args.event_date as string, 'event_date')
           }
           if (args.recorded_at !== undefined) {
             fields.recordedAt = assertIsoTimestamp(args.recorded_at as string, 'recorded_at')

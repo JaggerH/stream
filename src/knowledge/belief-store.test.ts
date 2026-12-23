@@ -455,4 +455,174 @@ describe('BeliefGraphStore', () => {
     expect(rendered).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i)
     expect(store.renderForInjection([])).toBe('')
   })
+
+  it('auto-routes historical queries to include superseded timelines while keeping current-state queries 100% superseded-free', () => {
+    const oldBelief = store.insert({
+      id: '11111111-1111-4111-8111-111111111111',
+      namespace: 'user:1',
+      entityId: 'user:self',
+      entityName: 'User',
+      relation: 'united_status',
+      claimText: 'United Airlines status is Premier Silver',
+      tier: 'structural',
+      validFrom: '2023-04-10T00:00:00.000Z',
+      sessionDate: '2023-04-10',
+      recordedAt: '2023-04-10T00:00:00.000Z',
+      lastVerifiedAt: '2023-04-10T00:00:00.000Z',
+    })
+    const { next: newBelief } = store.applySupersede({
+      oldId: oldBelief.id,
+      validAt: '2023-05-30T00:00:00.000Z',
+      next: {
+        id: '22222222-2222-4222-8222-222222222222',
+        claimText: 'United Airlines status is Premier Gold',
+        validFrom: '2023-05-30T00:00:00.000Z',
+        sessionDate: '2023-05-30',
+        recordedAt: '2023-05-30T00:00:00.000Z',
+        lastVerifiedAt: '2023-05-30T00:00:00.000Z',
+      },
+    })
+
+    // Current-state query: excludes superseded 100%, historyRoutingApplied = false.
+    const current = store.queryGraphWithMetadata({
+      namespace: 'user:1',
+      query: 'What is my current United Airlines status?',
+      nowIso: '2023-06-15T00:00:00.000Z',
+    })
+    expect(current.metadata.historyRoutingApplied).toBe(false)
+    expect(current.metadata.includeSuperseded).toBe(false)
+    expect(current.beliefs.map((b) => b.id)).toEqual([newBelief.id])
+    expect(current.beliefs.historyRoutingApplied).toBe(false)
+
+    // Historical query (EN): auto-enables includeSuperseded + timeline rendering.
+    const histEn = store.queryGraphWithMetadata({
+      namespace: 'user:1',
+      query: 'What was my previous frequent flyer status on United Airlines before I got the current status?',
+      nowIso: '2023-06-15T00:00:00.000Z',
+    })
+    expect(histEn.metadata.historyRoutingApplied).toBe(true)
+    expect(histEn.metadata.includeSuperseded).toBe(true)
+    expect(histEn.metadata.matchedTriggers).toContain('previous')
+    expect(histEn.beliefs.map((b) => b.id).sort()).toEqual([oldBelief.id, newBelief.id])
+
+    const timeline = store.renderForInjection(histEn.beliefs)
+    expect(timeline).toContain('United Airlines status is Premier Silver')
+    expect(timeline).toContain('United Airlines status is Premier Gold')
+    expect(timeline).toContain('valid: 2023-04-10 → 2023-05-30')
+    expect(timeline).toContain('superseded')
+    expect(timeline).toContain('valid: 2023-05-30 → active')
+    // Zero internal ID / UUID leakage in timeline output.
+    expect(timeline).not.toContain(oldBelief.id)
+    expect(timeline).not.toContain(newBelief.id)
+    expect(timeline).not.toContain('user:self')
+    expect(timeline).not.toMatch(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i)
+
+    // Explicit includeHistory: false suppresses historical routing even with a historical query.
+    const suppressed = store.queryGraphWithMetadata({
+      namespace: 'user:1',
+      query: 'What was my previous frequent flyer status?',
+      includeHistory: false,
+      nowIso: '2023-06-15T00:00:00.000Z',
+    })
+    expect(suppressed.metadata.historyRoutingApplied).toBe(false)
+    expect(suppressed.beliefs.map((b) => b.id)).toEqual([newBelief.id])
+
+    // Explicit includeHistory: true works without a query.
+    const forced = store.queryGraph({
+      namespace: 'user:1',
+      includeHistory: true,
+      nowIso: '2023-06-15T00:00:00.000Z',
+    })
+    expect(forced.historyRoutingApplied).toBe(true)
+    expect(forced.map((b) => b.id).sort()).toEqual([oldBelief.id, newBelief.id])
+  })
+
+  it('persists and renders distinct sessionDate and eventDate clearly', () => {
+    const belief = store.insert({
+      namespace: 'temporal',
+      entityId: 'user:self',
+      entityName: 'User',
+      relation: 'purchase',
+      claimText: 'Bought an Air Fryer',
+      validFrom: '2023-04-28T00:00:00.000Z',
+      eventDate: '2023-04-28',
+      sessionDate: '2023-05-19',
+      recordedAt: '2023-05-19T10:00:00.000Z',
+      lastVerifiedAt: '2023-05-19T10:00:00.000Z',
+    })
+
+    const fetched = store.get(belief.id)
+    expect(fetched?.eventDate).toBe('2023-04-28')
+    expect(fetched?.sessionDate).toBe('2023-05-19')
+
+    const activeRendered = store.renderForInjection([belief])
+    expect(activeRendered).toContain('event: 2023-04-28, noted: 2023-05-19')
+
+    const historyRendered = store.renderForInjection([belief], { historyMode: true })
+    expect(historyRendered).toContain('event: 2023-04-28, noted: 2023-05-19')
+  })
+
+  it('safely migrates pre-P0-2 SQLite knowledge_beliefs tables lacking session_date and event_date', () => {
+    const legacyDb = new Database(':memory:')
+    try {
+      legacyDb.exec(`
+        CREATE TABLE knowledge_beliefs (
+          id TEXT PRIMARY KEY,
+          namespace TEXT NOT NULL DEFAULT 'default',
+          entity_id TEXT NOT NULL,
+          entity_name TEXT NOT NULL,
+          relation TEXT NOT NULL DEFAULT 'claim',
+          claim_text TEXT NOT NULL,
+          tier TEXT NOT NULL CHECK (tier IN ('ephemeral','tactical','structural')),
+          half_life_days REAL NOT NULL,
+          base_weight REAL NOT NULL DEFAULT 1.0,
+          confidence REAL NOT NULL DEFAULT 0.7,
+          reuse_count INTEGER NOT NULL DEFAULT 0,
+          lifecycle TEXT NOT NULL CHECK (lifecycle IN ('active','stale','archived','superseded','retracted')),
+          valid_from TEXT NOT NULL,
+          valid_to TEXT,
+          recorded_at TEXT NOT NULL,
+          last_verified_at TEXT NOT NULL,
+          superseded_by TEXT,
+          source_signal_ids TEXT NOT NULL DEFAULT '[]',
+          camp_tag TEXT,
+          metadata_json TEXT NOT NULL DEFAULT '{}'
+        );
+        INSERT INTO knowledge_beliefs (
+          id, namespace, entity_id, entity_name, relation, claim_text, tier, half_life_days,
+          base_weight, confidence, reuse_count, lifecycle, valid_from, valid_to, recorded_at,
+          last_verified_at, superseded_by, source_signal_ids, camp_tag, metadata_json
+        ) VALUES (
+          'legacy-1', 'default', 'org:legacy', 'Legacy', 'status', 'Legacy claim',
+          'structural', 365, 1.0, 0.8, 0, 'active',
+          '2025-01-01T00:00:00.000Z', NULL, '2025-01-01T00:00:00.000Z',
+          '2025-01-01T00:00:00.000Z', NULL, '[]', NULL, '{}'
+        );
+      `)
+
+      const migrated = new BeliefGraphStore(legacyDb)
+      const legacyRow = migrated.get('legacy-1')
+      expect(legacyRow).not.toBeNull()
+      expect(legacyRow?.sessionDate).toBeNull()
+      expect(legacyRow?.eventDate).toBeNull()
+
+      const fresh = migrated.insert({
+        entityId: 'org:new',
+        entityName: 'New',
+        claimText: 'New claim with separated dates',
+        sessionDate: '2026-02-01',
+        eventDate: '2026-01-20',
+      })
+      expect(migrated.get(fresh.id)).toMatchObject({
+        sessionDate: '2026-02-01',
+        eventDate: '2026-01-20',
+      })
+
+      // Idempotent re-init does not fail.
+      const reinit = new BeliefGraphStore(legacyDb)
+      expect(reinit.get(fresh.id)?.eventDate).toBe('2026-01-20')
+    } finally {
+      legacyDb.close()
+    }
+  })
 })

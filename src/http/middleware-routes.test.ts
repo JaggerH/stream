@@ -378,6 +378,52 @@ describe('/api/v1 middleware CaaS routes', () => {
       expect(rawMd).not.toContain(superseded.data.next.id)
       expect(rawMd).not.toContain('org:openai')
       expect(rawMd).not.toContain('supersededBy')
+
+      // Historical-intent query automatically includes superseded rows and renders timeline markdown.
+      const histRes = await app.request(
+        '/api/v1/knowledge/graph?namespace=geo&query=' +
+          encodeURIComponent('Who did OpenAI partner with previously?') +
+          '&format=markdown',
+      )
+      expect(histRes.status).toBe(200)
+      const histBody = await histRes.json() as {
+        ok: boolean
+        format: string
+        data: string
+        meta: { historyRoutingApplied: boolean; matchedTriggers: string[] }
+      }
+      expect(histBody.ok).toBe(true)
+      expect(histBody.meta.historyRoutingApplied).toBe(true)
+      expect(histBody.meta.matchedTriggers).toContain('previous')
+      expect(histBody.data).toContain('OpenAI partnered with Lab A')
+      expect(histBody.data).toContain('OpenAI partnered with Lab B')
+      expect(histBody.data).toContain('superseded')
+      expect(histBody.data).not.toContain(first.id)
+      expect(histBody.data).not.toContain(superseded.data.next.id)
+
+      // Explicit includeHistory=false suppresses historical routing.
+      const suppressRes = await app.request(
+        '/api/v1/graph/beliefs?namespace=geo&query=' +
+          encodeURIComponent('Who did OpenAI partner with previously?') +
+          '&includeHistory=false',
+      )
+      expect(suppressRes.status).toBe(200)
+      const suppressBody = await suppressRes.json() as {
+        data: Array<{ id: string }>
+        meta: { historyRoutingApplied: boolean }
+      }
+      expect(suppressBody.meta.historyRoutingApplied).toBe(false)
+      expect(suppressBody.data.map((b) => b.id)).toEqual([superseded.data.next.id])
+
+      // Explicit includeHistory=true without query includes superseded beliefs.
+      const explicitHistRes = await app.request('/api/v1/graph/beliefs?namespace=geo&includeHistory=true')
+      expect(explicitHistRes.status).toBe(200)
+      const explicitHistBody = await explicitHistRes.json() as {
+        data: Array<{ id: string }>
+        meta: { historyRoutingApplied: boolean }
+      }
+      expect(explicitHistBody.meta.historyRoutingApplied).toBe(true)
+      expect(explicitHistBody.data.map((b) => b.id).sort()).toEqual([first.id, superseded.data.next.id].sort())
     })
 
     it('reinforces a belief and runs decay', async () => {
