@@ -10,6 +10,7 @@ import type { Stream } from '../streams/types.ts'
 import { HOST_ENRICH_SOURCES } from '../content/enrich/index.ts'
 import { sanitizeEnrichment } from '../content/sanitize.ts'
 import type { Article } from '../content/types.ts'
+import type { UrlReaderPlugin } from '../content/url-plugin.ts'
 import type { PackageReadSource } from './read-source.ts'
 
 /** `ctx.readArticle` 的答案：正文抽取给得出的那几格（抽取不产 `media`）。`sdk/plugin-sdk` 里有一份
@@ -128,6 +129,8 @@ export interface PackageActivation {
   enrichers?: Record<string, Enricher>
   /** 按域名的一键订阅，键 = 域名。在 `stream.code.connect` 申报，且必须在 `credentials` 里。 */
   connect?: Record<string, ConnectFn>
+  /** URL-reader plugins contributed to the unified anti-rot URL-reader ladder. Declared in `stream.code.urlReaders`. */
+  urlReaders?: Record<string, UrlReaderPlugin>
 }
 
 export type ActivateFn = (ctx: PluginContext) => PackageActivation
@@ -285,6 +288,8 @@ export interface ActivateResult {
   connect: Map<string, ConnectFn>
   /** 包交出来的具名 normalizer（撞名在第一段已经拒过了）。归这次激活——即这个实例——所有。 */
   normalizers: Map<string, Normalizer>
+  /** URL-reader plugins contributed by activated packages. */
+  urlReaders: Map<string, UrlReaderPlugin>
 }
 
 /**
@@ -388,6 +393,7 @@ export function activatePackages(
   const normalizerOwner = new Map<string, string>()
   const enricherOwner = new Map<string, string>()
   const connectOwner = new Map<string, string>()
+  const urlReaderOwner = new Map<string, string>()
   for (const pkg of coded) {
     if (dynamic.has(pkg)) {
       // `code.entry` 是**包自己写的字符串**，不许它指到包目录外面去（`../../…`、绝对路径）。
@@ -466,6 +472,15 @@ export function activatePackages(
       }
       connectOwner.set(domain.toLowerCase(), pkg.id)
     }
+    for (const name of pkg.code!.urlReaders ?? []) {
+      const prev = urlReaderOwner.get(name)
+      if (prev) {
+        throw new Error(
+          `Stream packages "${prev}" and "${pkg.id}" both declare urlReader "${name}" — refusing to activate either`,
+        )
+      }
+      urlReaderOwner.set(name, pkg.id)
+    }
   }
 
   // ── 第二段：执行（到这里，名字全部确认过了）────────────────────────────
@@ -532,6 +547,7 @@ async function runPlans(
   const enrichers = new Map<string, Enricher>()
   const connect = new Map<string, ConnectFn>()
   const normalizers = new Map<string, Normalizer>()
+  const urlReaders = new Map<string, UrlReaderPlugin>()
   for (const plan of plans) {
     const pkg = plan.pkg
     try {
@@ -541,6 +557,7 @@ async function runPlans(
       assertDeclaredMatches(pkg.id, 'normalizers', pkg.code!.normalizers ?? [], Object.keys(produced.normalizers ?? {}))
       assertDeclaredMatches(pkg.id, 'enrichers', pkg.code!.enrichers ?? [], Object.keys(produced.enrichers ?? {}))
       assertDeclaredMatches(pkg.id, 'connect', pkg.code!.connect ?? [], Object.keys(produced.connect ?? {}))
+      assertDeclaredMatches(pkg.id, 'urlReaders', pkg.code!.urlReaders ?? [], Object.keys(produced.urlReaders ?? {}))
       // 动作先整批校验再收——一个不合格就整个包这次不生效，不要收一半。半批比没有更坏：
       // 缺席的那个动作会让引用它的任务行永远报"没有这个动作"，而其余照跑，看起来只是"某条坏了"。
       assertPackageActions(pkg.id, produced.actions ?? {})
@@ -549,6 +566,7 @@ async function runPlans(
       for (const [local, run] of Object.entries(produced.actions ?? {})) actions.push({ pkgId: pkg.id, local, run })
       for (const [name, fn] of Object.entries(produced.enrichers ?? {})) enrichers.set(name, sanitizeEnricher(fn))
       for (const [domain, fn] of Object.entries(produced.connect ?? {})) connect.set(domain.toLowerCase(), fn)
+      for (const [name, reader] of Object.entries(produced.urlReaders ?? {})) urlReaders.set(name, reader)
     } catch (e) {
       if (plan.kind === 'static') throw e
       const error = e as Error
@@ -557,5 +575,5 @@ async function runPlans(
       console.error(`[stream] package "${pkg.id}" failed to activate — 这个包这次不生效：${error.message}`)
     }
   }
-  return { adapters, failures, actions, enrichers, connect, normalizers }
+  return { adapters, failures, actions, enrichers, connect, normalizers, urlReaders }
 }

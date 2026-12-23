@@ -733,6 +733,7 @@ export const agentPlugin = {
       conversions: ctx.conversions.conversions,
       speakerRegistry: ctx.conversions.speakerRegistry,
       readUrl: ctx.conversions.readUrl,
+      urlLadder: ctx.conversions.urlLadder,
       // ctx.netdisk（AList 对齐层）：netdisk_* 四个工具（没配 AList → undefined，工具不注册）
       netdisk: ctx.netdisk.netdisk,
       netdiskRoutes: ctx.netdisk.netdiskRoutes,

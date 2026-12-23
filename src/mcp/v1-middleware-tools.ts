@@ -51,8 +51,11 @@ import {
   type WebhookSubscriptionView,
 } from '../webhooks/index.ts'
 import { ArticleCache } from '../content/extract.ts'
-import { fetchArticleText } from '../content/article-text.ts'
 import { ARTICLE_DECLINE_HINT } from '../content/article/article-fetch-dep.ts'
+import { createDefaultUrlReaderLadder } from '../content/default-url-ladder.ts'
+import type { BrowserFallbackFn, UrlReaderLadder } from '../content/url-ladder.ts'
+import type { UrlReaderPlugin } from '../content/url-plugin.ts'
+import type { UrlPluginHealthRecord } from '../content/url-plugin-health.ts'
 import {
   assertCallerUrlAllowed,
   unwrapCallerUrlBlocked,
@@ -66,6 +69,9 @@ export type ReadUrlFn = (
 export interface MiddlewareMcpDeps {
   knowledge?: KnowledgeMiddlewareStore
   readUrl?: ReadUrlFn
+  urlLadder?: UrlReaderLadder
+  urlPlugins?: UrlReaderPlugin[]
+  browserFallback?: BrowserFallbackFn | UrlReaderPlugin | null
 }
 
 export interface MiddlewareToolResult {
@@ -240,6 +246,27 @@ function formatMetabolism(m: MetabolismReport) {
   }
 }
 
+function formatUrlPluginHealth(p: UrlPluginHealthRecord) {
+  return {
+    plugin_id: p.pluginId,
+    tier: p.tier,
+    state: p.state,
+    consecutive_failures: p.consecutiveFailures,
+    open_count: p.openCount,
+    total_successes: p.totalSuccesses,
+    total_failures: p.totalFailures,
+    first_failure_at: p.firstFailureAt,
+    last_failure_at: p.lastFailureAt,
+    last_success_at: p.lastSuccessAt,
+    cooldown_until: p.cooldownUntil,
+    parked_at: p.parkedAt,
+    park_reason: p.parkReason,
+    last_error: p.lastError,
+    canary_url: p.canaryUrl,
+    updated_at: p.updatedAt,
+  }
+}
+
 function formatSandboxCandidate(c: SandboxCandidate) {
   return {
     candidate_id: c.candidateId,
@@ -334,6 +361,19 @@ export function buildMiddlewareToolSpecs(deps: MiddlewareMcpDeps): MiddlewareToo
     if (!fallbackArticleCache) fallbackArticleCache = new ArticleCache()
     return fallbackArticleCache
   }
+  let defaultLadder: UrlReaderLadder | undefined
+  const getLadder = (): UrlReaderLadder => {
+    if (deps.urlLadder) return deps.urlLadder
+    if (!defaultLadder) {
+      defaultLadder = createDefaultUrlReaderLadder({
+        ...(deps.knowledge ? { healthStore: deps.knowledge.urlPluginHealth } : {}),
+        ...(deps.urlPlugins ? { plugins: deps.urlPlugins } : {}),
+        ...(deps.readUrl ? { readFn: deps.readUrl } : { articleCache: getFallbackCache() }),
+        ...(deps.browserFallback !== undefined ? { browserFallback: deps.browserFallback } : {}),
+      })
+    }
+    return defaultLadder
+  }
 
   return [
     // ── Read-Only Tools (6) ───────────────────────────────────────────────────
@@ -341,8 +381,8 @@ export function buildMiddlewareToolSpecs(deps: MiddlewareMcpDeps): MiddlewareToo
       name: 'stream_read_url',
       annotations: RO_V1,
       description:
-        'Cleanly extract article text from a web page URL using Stream M1 Readability + boilerplate guard. ' +
-        'Returns { url, title, text, chars, truncated, published_at }, or { url, error, hint } directing to any-use when the page is paywalled, login-gated, JS-rendered, or anti-bot protected.',
+        'Cleanly extract article or post text from a URL using Stream\'s tiered anti-rot URL-reader plugin ladder (Tier 0 structured API plugins → Tier 1 local Readability + boilerplate guard → Tier 2 optional browser fallback). ' +
+        'Returns { url, title, text, chars, truncated, published_at, ... }, or { url, error, hint } directing to any-use when the page is paywalled, login-gated, JS-rendered, or anti-bot protected.',
       schema: {
         url: z.string().min(1).describe('HTTP(S) URL of the web page to extract'),
         max_chars: z
@@ -360,12 +400,11 @@ export function buildMiddlewareToolSpecs(deps: MiddlewareMcpDeps): MiddlewareToo
           await withCallerFetchGuard(async () => {
             try {
               await assertCallerUrlAllowed(url)
-              const got: { text?: string; title?: string; published?: string; hint?: string } | null = deps.readUrl
-                ? await deps.readUrl(url)
-                : await fetchArticleText(url, getFallbackCache())
+              const outcome = await getLadder().read(url)
+              const got = outcome.result
               const text = got?.text?.trim() ?? ''
-              if (!text) {
-                const hint = got?.hint ?? ARTICLE_DECLINE_HINT
+              if (!outcome.ok || !text) {
+                const hint = outcome.hint ?? got?.hint ?? ARTICLE_DECLINE_HINT
                 return { url, error: hint, hint }
               }
               const title = typeof got?.title === 'string' && got.title.trim() ? got.title.trim() : null
@@ -378,7 +417,13 @@ export function buildMiddlewareToolSpecs(deps: MiddlewareMcpDeps): MiddlewareToo
                   : text,
                 chars: text.length,
                 truncated,
-                published_at: got?.published ?? null,
+                published_at: got?.publishedAt ?? null,
+                ...(got?.author ? { author: got.author } : {}),
+                ...(got?.canonicalUrl ? { canonical_url: got.canonicalUrl } : {}),
+                ...(got?.metrics ? { metrics: got.metrics } : {}),
+                ...(got?.communityNote ? { community_note: got.communityNote } : {}),
+                ...(got?.hasArticle !== undefined ? { has_article: got.hasArticle } : {}),
+                ...(outcome.pluginId ? { plugin_id: outcome.pluginId, tier: outcome.tier, cached: outcome.cached } : {}),
               }
             } catch (err) {
               const blocked = unwrapCallerUrlBlocked(err)
@@ -558,12 +603,14 @@ export function buildMiddlewareToolSpecs(deps: MiddlewareMcpDeps): MiddlewareToo
         const sandboxCandidates = sandbox
           .listCandidates(sandboxStage ? { stage: sandboxStage } : {})
           .map(formatSandboxCandidate)
+        const urlPlugins = knowledge.urlPluginHealth.listHealth().map(formatUrlPluginHealth)
 
         return jsonResult({
           sources,
           ...(sourceId ? { source: sources[0] ?? null } : {}),
           metabolism,
           sandbox: sandboxCandidates,
+          url_plugins: urlPlugins,
         })
       },
     },

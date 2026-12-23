@@ -258,7 +258,13 @@ export interface McpExtras {
    *
    *  `published`（如有）是页面元数据里的发布日期，已规范成 YYYY-MM-DD（`fetchArticleText`
    *  出）；认不出就不带——下游靠「在不在」分辨认没认出。 */
-  readUrl?: (url: string) => Promise<{ text?: string; published?: string; hint?: string } | null>
+  readUrl?: (url: string) => Promise<{ text?: string; title?: string; published?: string; hint?: string } | null>
+  /** Optional unified URL-reader plugin ladder shared with middleware MCP (`stream_read_url`). */
+  urlLadder?: import('../content/url-ladder.ts').UrlReaderLadder
+  /** Optional explicit Tier-0 URL-reader plugins for middleware MCP (`stream_read_url`). */
+  urlPlugins?: import('../content/url-plugin.ts').UrlReaderPlugin[]
+  /** Optional Tier-2 browser fallback hook for middleware MCP (`stream_read_url`). */
+  browserFallback?: import('../content/url-ladder.ts').BrowserFallbackFn | import('../content/url-plugin.ts').UrlReaderPlugin | null
   /** 采集能力诊断：扩展现在连着吗 / 以前装过吗 / 采集该骑哪个 Chrome。present 时暴露
    *  `harvest_capability`。返回的就是 `POST /api/browser-capability/diagnose` 那个结构
    *  （快判字段 + `chrome` 块），**MCP 侧不另造形状**（spec 2026-07-29 §5）。 */

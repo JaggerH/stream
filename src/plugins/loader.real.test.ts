@@ -34,9 +34,10 @@ describe('shipped plugins load (real packages/ directory)', () => {
   // xunlei / shooter 同批新建：字幕搜刮的两家站从宿主搬进来（Source 清单 + 代码槽位）。
   // omdb 是新建的代码包：影视详情的 OMDb 两个源从 builtin 搬进来（Source 清单 + 代码槽位，第九批 2026-09-26）。
   // feed 是新建的清单包：通用 RSS / Atom 订阅源，只填 Source 清单槽位（没有代码）。
-  it('loads all 23 shipped plugin packages without throwing', () => {
+  // fxtwitter 是新建的纯代码包：Tier-0 只读 URL 读取插件（代码槽位 urlReaders）。
+  it('loads all 24 shipped plugin packages without throwing', () => {
     const plugins = loadPlugins(PACKAGES_DIR)
-    expect(plugins).toHaveLength(23)
+    expect(plugins).toHaveLength(24)
   })
 
   it('has exactly the expected set of plugin ids', () => {
@@ -52,6 +53,7 @@ describe('shipped plugins load (real packages/ directory)', () => {
       'eastmoney',
       'feed',
       'firecrawl',
+      'fxtwitter',
       'groq',
       'hackernews',
       'netease',

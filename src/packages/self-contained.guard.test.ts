@@ -32,8 +32,8 @@ const PACKAGES_DIR = join(REPO, 'packages')
 export const CODE_PACKAGES = [
   'bilibili', 'Douyin_TikTok_Download_API', 'xhs', 'netease', 'pansou', 'eastmoney', 'alist',
   'xueqiu', 'telegram', 'firecrawl', 'hackernews', 'v2ex',
-  // 第八 / 九批从宿主搬出来的厂商客户端包（发 npm，dist 必须自包含）
-  'cloudflare', 'xunlei', 'shooter', 'omdb',
+  // 第八 / 九批从宿主搬出来的厂商客户端包（发 npm，dist 必须自包含）+ URL 读取插件包
+  'cloudflare', 'xunlei', 'shooter', 'omdb', 'fxtwitter',
 ] as const
 
 /** 还在清的包。上面的包已全部自包含，所以是空集；下次有包又红了，先把它加回这里再清（名单不许只增不减）。 */

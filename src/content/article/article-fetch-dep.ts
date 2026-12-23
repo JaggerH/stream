@@ -22,7 +22,13 @@ export interface ArticleFetchInvoker {
 
 export interface ArticleFetchResult {
   text?: string
+  title?: string
+  author?: string
   published?: string
+  canonicalUrl?: string
+  metrics?: Record<string, number | undefined>
+  communityNote?: string
+  hasArticle?: boolean
   hint?: string
   ladder: LadderTrace
 }

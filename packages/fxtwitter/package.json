@@ -1,0 +1,31 @@
+{
+  "name": "@streamapp/fxtwitter",
+  "version": "1.0.0",
+  "type": "module",
+  "author": "stream",
+  "scripts": {
+    "bundle": "node ../../scripts/bundle-code-packages.mjs .",
+    "prepack": "node ../../scripts/assert-npm-artifact.mjs"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "keywords": [
+    "stream-plugin",
+    "url-reader"
+  ],
+  "stream": {
+    "id": "fxtwitter",
+    "name": "FxTwitter",
+    "tagline": "Tier-0 read-only single-post, thread, and X Article URL reader via FxEmbed API",
+    "facility": "fxtwitter",
+    "code": {
+      "entry": "dist/index.js",
+      "urlReaders": [
+        "fxtwitter"
+      ]
+    }
+  },
+  "license": "Apache-2.0"
+}

@@ -99,7 +99,7 @@ export type McpExtrasDeps = Pick<AgentDomain, 'searchAgent' | 'webSearch' | 'int
   // read_url 骑它。**这里能安心用 Pick**：域上 `conversions` / `readUrl` 是**必有**字段
   // （runner 与转成文字都无条件构造），所以漏接一格立刻是 typecheck 错误。Boot 时代它是可选属性，
   // 用 Pick 会让漏接线静默通过 —— 那正是当初把它单列成必填键的理由，现在由域的类型接管。
-  & Pick<ConversionsDomain, 'speakerRegistry' | 'conversions' | 'readUrl'>
+  & Pick<ConversionsDomain, 'speakerRegistry' | 'conversions' | 'readUrl' | 'urlLadder'>
   // Source 目录住内核的 sources 域（`ctx.sources`），不再挂在 Boot 上。`liveRecipes` 是
   // run_action_recipe 的脑——它要的是**原始** recipe（带 meta.action/meta.params_schema），
   // `registry` 给的是投影过的 SourceManifest，没有这两格。
@@ -357,6 +357,7 @@ export function buildMcpExtras(boot: McpExtrasDeps): McpExtras {
     purchaseDecide: boot.purchaseDecide,
     webSearch: boot.webSearch,
     readUrl: boot.readUrl,
+    ...(boot.urlLadder ? { urlLadder: boot.urlLadder } : {}),
     events: boot.events,
     intents: boot.intents,
     // 「这台机器到底能不能采」——纯 MCP 用户没有装机引导页可看，这个 tool 就是他那扇门。

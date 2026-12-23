@@ -50,7 +50,7 @@ export interface StreamDescriptor {
    * adapter / normalizer 名。名单是装载器在**调用 activate 之前**查撞名的唯一依据——先执行
    * 再看返回值，代码就已经跑过了（spec §7 R1）。
    */
-  code?: { entry: string; adapters?: string[]; normalizers?: string[]; enrichers?: string[]; connect?: string[] }
+  code?: { entry: string; adapters?: string[]; normalizers?: string[]; enrichers?: string[]; connect?: string[]; urlReaders?: string[] }
   /**
    * 这个包带一个**能力**（`shared/capability/types.ts` 的 `Capability`）：宿主动态 import 这个
    * 模块、取它的 `capability` 导出、经 `src/capabilities/host.ts` mount，它注册的工具从
@@ -552,6 +552,8 @@ const codeSchema = z.object({
   enrichers: z.array(z.string().min(1)).optional(),
   /** `POST /api/credentials/<域名>/connect` 的域名。每个都必须出现在 `credentials` 里。 */
   connect: z.array(z.string().min(1)).optional(),
+  /** URL-reader plugins registered into the unified anti-rot URL-reader ladder. */
+  urlReaders: z.array(z.string().min(1)).optional(),
 })
 
 const streamSchema = z.object({

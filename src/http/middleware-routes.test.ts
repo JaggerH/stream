@@ -1297,4 +1297,69 @@ describe('/api/v1 middleware CaaS routes', () => {
       expect((await app.request('/api/v1/feeds/missing.rss')).status).toBe(404)
     })
   })
+
+  describe('GET /api/v1/sources/health urlPlugins telemetry', () => {
+    it('surfaces healthy, open, and parked URL-reader plugins alongside source health without breaking existing fields', async () => {
+      knowledge.urlPluginHealth.ensureRegistered({
+        pluginId: 'alpha-tier0',
+        tier: 0,
+        canaryUrl: 'https://alpha.example/status/1',
+      })
+      knowledge.urlPluginHealth.recordSuccess('alpha-tier0', { tier: 0 })
+
+      knowledge.urlPluginHealth.ensureRegistered({
+        pluginId: 'beta-tier0',
+        tier: 0,
+        canaryUrl: 'https://beta.example/status/2',
+      })
+      knowledge.urlPluginHealth.recordFailure('beta-tier0', 'HTTP 503')
+      knowledge.urlPluginHealth.recordFailure('beta-tier0', 'HTTP 503')
+      knowledge.urlPluginHealth.recordFailure('beta-tier0', 'HTTP 503')
+
+      const res = await app.request('/api/v1/sources/health')
+      expect(res.status).toBe(200)
+      const body = (await res.json()) as {
+        ok: boolean
+        data: {
+          sources: unknown[]
+          metabolism: unknown
+          sandbox: unknown[]
+          urlPlugins: Array<{
+            pluginId: string
+            tier: number
+            state: string
+            consecutiveFailures: number
+            totalSuccesses: number
+            totalFailures: number
+            cooldownUntil: string | null
+            canaryUrl: string | null
+          }>
+        }
+      }
+
+      expect(body.ok).toBe(true)
+      expect(Array.isArray(body.data.sources)).toBe(true)
+      expect(Array.isArray(body.data.sandbox)).toBe(true)
+      expect(body.data.urlPlugins).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            pluginId: 'alpha-tier0',
+            tier: 0,
+            state: 'healthy',
+            totalSuccesses: 1,
+            canaryUrl: 'https://alpha.example/status/1',
+          }),
+          expect.objectContaining({
+            pluginId: 'beta-tier0',
+            tier: 0,
+            state: 'open',
+            consecutiveFailures: 3,
+            totalFailures: 3,
+          }),
+        ]),
+      )
+      const beta = body.data.urlPlugins.find((p) => p.pluginId === 'beta-tier0')!
+      expect(beta.cooldownUntil).toBeTruthy()
+    })
+  })
 })
