@@ -122,7 +122,7 @@ console.log('[build-server] generated sidequest.jobs.js → resources/ (re-expor
 // 进不了货。
 const SHIP_SKIP = /(?:\.test\.[cm]?[jt]sx?|\.spec\.[cm]?[jt]sx?)$|(?:^|[\\/])(?:__pycache__|__tests__|node_modules)(?:[\\/]|$)/
 // 出货 skill 目录（`src/skills/shipped.ts` 的 SHIPPED_SKILLS，由 shipped.test.ts 钉两处清单一致）。
-for (const dir of ['packages', '.claude/skills/purchase-decision', '.claude/skills/netdisk-library', '.claude/skills/drive-live-ui', '.claude/skills/share-recipes', '.claude/skills/write-recipe', '.claude/skills/stream-assistant', '.claude/skills/onboard-source']) {
+for (const dir of ['packages', '.claude/skills/purchase-decision', '.claude/skills/netdisk-library', '.claude/skills/drive-live-ui', '.claude/skills/share-recipes', '.claude/skills/write-recipe', '.claude/skills/stream-assistant', '.claude/skills/onboard-source', '.claude/skills/stream-middleware']) {
   const dest = join(resourcesDir, dir)
   rmSync(dest, { recursive: true, force: true })
   const source = join(root, dir)

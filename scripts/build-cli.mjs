@@ -55,6 +55,7 @@ const SHIP = [
   { rel: '.claude/skills/write-recipe', why: '漏了 = 用户装不了这份 skill' },
   { rel: '.claude/skills/stream-assistant', why: '漏了 = 用户装不了这份 skill' },
   { rel: '.claude/skills/onboard-source', why: '漏了 = 用户装不了这份 skill' },
+  { rel: '.claude/skills/stream-middleware', why: '漏了 = 用户装不了这份 middleware skill' },
 ]
 
 rmSync(dest, { recursive: true, force: true })

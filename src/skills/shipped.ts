@@ -53,6 +53,10 @@ export const SHIPPED_SKILLS: ShippedSkill[] = [
     // wiring.md、authoring-backend-image.md 和"给引擎加能力"。路由器不许把人派进后面那几格。
     why: '接入一个新源的判路入口——阶梯六级里用户形态走得通五级（第 1 级的容器由后端自己建，见 provisioner 头注）；走不通的四处已在 SKILL.md 里标成仓库专属',
   },
+  {
+    name: 'stream-middleware',
+    why: 'Headless L1–L5 数据中间件操作手册（/api/mcp/v1 十二件读写分离工具、自定义 JSON Schema、双时态图谱、签名 Webhook、匿名 L5 反馈与 any-use 边界）——纯 MCP/HTTP 用法，不碰仓库',
+  },
 ]
 
 export interface RepoOnlySkill {
