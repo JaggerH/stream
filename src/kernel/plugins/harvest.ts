@@ -17,7 +17,7 @@ import { recordNodeSeen } from '../../devices/node-store.ts'
 import { BrowserCapabilityStore } from '../../browser/capability-store.ts'
 import { discoverChromeCandidates, nodeDiscoverFs } from '../../browser/discover-chrome.ts'
 import { harvestBrowserStatus, type HarvestBrowserStatus } from '../../browser/harvest-browser.ts'
-import { makeOmniUseLauncher, resolveOmniUseLauncherOptions, OmniUseUnavailableError } from '../../replay/omni-use-launcher.ts'
+import { makeAnyUseLauncher, resolveAnyUseLauncherOptions, AnyUseUnavailableError } from '../../replay/omni-use-launcher.ts'
 import type { ReplayLauncher } from '../../replay/browser-fetch.ts'
 import { callPluginService } from '../../replay/call-service.ts'
 import type { PluginTargets } from '../../plugins/plugin-target.ts'
@@ -73,10 +73,10 @@ export interface HarvestService {
     status(): Promise<HarvestBrowserStatus>
     select(exe: string): Promise<HarvestBrowserStatus>
   }
-  /** ReplayLauncher over the omni-use relay backend (default; Chrome extension backend retired). */
+  /** ReplayLauncher over the any-use relay backend (default; Chrome extension backend retired). */
   extLauncher: ReplayLauncher
   /**
-   * Whether a browser replay backend is available right now: an omni-use relay is configured
+   * Whether a browser replay backend is available right now: an any-use relay is configured
    * (the default backend), or a legacy relay binding is connected (e.g. cdp-binding). Used by
    * action-recipe gating instead of checking the retired Chrome extension relay alone.
    */
@@ -218,10 +218,18 @@ export interface HarvestConfig {
    * 缺席（stream.db 打不开）= 本机多节点照常，只是没有默认节点、不留节点记录。
    */
   nodes?: Pick<import('../../devices/node-store.ts').NodeStore, 'seen' | 'defaultOf'>
-  /** 部署环境（STREAM_BROWSER_BACKEND / OMNI_USE_* 等）。库入口不读 process.env，由 bootstrap 递进来。 */
+  /** 部署环境（STREAM_BROWSER_BACKEND / ANY_USE_* / 兼容 OMNI_USE_* 等）。库入口不读 process.env，由 bootstrap 递进来。 */
   env?: Readonly<Record<string, string | undefined>>
-  /** 显式的浏览器后端选择（缺省读 env.STREAM_BROWSER_BACKEND；缺省 `omni-use`）。 */
+  /** 显式的浏览器后端选择（缺省读 env.STREAM_BROWSER_BACKEND；缺省 `any-use`，兼容 `omni-use`）。 */
   browserBackend?: string
+  anyUseRelayUrl?: string
+  anyUseRelayToken?: string
+  anyUseRelayHost?: string
+  anyUseRelays?: string
+  anyUseBrowser?: string
+  anyUseFetch?: typeof fetch
+  anyUseHomeDir?: string
+  /** @deprecated Compatibility aliases for `anyUse*`. */
   omniUseRelayUrl?: string
   omniUseRelayToken?: string
   omniUseRelayHost?: string
@@ -252,20 +260,20 @@ export interface HarvestConfig {
  * （还给他的那些采集标签），过去挂在 bootstrap 的 `shutdown()` 手写行上。
  */
 
-/** Actionable message when the default omni-use backend has no relay configured. */
-function omniUnavailableMessage(reason: string | null): string {
+/** Actionable message when the default any-use backend has no relay configured. */
+function anyUseUnavailableMessage(reason: string | null): string {
   return (
-    `omni-use browser backend is not configured${reason ? `: ${reason}` : ''}. ` +
-    'Set OMNI_USE_RELAY_URL / STREAM_OMNI_USE_RELAY_URL or OMNI_USE_RELAY_HOST / STREAM_OMNI_USE_RELAY_HOST, ' +
-    'or add a relay entry to ~/.config/omni-use/relays.json. ' +
+    `any-use browser backend is not configured${reason ? `: ${reason}` : ''}. ` +
+    'Set ANY_USE_RELAY_URL / STREAM_ANY_USE_RELAY_URL, ANY_USE_RELAY_HOST / STREAM_ANY_USE_RELAY_HOST, or ANY_USE_RELAYS, ' +
+    'or add a relay entry to ~/.config/any-use/relays.json (legacy OMNI_USE_* / ~/.config/omni-use/relays.json also supported). ' +
     'The retired Chrome extension backend is no longer used.'
   )
 }
 
-/** ReplayLauncher that fails loudly with the actionable omni-use relay configuration message. */
-function makeUnconfiguredOmniLauncher(reason: string | null): ReplayLauncher {
+/** ReplayLauncher that fails loudly with the actionable any-use relay configuration message. */
+function makeUnconfiguredAnyUseLauncher(reason: string | null): ReplayLauncher {
   const fail = async (): Promise<never> => {
-    throw new OmniUseUnavailableError(omniUnavailableMessage(reason))
+    throw new AnyUseUnavailableError(anyUseUnavailableMessage(reason))
   }
   return { launch: fail, adopt: fail, listTabs: fail }
 }
@@ -310,29 +318,36 @@ export const harvestPlugin = {
     // 本机的中继门面：每次调用解析到一个节点（见 `LocalExtRelay` 头注）。采集的 Transport / launcher 都建在
     // 它上面——执行内钉住的节点就是这次执行的全部浏览器操作落点。
     const extRelay = extRelays.local
-    // Replay backend selection: omni-use is the default browser backend (the Chrome extension
+    // Replay backend selection: any-use is the default browser backend (the Chrome extension
     // backend is retired). Missing relay configuration yields a launcher that fails with an
     // actionable message instead of silently looking for a dead extension.
-    let omniLauncher: ReplayLauncher | null = null
-    let omniError: string | null = null
+    let anyUseLauncher: ReplayLauncher | null = null
+    let anyUseError: string | null = null
+    const relayUrl = config.anyUseRelayUrl ?? config.omniUseRelayUrl
+    const relayToken = config.anyUseRelayToken ?? config.omniUseRelayToken
+    const relayHost = config.anyUseRelayHost ?? config.omniUseRelayHost
+    const browser = config.anyUseBrowser ?? config.omniUseBrowser
+    const fetchImpl = config.anyUseFetch ?? config.omniUseFetch
+    const homeDir = config.anyUseHomeDir ?? config.omniHomeDir
     try {
-      const omniOptions = resolveOmniUseLauncherOptions({
+      const anyUseOptions = resolveAnyUseLauncherOptions({
         ...(config.browserBackend !== undefined ? { backend: config.browserBackend } : {}),
-        ...(config.omniUseRelayUrl !== undefined ? { relayUrl: config.omniUseRelayUrl } : {}),
-        ...(config.omniUseRelayToken !== undefined ? { relayToken: config.omniUseRelayToken } : {}),
-        ...(config.omniUseRelayHost !== undefined ? { relayHost: config.omniUseRelayHost } : {}),
-        ...(config.omniUseBrowser !== undefined ? { browser: config.omniUseBrowser } : {}),
+        ...(relayUrl !== undefined ? { relayUrl } : {}),
+        ...(relayToken !== undefined ? { relayToken } : {}),
+        ...(relayHost !== undefined ? { relayHost } : {}),
+        ...(config.anyUseRelays !== undefined ? { relays: config.anyUseRelays } : {}),
+        ...(browser !== undefined ? { browser } : {}),
         ...(config.env ? { env: config.env } : {}),
-        ...(config.omniUseFetch ? { fetchImpl: config.omniUseFetch } : {}),
-        ...(config.omniHomeDir ? { homeDir: config.omniHomeDir } : {}),
+        ...(fetchImpl ? { fetchImpl } : {}),
+        ...(homeDir ? { homeDir } : {}),
       })
-      omniLauncher = makeOmniUseLauncher(omniOptions)
+      anyUseLauncher = makeAnyUseLauncher(anyUseOptions)
     } catch (error) {
-      omniError = error instanceof Error ? error.message : String(error)
-      log(`[stream] omni-use browser backend unavailable: ${omniError}`)
+      anyUseError = error instanceof Error ? error.message : String(error)
+      log(`[stream] any-use browser backend unavailable: ${anyUseError}`)
     }
-    const usingOmniUse = omniLauncher !== null
-    const extLauncher: ReplayLauncher = omniLauncher ?? makeUnconfiguredOmniLauncher(omniError)
+    const usingAnyUse = anyUseLauncher !== null
+    const extLauncher: ReplayLauncher = anyUseLauncher ?? makeUnconfiguredAnyUseLauncher(anyUseError)
     // host-desktop Engine 中继：每台设备一条（`hello` 报身份），serve.ts 用 attachHostRelay 把
     // /api/host 挂到 http server。没有桌面设备在线时 desktopDriver 返 undefined → kind:'desktop'
     // source 以 miss 落档（不抛）：前置条件不在就是 miss，不是故障。
@@ -374,7 +389,7 @@ export const harvestPlugin = {
       extLauncher,
       extRelay,
       onDebug: config.onDebug,
-      // omni-use has no extension CDP network-event stream; don't subscribe an unrelated ext tab.
+      // any-use has no extension CDP network-event stream; don't subscribe an unrelated ext tab.
       relayFactory: () => null,
     })
     // 每条绑定一个 Transport，按需建、建了就留（无状态，留着只省一次构造）。被撤销的绑定，
@@ -702,12 +717,12 @@ export const harvestPlugin = {
     }
 
     /**
-     * 采集前的环境前置：omni-use relay 负责连接浏览器，不再要求 Chrome 扩展在线。
+     * 采集前的环境前置：any-use relay 负责连接浏览器，不再要求 Chrome 扩展在线。
      * 未配置 relay 时抛出可执行的配置错误（调度侧按环境未就绪跳过本轮）。
      */
     const ensureHarvestBrowser = async (): Promise<void> => {
-      if (usingOmniUse) return
-      throw new OmniUseUnavailableError(omniUnavailableMessage(omniError))
+      if (usingAnyUse) return
+      throw new AnyUseUnavailableError(anyUseUnavailableMessage(anyUseError))
     }
 
     // 看/动活页面：在 recipe 正骑着的那个 tab 上求值/动手/截图（见 /api/facilities/:id/page*）。
@@ -759,7 +774,7 @@ export const harvestPlugin = {
       browserCapability,
       harvestBrowser,
       extLauncher,
-      browserConnected: () => usingOmniUse || extRelay.connected,
+      browserConnected: () => usingAnyUse || extRelay.connected,
       desktopDriver,
       makeSee,
       recipeOverrides,

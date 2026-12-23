@@ -738,7 +738,7 @@ export function toolCatalog(service: StreamServiceLike, extras: McpExtras): Tool
       annotations: RO,
       description:
         'Read a web page as TEXT (article extraction: local pure-Node reader first; paid fallback is opt-in only). This is how you follow up a web_search hit. ' +
-        'Returns {url, text, chars, truncated} — or {error} when the page yields no article text (paywall, JS-only app, login wall, anti-bot stub, a bare file); for authenticated/dynamic/anti-bot pages, fetch with omni-use instead. ' +
+        'Returns {url, text, chars, truncated} — or {error} when the page yields no article text (paywall, JS-only app, login wall, anti-bot stub, a bare file); for authenticated/dynamic/anti-bot pages, fetch with any-use (https://github.com/JaggerH/any-use) instead. ' +
         '`publishedAt` (YYYY-MM-DD), when present, is the page\'s own publish date from its metadata (JSON-LD datePublished, article:published_time, <time datetime>) — not guessed from the text; absent means the page does not state one. ' +
         'NOT the same as stream_fetch_url: that one extracts downloadable MEDIA from platform pages / direct links and returns nothing useful for an ordinary web page.',
       schema: { url: z.string().describe('the page URL to read') },
@@ -753,7 +753,7 @@ export function toolCatalog(service: StreamServiceLike, extras: McpExtras): Tool
             if (!text) {
               return {
                 url,
-                error: got?.hint ?? '这个页面没抓到正文（可能是付费墙 / 纯前端渲染 / 需要登录 / 不是文章页）；如需读取已登录、动态渲染或反爬页面，请改用 omni-use 浏览器抓取。',
+                error: got?.hint ?? '这个页面没抓到正文（可能是付费墙 / 纯前端渲染 / 需要登录 / 不是文章页）；如需读取已登录、动态渲染或反爬页面，请改用 any-use（https://github.com/JaggerH/any-use）浏览器抓取。',
               }
             }
             const truncated = text.length > READ_URL_MAX_CHARS

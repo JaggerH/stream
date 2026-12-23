@@ -347,7 +347,7 @@ export async function routes(io: RouteIo): Promise<Hono> {
     },
     // 只读诊断探针 GET /api/ext/relay-status 的数据源（下方 attachExtRelay 挂的是同一个 relay 实例）。
     extRelayStatus: () => harvest.extRelay.status(),
-    browserBackend: config.deployment?.browser_backend ?? 'omni-use',
+    browserBackend: config.deployment?.browser_backend ?? 'any-use',
     claimedTabs: harvest.claimedTabs,
     // GET /api/browser-capability 的数据源：relay 现状 + 落盘的 everSeen 缓存，纯读、不探测。
     browserCapability: () => summarizeCapability(harvest.extRelay.status(), harvest.browserCapability.get()),

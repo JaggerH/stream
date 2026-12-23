@@ -5,7 +5,7 @@ import type { ReplayLauncher, ReplayPage } from './browser-fetch.ts'
 /**
  * AUTHORING ONLY — the harvest runtime does not come through here.
  *
- * Harvesting runs in the user's own Chrome via the omni-use relay (`omni-use-launcher.ts` →
+ * Harvesting runs in the user's own Chrome via the any-use relay (`omni-use-launcher.ts` →
  * `transport.ts`; the retired Chrome extension relay is gone). This file is the other, human-driven half: the recon/validate CLIs
  * (`scripts/recipe-capture.ts`, `record validate`) need *a* Playwright handle on *a* browser
  * while a developer sits at a terminal, and `connectOverCDP` gives them one without Stream

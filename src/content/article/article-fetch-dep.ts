@@ -7,7 +7,7 @@
 //
 // 判据：
 //   1) 本地抽取器 decline（抽不出正文 / 空壳 / 被 boilerplate guard 拒绝）且没有真失败 →
-//      干净的「没有可用正文」decline，带一条 omni-use 提示；不抛错。
+//      干净的「没有可用正文」decline，带一条 any-use 提示；不抛错。
 //   2) 付费降级档（Firecrawl）默认关闭；即使显式打开后回 HTTP 402 / 额度耗尽，也降级成同样
 //      的干净 decline，绝不把裸 402 抛给调用方。
 //   3) 其他真失败（如 429 限流、传输错误）仍抛 `LadderError`，把 member+reason 带出去，不能被
@@ -29,7 +29,7 @@ export interface ArticleFetchResult {
 
 /** 所有 decline 路径都给调用方的下一步提示：登录墙 / 动态页 / 反爬页不在本地抽取器的能力内。 */
 export const ARTICLE_DECLINE_HINT =
-  '如需读取付费墙、需登录、动态渲染或反爬页面，请改用 omni-use 浏览器抓取后再提取正文。'
+  '如需读取付费墙、需登录、动态渲染或反爬页面，请改用 any-use（https://github.com/JaggerH/any-use）浏览器抓取后再提取正文。'
 
 /** 付费降级档的源 id；默认从行成员里排除，只有 `STREAM_ENABLE_FIRECRAWL_FALLBACK=1` 才放行。 */
 const PAID_FALLBACK_MEMBER = '@streamapp/firecrawl/article-firecrawl'

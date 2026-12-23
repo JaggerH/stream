@@ -1,6 +1,6 @@
 /**
  * 采集侧的 driver 编排方法与页内表达式 —— **翻译层从共享库拿，这里只加编排层那几格**。
- * omni-use 与兼容 relay 两条 transport 共用这一份，不再依赖已退役的 Chrome 扩展模块。
+ * any-use 与兼容 relay 两条 transport 共用这一份，不再依赖已退役的 Chrome 扩展模块。
  *
  * 翻译层（goto / click / type / scroll / exists…）住在
  * `shared/browser-relay/ext-page.ts`，因为没有 Stream 后端的宿主（`@streamapp/desktop`）也要
@@ -92,7 +92,7 @@ function readItemsExpr(itemSelector: string, fields: Record<string, DomFieldSpec
   )})); return extractCards(els, ${JSON.stringify(fields)}); })()`
 }
 
-/** 编排层只需要页内求值；`ExtRawPage` 和 omni-use 的 rawPage 都满足它。 */
+/** 编排层只需要页内求值；`ExtRawPage` 和 any-use 的 rawPage 都满足它。 */
 export interface HarvestEvalPage {
   evalExpr<T = unknown>(expression: string): Promise<T>
 }
@@ -100,9 +100,9 @@ export interface HarvestEvalPage {
 /**
  * 把本文件的编排层动词挂到任意翻译层 driver 上。
  *
- * 这是 `makeHarvestPageDriver` 与 omni-use launcher 共用的那一份：`openItem` / `openTarget` /
+ * 这是 `makeHarvestPageDriver` 与 any-use launcher 共用的那一份：`openItem` / `openTarget` /
  * `readItems` / `readState` / `readViewport` / `findCard` 一条都不复制。`base.clickAt` 由
- * 各自的翻译层给出——ext-cdp 走可信鼠标事件，omni-use 走它自己的点击原语。
+ * 各自的翻译层给出——ext-cdp 走可信鼠标事件，any-use 走它自己的点击原语。
  */
 export function withHarvestMethods(
   base: BasePageDriver & { clickAt(x: number, y: number): Promise<void> },

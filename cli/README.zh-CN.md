@@ -82,7 +82,7 @@ stream recipe run qq-send --param contact=张三 --param message=到了 --yes  #
 
 不带 `--yes` 只回执"会做什么"（目标应用 / 目标站点 / 参数），退出码 2，什么都不执行。退出码：
 0 做成 · 1 跑了但没读到落地回执 · 2 用法或参数 · 3 没正常收尾（**动作可能已做了一部分**，先核
-目标应用）· 4 环境（没连 Stream Desktop / omni-use relay 未配置 / 要登录）· 5 够不着后端。`--json` 时
+目标应用）· 4 环境（没连 Stream Desktop / any-use relay 未配置 / 要登录）· 5 够不着后端。`--json` 时
 stdout 只有一份 JSON。
 
 **要定时**：在 <http://127.0.0.1:8900> 的调度中心建一条任务，命令填 `stream`、参数填
@@ -97,26 +97,27 @@ stdout 只有一份 JSON。
 坏法都是安静的（采到游客态数据、流不排班、能力显示可用但一跑就失败），往下走只会把一个静默的
 失败带到更远的地方。
 
-### 1. 配置 omni-use 浏览器 relay —— 不配的后果是静默的
+### 1. 配置 any-use 浏览器 relay —— 不配的后果是静默的
 
-采集**借你自己浏览器的登录态**，底层由 `omni-use` relay 驱动（Stream 不自带浏览器，也不碰你的
+采集**借你自己浏览器的登录态**，底层由 [`any-use`](https://github.com/JaggerH/any-use) relay 驱动（Stream 不自带浏览器，也不碰你的
 密码）。没有配置 relay 时，小红书 / B 站 / 抖音这类站点只能拿到游客看得见的东西——**不报错，只是
 采得少、采得浅**。旧的 Chrome 扩展后端已经退役。
 
 ```bash
-export OMNI_USE_RELAY_URL=http://127.0.0.1:8766      # 或 OMNI_USE_RELAY_HOST=cortana
-# OMNI_USE_RELAY_HOST 会从 ~/.config/omni-use/relays.json 解析对应条目；
-# 可选 token：OMNI_USE_TOKEN（或 STREAM_OMNI_USE_RELAY_TOKEN）
+export ANY_USE_RELAY_URL=http://127.0.0.1:8766       # 或 ANY_USE_RELAY_HOST=cortana / ANY_USE_RELAYS='{...}'
+# ANY_USE_RELAY_HOST 会从 ~/.config/any-use/relays.json 解析对应条目
+# （兼容回退旧的 OMNI_USE_* 环境变量与 ~/.config/omni-use/relays.json）；
+# 可选 token：ANY_USE_RELAY_TOKEN（或 ANY_USE_TOKEN / STREAM_ANY_USE_RELAY_TOKEN）
 ```
 
 **判据**（health 会报告当前浏览器后端；旧中继诊断端点仍保留）：
 
 ```bash
-curl -s 127.0.0.1:8900/api/health              # → {"ok":true,…,"browserBackend":"omni-use"}
+curl -s 127.0.0.1:8900/api/health              # → {"ok":true,…,"browserBackend":"any-use"}
 curl -s 127.0.0.1:8900/api/browser-capability  # 旧扩展中继状态；未连旧中继时为 {"state":"never-seen",…}
 ```
 
-relay 连不上时，采集会给出可执行的 `omni-use` 配置错误，而不会去找已退役的 Chrome 扩展。
+relay 连不上时，采集会给出可执行的 `any-use` 配置错误，而不会去找已退役的 Chrome 扩展。
 
 ### 2. 订第一条流 —— 记得给它一个频道
 
