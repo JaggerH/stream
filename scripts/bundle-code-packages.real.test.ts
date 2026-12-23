@@ -24,9 +24,9 @@ const repoRoot = join(here, '..')
 const SCRIPT = join(here, 'bundle-code-packages.mjs')
 
 describe('bundle-code-packages（真构建）', () => {
-  it('判据 = package.json#stream.code：恰好十七个包', () => {
+  it('判据 = package.json#stream.code：恰好十八个包', () => {
     expect((codePackageDirs() as string[]).map((d) => basename(d)).sort()).toEqual(
-      ['Douyin_TikTok_Download_API', 'alist', 'bilibili', 'cloudflare', 'eastmoney', 'firecrawl', 'hackernews', 'netease', 'omdb', 'pansou', 'rsshub', 'shooter', 'telegram', 'v2ex', 'xhs', 'xueqiu', 'xunlei'].sort(),
+      ['Douyin_TikTok_Download_API', 'alist', 'bilibili', 'cloudflare', 'eastmoney', 'firecrawl', 'fxtwitter', 'hackernews', 'netease', 'omdb', 'pansou', 'rsshub', 'shooter', 'telegram', 'v2ex', 'xhs', 'xueqiu', 'xunlei'].sort(),
     )
   })
 

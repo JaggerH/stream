@@ -15,9 +15,9 @@ const PACKAGES_DIR = fileURLToPath(new URL('../../packages', import.meta.url))
 describe('package inventory (real packages/ directory)', () => {
   const inventory = () => buildPackageInventory({ builtin: scanPackages(PACKAGES_DIR), user: [] })
 
-  // 56：feed 包（feed-url 源）入库后 +1，vulbox 包（只读项目列表 recipe）入库后 +1。
-  it('列出全部 56 个内置包（不像 /api/plugins 那样漏掉纯 recipe 包）', () => {
-    expect(inventory()).toHaveLength(56)
+  // 57：feed 包（feed-url 源）+1，vulbox 包（只读项目列表 recipe）+1，fxtwitter 包（Tier-0 URL 插件）+1。
+  it('列出全部 57 个内置包（不像 /api/plugins 那样漏掉纯 recipe 包）', () => {
+    expect(inventory()).toHaveLength(57)
   })
 
   it('恰好 5 个 hosted，且就是那 5 个', () => {

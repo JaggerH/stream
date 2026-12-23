@@ -4,6 +4,10 @@ import { CustomSchemaStore, type WriteRecordsResult } from './record-store.ts'
 import { ImportedSourcesStore } from './imported-sources-store.ts'
 import { IntelligenceMiddlewareStore } from '../intelligence/index.ts'
 import {
+  UrlPluginHealthStore,
+  type UrlPluginHealthOptions,
+} from '../content/url-plugin-health.ts'
+import {
   WebhookDispatcher,
   WebhookSubscriptionStore,
   type WebhookDispatcherOptions,
@@ -68,6 +72,8 @@ export interface KnowledgeStoreOptions {
   webhookStore?: Omit<WebhookSubscriptionStoreOptions, 'allowPrivateHosts'>
   /** Extra dispatcher options (retries / timeout / clock / sleep). */
   dispatcher?: Omit<WebhookDispatcherOptions, 'fetch'>
+  /** Optional URL-reader plugin health store configuration (clock, circuit thresholds, auto-park duration). */
+  urlPluginHealth?: UrlPluginHealthOptions
 }
 
 /**
@@ -82,6 +88,7 @@ export class KnowledgeMiddlewareStore {
   readonly importedSources: ImportedSourcesStore
   readonly intelligence: IntelligenceMiddlewareStore
   readonly webhooks: KnowledgeWebhookRuntime
+  readonly urlPluginHealth: UrlPluginHealthStore
 
   constructor(db: Database.Database, opts: KnowledgeStoreOptions = {}) {
     this.db = db
@@ -89,6 +96,7 @@ export class KnowledgeMiddlewareStore {
     this.schemas = new CustomSchemaStore(db)
     this.importedSources = new ImportedSourcesStore(db)
     this.intelligence = new IntelligenceMiddlewareStore(db)
+    this.urlPluginHealth = new UrlPluginHealthStore(db, opts.urlPluginHealth)
     const webhookStore = new WebhookSubscriptionStore(db, {
       ...(opts.webhookStore ?? {}),
       ...(opts.allowPrivateHosts !== undefined ? { allowPrivateHosts: opts.allowPrivateHosts } : {}),

@@ -686,6 +686,125 @@ describe('Stream M4-A clean Middleware MCP (/api/mcp/v1 + ?profile=middleware)',
     expect(jsonOf(afterDelete)).toMatchObject({ count: 0, subscriptions: [] })
   })
 
+  it('stream_read_url routes through unified UrlReaderLadder (Tier 0 → Tier 1 → Tier 2) and surfaces url_plugins in stream_source_health', async () => {
+    const { UrlReaderLadder } = await import('../content/url-ladder.ts')
+    let shouldFailTier0 = false
+    const ladder = new UrlReaderLadder({
+      healthStore: knowledge.urlPluginHealth,
+      plugins: [
+        {
+          id: 'tier0-sample',
+          tier: 0,
+          urlPatterns: [/^https:\/\/posts\.example\.com\/p\/\d+/],
+          canaryUrl: 'https://posts.example.com/p/1',
+          read: async (url) => {
+            if (shouldFailTier0) throw new Error('upstream 503')
+            return {
+              title: 'Tier 0 Structured Post',
+              author: 'Alice (@alice)',
+              text: 'Structured Tier 0 response body containing enough real technical prose for verification.',
+              publishedAt: '2026-12-22T00:00:00.000Z',
+              canonicalUrl: url,
+              metrics: { views: 1200, likes: 45 },
+              hasArticle: false,
+            }
+          },
+        },
+        {
+          id: 'tier1-static',
+          tier: 1,
+          urlPatterns: [/^https:\/\//],
+          trackHealth: false,
+          read: async (url) => {
+            if (url.includes('/hard')) return null
+            return {
+              title: 'Tier 1 Fallback Article',
+              text: 'Tier 1 fallback body with complete article sentences after Tier 0 failed cleanly.',
+            }
+          },
+        },
+      ],
+      browserFallback: async () => ({
+        title: 'Tier 2 Browser Fallback',
+        text: 'Tier 2 browser automation extracted the dynamic page cleanly after Tier 1 declined.',
+      }),
+    })
+
+    const server = createMiddlewareMcpServer({ knowledge, urlLadder: ladder })
+    const [clientT, serverT] = InMemoryTransport.createLinkedPair()
+    await server.connect(serverT)
+    const client = new Client({ name: 'url-ladder-mcp-test', version: '0.0.0' })
+    await client.connect(clientT)
+
+    try {
+      // 1) Tier 0 hit returns rich structured metadata
+      const tier0Res = await client.callTool({
+        name: 'stream_read_url',
+        arguments: { url: 'https://posts.example.com/p/101' },
+      })
+      expect(tier0Res.isError).not.toBe(true)
+      expect(jsonOf(tier0Res)).toMatchObject({
+        url: 'https://posts.example.com/p/101',
+        title: 'Tier 0 Structured Post',
+        author: 'Alice (@alice)',
+        canonical_url: 'https://posts.example.com/p/101',
+        metrics: { views: 1200, likes: 45 },
+        has_article: false,
+        plugin_id: 'tier0-sample',
+        tier: 0,
+        cached: false,
+      })
+
+      // 2) Tier 0 failure falls through cleanly to Tier 1
+      shouldFailTier0 = true
+      const tier1Res = await client.callTool({
+        name: 'stream_read_url',
+        arguments: { url: 'https://posts.example.com/p/102' },
+      })
+      expect(tier1Res.isError).not.toBe(true)
+      expect(jsonOf(tier1Res)).toMatchObject({
+        title: 'Tier 1 Fallback Article',
+        plugin_id: 'tier1-static',
+        tier: 1,
+      })
+
+      // 3) Tier 1 decline falls through cleanly to Tier 2 browser fallback
+      const tier2Res = await client.callTool({
+        name: 'stream_read_url',
+        arguments: { url: 'https://dynamic.example.com/hard' },
+      })
+      expect(tier2Res.isError).not.toBe(true)
+      expect(jsonOf(tier2Res)).toMatchObject({
+        title: 'Tier 2 Browser Fallback',
+        plugin_id: 'browser-fallback',
+        tier: 2,
+      })
+
+      // 4) stream_source_health surfaces url_plugins health telemetry
+      const healthRes = await client.callTool({
+        name: 'stream_source_health',
+        arguments: {},
+      })
+      expect(healthRes.isError).not.toBe(true)
+      const healthData = jsonOf(healthRes) as {
+        url_plugins: Array<{ plugin_id: string; tier: number; state: string; total_successes: number; total_failures: number }>
+      }
+      expect(healthData.url_plugins).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            plugin_id: 'tier0-sample',
+            tier: 0,
+            state: 'healthy',
+            total_successes: 1,
+            total_failures: 1,
+          }),
+        ]),
+      )
+    } finally {
+      await client.close()
+    }
+  })
+
   it('exposes all 12 tools even without knowledge wired, returning clean isError when a knowledge tool is called', async () => {
     const server = createMiddlewareMcpServer({})
     const [clientT, serverT] = InMemoryTransport.createLinkedPair()

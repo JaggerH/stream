@@ -36,7 +36,10 @@ import { fetchUrl, makeResolveByLink } from '../../http/fetch-url.ts'
 import { ocrArticleImages, type OcrImagesDeps } from '../../content/images/ocr-images.ts'
 import { withImageOcrCache } from '../../content/images/ocr-cache.ts'
 import { makeParseOcrDep } from '../../content/images/parse-ocr-dep.ts'
-import { makeArticleFetchDep } from '../../content/article/article-fetch-dep.ts'
+import { makeArticleFetchDep, type ArticleFetchResult } from '../../content/article/article-fetch-dep.ts'
+import { UrlReaderLadder } from '../../content/url-ladder.ts'
+import { pluginMatchesUrl } from '../../content/url-plugin.ts'
+import type { KnowledgeMiddlewareStore } from '../../knowledge/index.ts'
 import { StoryFoldWorker } from '../../story-fold/worker.ts'
 import { makeFoldTextSource } from '../../story-fold/text-source.ts'
 import { probeFingerprintEngine, fingerprintBytes, type FpEngine } from '../../media/audio-fingerprint.ts'
@@ -75,9 +78,11 @@ export interface ConversionsDomain {
   /** ConversionRunner 队列背后的 capability job 账本（只在配了转写源时构造）；
    *  serve.ts 的 jobs-sweep 任务直连它。 */
   capabilityJobs?: CapabilityJobStore
-  /** 「把一个网页读成正文」：`article-extract` 梯子的唯一实现。extract 的 article 分支和
-   *  MCP/对话的 `read_url` 工具是它的两个消费方。 */
-  readUrl: ReturnType<typeof makeArticleFetchDep>
+  /** 「把一个网页读成正文」：统一反腐 URL 插件梯子（Tier 0 插件 → Tier 1 `article-extract`）。
+   *  extract 的 article 分支和 MCP/对话的 `read_url` / `stream_read_url` 工具共用此入口。 */
+  readUrl: (url: string) => Promise<ArticleFetchResult>
+  /** 统一 URL 插件梯子实例（含 Tier-0 插件健康态与缓存）。 */
+  urlLadder?: UrlReaderLadder
   /** 域内产物：归堆的后台工。scheduler 段（`StoryFoldRecorder.onQueued`）拿它 kick——
    *  scheduler 比本域早建，所以 bootstrap 侧仍是一个前向 `let`，只是赋值点搬到了这里。 */
   storyFoldWorker: StoryFoldWorker
@@ -518,8 +523,76 @@ export const conversionsPlugin = {
       })
 
     // 「把一个网页读成正文」这一份能力**只有这一处实现**，两个消费方：extract 的 article 分支
-    // （用户点「转成文字」时的链接类内容）和 MCP/对话的 `read_url` 工具（跟进一条搜索结果）。
-    const articleFetch = makeArticleFetchDep(ctx.provider.providerExecutor)
+    // （用户点「转成文字」时的链接类内容）和 MCP/对话的 `read_url` / `stream_read_url` 工具。
+    const baseArticleFetch = makeArticleFetchDep(ctx.provider.providerExecutor)
+    const knowledgeStore = ctx.get('knowledge') as KnowledgeMiddlewareStore | undefined
+    const activatedUrlReaders = ctx.packages.activated.urlReaders
+      ? [...ctx.packages.activated.urlReaders.values()]
+      : []
+    const urlLadder = new UrlReaderLadder({
+      plugins: activatedUrlReaders,
+      ...(knowledgeStore ? { healthStore: knowledgeStore.urlPluginHealth } : {}),
+      staticHtmlFallback: {
+        id: 'builtin-article-extract',
+        name: 'Built-in Article Extract',
+        tier: 1,
+        urlPatterns: [/^https?:\/\//i],
+        cacheTtlMs: 0,
+        trackHealth: false,
+        skipBoilerplateGuard: true,
+        read: async (url) => {
+          const got = await baseArticleFetch(url)
+          const text = got.text?.trim() ?? ''
+          if (!text) return { text: '', ...(got.hint ? { hint: got.hint } : {}) }
+          return {
+            text,
+            ...(got.title ? { title: got.title } : {}),
+            ...(got.published ? { publishedAt: got.published } : {}),
+            ...(got.hint ? { hint: got.hint } : {}),
+          }
+        },
+      },
+      log: (msg) => log(msg),
+    })
+    ctx.effect(() => () => urlLadder.close())
+
+    const articleFetch = async (url: string): Promise<ArticleFetchResult> => {
+      const hasTier0Match = activatedUrlReaders.some((plugin) => pluginMatchesUrl(plugin, url))
+      if (!hasTier0Match) return baseArticleFetch(url)
+
+      const tier0Ladder = await urlLadder.read(url)
+      if (tier0Ladder.ok && tier0Ladder.result) {
+        const res = tier0Ladder.result
+        return {
+          text: res.text,
+          ...(res.title ? { title: res.title } : {}),
+          ...(res.author ? { author: res.author } : {}),
+          ...(res.publishedAt ? { published: res.publishedAt } : {}),
+          ...(res.canonicalUrl ? { canonicalUrl: res.canonicalUrl } : {}),
+          ...(res.metrics ? { metrics: res.metrics } : {}),
+          ...(res.communityNote ? { communityNote: res.communityNote } : {}),
+          ...(res.hasArticle !== undefined ? { hasArticle: res.hasArticle } : {}),
+          ladder: {
+            via: tier0Ladder.pluginId,
+            rungs: tier0Ladder.attempts.map((a) => ({
+              member: a.pluginId,
+              source: a.pluginId,
+              ms: a.durationMs,
+              outcome:
+                a.status === 'hit' || a.status === 'cache_hit'
+                  ? 'win'
+                  : a.status === 'error' || a.status === 'timeout'
+                    ? 'error'
+                    : a.status === 'rejected_guard'
+                      ? 'rejected'
+                      : 'miss',
+              ...(a.reason ? { reason: a.reason } : {}),
+            })),
+          },
+        }
+      }
+      return baseArticleFetch(url)
+    }
 
     // 「把这条 item 的正文给我」——唯一的问法。三条分支（转写 / OCR / 网页正文）+ 一档 inline
     // 直取，判分支归 shared/extract/plan.ts（前端同一份）。
@@ -666,6 +739,7 @@ export const conversionsPlugin = {
       voiceprintEngine,
       capabilityJobs,
       readUrl: articleFetch,
+      urlLadder,
       storyFoldWorker,
       agentGetTranscript,
     } satisfies ConversionsDomain)

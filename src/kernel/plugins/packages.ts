@@ -86,6 +86,8 @@ export interface ActivatedPackages {
   connect: Map<string, import('../../packages/activate.ts').ConnectFn>
   /** 包交出来的具名 normalizer（本实例一张，`ctx.sources.normalizers` 吃它）。 */
   normalizers: Map<string, import('../../content/normalize.ts').Normalizer>
+  /** URL-reader plugins contributed by activated packages. */
+  urlReaders: Map<string, import('../../content/url-plugin.ts').UrlReaderPlugin>
 }
 
 export interface PackagesService {
@@ -523,6 +525,7 @@ export const packagesPlugin = {
       enrichers: activatedResult.enrichers,
       connect: activatedResult.connect,
       normalizers: activatedResult.normalizers,
+      urlReaders: activatedResult.urlReaders,
     }
     log(`[stream] activated ${activated.adapters.size} package adapter(s): ${[...activated.adapters.keys()].join(', ') || '(none)'}`)
     // 第三方包**执行期**炸了（少打包一个依赖 / 顶层抛错 / 没导出 activate）不掀翻 bootstrap——

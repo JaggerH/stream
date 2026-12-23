@@ -4,6 +4,7 @@
  * 加一个带 code 槽位的内置包 = 这里加一行。
  */
 import type { ActivateFn } from '../src/packages/activate.ts'
+import type { UrlReaderPlugin, UrlReaderPluginFactory } from '../src/content/url-plugin.ts'
 import { activate as pansou } from './pansou/activate.ts'
 import { activate as douyinTiktokDownloadApi } from './Douyin_TikTok_Download_API/activate.ts'
 import { activate as alist } from './alist/activate.ts'
@@ -21,6 +22,8 @@ import { activate as cloudflare } from './cloudflare/activate.ts'
 import { activate as xunlei } from './xunlei/activate.ts'
 import { activate as shooter } from './shooter/activate.ts'
 import { activate as omdb } from './omdb/activate.ts'
+import { activate as fxtwitter } from './fxtwitter/activate.ts'
+import { createFxTwitterPlugin } from './fxtwitter/plugin.ts'
 
 export const BUILTIN_ACTIVATIONS = new Map<string, ActivateFn>([
   ['pansou', pansou],
@@ -40,4 +43,17 @@ export const BUILTIN_ACTIVATIONS = new Map<string, ActivateFn>([
   ['xunlei', xunlei],
   ['shooter', shooter],
   ['omdb', omdb],
+  ['fxtwitter', fxtwitter],
 ])
+
+/**
+ * Built-in Tier-0 URL-reader plugin factories.
+ * Core code in `src/` imports only this generic registry — never site-specific plugin names.
+ */
+export const BUILTIN_URL_READER_FACTORIES: readonly UrlReaderPluginFactory[] = [
+  (opts) => createFxTwitterPlugin(opts?.fetch ? { fetchImpl: opts.fetch } : undefined),
+]
+
+export function createBuiltinUrlReaderPlugins(opts?: { fetch?: typeof fetch }): UrlReaderPlugin[] {
+  return BUILTIN_URL_READER_FACTORIES.map((factory) => factory(opts))
+}

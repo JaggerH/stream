@@ -1296,6 +1296,7 @@ export function mountMiddlewareRoutes(app: Hono, deps: MiddlewareRoutesDeps): vo
           ...(sourceId ? { source: sources[0] ?? null } : {}),
           metabolism: reputation.generateMetabolismReport(),
           sandbox: knowledge.intelligence.sandbox.listCandidates(),
+          urlPlugins: knowledge.urlPluginHealth.listHealth(),
         },
       })
     } catch (error) {
