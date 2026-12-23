@@ -1,0 +1,160 @@
+{
+  "description": "Deterministic silent-change monitor fixtures (GitHub Releases JSON + SaaS pricing JSON/HTML + changedetection.io webhook replay).",
+  "githubReleaseBase": {
+    "tag_name": "v1.4.2",
+    "name": "Stream v1.4.2",
+    "prerelease": false,
+    "views": 1024,
+    "updated_at": "2026-12-20T00:00:00Z",
+    "etag": "W/\"aaa111\"",
+    "ad_banner": "Sponsor OSS today"
+  },
+  "githubReleaseJitterRounds": [
+    {
+      "updated_at": "2026-12-21T01:00:00Z",
+      "views": 1590,
+      "etag": "W/\"bbb222\"",
+      "ad_banner": "Winter summit promo",
+      "prerelease": false,
+      "name": "Stream v1.4.2",
+      "tag_name": "v1.4.2"
+    },
+    {
+      "ad_banner": "New newsletter signup",
+      "tag_name": "v1.4.2",
+      "etag": "W/\"ccc333\"",
+      "views": 2401,
+      "updated_at": "2026-12-22T02:00:00Z",
+      "name": "Stream v1.4.2",
+      "prerelease": false
+    },
+    {
+      "views": 3899,
+      "etag": "W/\"ddd444\"",
+      "updated_at": "2026-12-22T18:30:00Z",
+      "ad_banner": "Cookie preferences updated",
+      "prerelease": false,
+      "tag_name": "v1.4.2",
+      "name": "Stream v1.4.2"
+    },
+    {
+      "etag": "W/\"eee555\"",
+      "name": "Stream v1.4.2",
+      "tag_name": "v1.4.2",
+      "updated_at": "2026-12-23T01:00:00Z",
+      "views": 4120,
+      "prerelease": false,
+      "ad_banner": "Try Enterprise Cloud"
+    },
+    {
+      "prerelease": false,
+      "tag_name": "v1.4.2",
+      "views": 5002,
+      "updated_at": "2026-12-23T04:00:00Z",
+      "ad_banner": "Holiday banner",
+      "etag": "W/\"fff666\"",
+      "name": "Stream v1.4.2"
+    }
+  ],
+  "githubReleaseMutated": {
+    "tag_name": "v1.5.0",
+    "name": "Stream v1.5.0",
+    "prerelease": false,
+    "views": 5010,
+    "updated_at": "2026-12-23T04:05:00Z",
+    "etag": "W/\"ggg777\"",
+    "ad_banner": "Holiday banner"
+  },
+  "saasPricingBase": {
+    "vendor": "VectorCloud",
+    "updated_at": "2026-12-20T00:00:00Z",
+    "views": 880,
+    "promoHtml": "<div class=\"ad\">Save 10% annually</div>",
+    "plans": [
+      { "tier": "Starter", "priceUsd": 29, "seats": 5 },
+      { "tier": "Pro", "priceUsd": 99, "seats": 25 }
+    ]
+  },
+  "saasPricingJitterRounds": [
+    {
+      "plans": [
+        { "seats": 5, "priceUsd": 29, "tier": "Starter" },
+        { "seats": 25, "priceUsd": 99, "tier": "Pro" }
+      ],
+      "promoHtml": "<div class=\"ad\">Black Friday extended</div>",
+      "views": 910,
+      "updated_at": "2026-12-21T00:00:00Z",
+      "vendor": "VectorCloud"
+    },
+    {
+      "vendor": "VectorCloud",
+      "updated_at": "2026-12-21T12:00:00Z",
+      "views": 1120,
+      "promoHtml": "<div class=\"ad\">Book a demo now</div>",
+      "plans": [
+        { "tier": "Starter", "priceUsd": 29, "seats": 5 },
+        { "tier": "Pro", "priceUsd": 99, "seats": 25 }
+      ]
+    },
+    {
+      "promoHtml": "<div class=\"ad\">Webinar tomorrow</div>",
+      "updated_at": "2026-12-22T06:00:00Z",
+      "views": 1345,
+      "plans": [
+        { "priceUsd": 29, "tier": "Starter", "seats": 5 },
+        { "priceUsd": 99, "tier": "Pro", "seats": 25 }
+      ],
+      "vendor": "VectorCloud"
+    },
+    {
+      "updated_at": "2026-12-22T19:00:00Z",
+      "vendor": "VectorCloud",
+      "views": 1601,
+      "promoHtml": "<div class=\"ad\">Compare plans</div>",
+      "plans": [
+        { "tier": "Starter", "priceUsd": 29, "seats": 5 },
+        { "tier": "Pro", "priceUsd": 99, "seats": 25 }
+      ]
+    },
+    {
+      "views": 2099,
+      "promoHtml": "<div class=\"ad\">Q1 pricing guarantee</div>",
+      "vendor": "VectorCloud",
+      "updated_at": "2026-12-23T03:00:00Z",
+      "plans": [
+        { "seats": 5, "tier": "Starter", "priceUsd": 29 },
+        { "seats": 25, "tier": "Pro", "priceUsd": 99 }
+      ]
+    }
+  ],
+  "saasPricingMutated": {
+    "vendor": "VectorCloud",
+    "updated_at": "2026-12-23T04:10:00Z",
+    "views": 2110,
+    "promoHtml": "<div class=\"ad\">Q1 pricing guarantee</div>",
+    "plans": [
+      { "tier": "Starter", "priceUsd": 39, "seats": 5 },
+      { "tier": "Pro", "priceUsd": 99, "seats": 25 }
+    ]
+  },
+  "changeDetectionWatchSpec": {
+    "url": "https://vectorcloud.example/pricing.json",
+    "title": "VectorCloud Pricing Watch",
+    "include_filters": ["json:$.plans[*].priceUsd"],
+    "subtractive_selectors": [".cookie-banner", ".ad-slot"],
+    "ignore_text": ["updated_at", "views"],
+    "time_between_check": { "hours": 1 },
+    "notification_urls": ["json://127.0.0.1:8900/api/v1/ingest/changedetection"]
+  },
+  "changeDetectionWebhook": {
+    "watch_url": "https://vectorcloud.example/pricing.json?utm_source=cd_watch",
+    "watch_title": "VectorCloud Pricing Watch",
+    "watch_uuid": "cd-watch-pricing-001",
+    "current_snapshot": "[39, 99]",
+    "diff": "- 29\n+ 39",
+    "diff_added": "39",
+    "diff_removed": "29",
+    "triggered_text": "Starter plan priceUsd changed: 29 -> 39",
+    "ts": 1798000200
+  }
+}
