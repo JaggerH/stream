@@ -179,7 +179,7 @@ export interface AgentConfig {
  * 所以这个数字有两道闸门：装配期的自检（对不上直接 throw，见 `apply` 里那段）+ `agent.test.ts`
  * 里钉住它的断言。往表里加一格 → 两处都得改，任一处没改都是当场红。
  */
-export const MCP_EXTRAS_DEP_COUNT = 54
+export const MCP_EXTRAS_DEP_COUNT = 55
 
 export const agentPlugin = {
   name: 'agent',
