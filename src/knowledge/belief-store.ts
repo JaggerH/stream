@@ -8,6 +8,7 @@ import {
   type BeliefLifecycle,
   type BeliefTier,
 } from './belief-formula.ts'
+import { detectHistoryIntent } from './history-intent.ts'
 import { bootstrapKnowledgeSchema } from './sqlite-schema.ts'
 
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -27,6 +28,10 @@ export interface Belief {
   lifecycle: BeliefLifecycle
   validFrom: string
   validTo: string | null
+  /** Date/timestamp of the session/document in which this belief was recorded/discussed. */
+  sessionDate: string | null
+  /** Date/timestamp when the underlying event actually occurred (distinct from `sessionDate`). */
+  eventDate: string | null
   recordedAt: string
   lastVerifiedAt: string
   supersededBy: string | null
@@ -50,6 +55,8 @@ export interface BeliefInsertInput {
   lifecycle?: BeliefLifecycle
   validFrom?: string
   validTo?: string | null
+  sessionDate?: string | null
+  eventDate?: string | null
   recordedAt?: string
   lastVerifiedAt?: string
   supersededBy?: string | null
@@ -109,11 +116,34 @@ export interface QueryGraphOptions {
   /** Ingestion-time travel: what did we know at this instant? */
   asOfRecordedAt?: string
   includeSuperseded?: boolean
+  /** Natural-language query used for automatic historical-intent routing. */
+  query?: string
+  /**
+   * Explicitly include (`true`) or suppress (`false`) historical/superseded timeline routing.
+   * When omitted, auto-enabled if `detectHistoryIntent(query).isHistorical` is true.
+   */
+  includeHistory?: boolean
   includeArchived?: boolean
   includeRetracted?: boolean
   minActivation?: number
   nowIso?: string
   limit?: number
+}
+
+export interface QueryGraphMetadata {
+  historyRoutingApplied: boolean
+  matchedTriggers: string[]
+  includeSuperseded: boolean
+}
+
+export type QueryGraphResult = Belief[] & {
+  readonly historyRoutingApplied?: boolean
+  readonly metadata?: QueryGraphMetadata
+}
+
+export interface RenderForInjectionOptions {
+  /** Force timeline rendering (`true`) or standard active rendering (`false`). Auto-detected when omitted. */
+  historyMode?: boolean
 }
 
 interface BeliefRow {
@@ -131,6 +161,8 @@ interface BeliefRow {
   lifecycle: BeliefLifecycle
   valid_from: string
   valid_to: string | null
+  session_date?: string | null
+  event_date?: string | null
   recorded_at: string
   last_verified_at: string
   superseded_by: string | null
@@ -177,6 +209,8 @@ function mapRow(row: BeliefRow): Belief {
     lifecycle: row.lifecycle,
     validFrom: row.valid_from,
     validTo: row.valid_to,
+    sessionDate: row.session_date ?? null,
+    eventDate: row.event_date ?? null,
     recordedAt: row.recorded_at,
     lastVerifiedAt: row.last_verified_at,
     supersededBy: row.superseded_by,
@@ -238,6 +272,8 @@ export class BeliefGraphStore {
       lifecycle: input.lifecycle ?? 'active',
       validFrom,
       validTo: input.validTo ?? null,
+      sessionDate: input.sessionDate ?? null,
+      eventDate: input.eventDate ?? null,
       recordedAt,
       lastVerifiedAt,
       supersededBy: input.supersededBy ?? null,
@@ -249,12 +285,14 @@ export class BeliefGraphStore {
       .prepare(
         `INSERT INTO knowledge_beliefs (
           id, namespace, entity_id, entity_name, relation, claim_text, tier, half_life_days,
-          base_weight, confidence, reuse_count, lifecycle, valid_from, valid_to, recorded_at,
-          last_verified_at, superseded_by, source_signal_ids, camp_tag, metadata_json
+          base_weight, confidence, reuse_count, lifecycle, valid_from, valid_to, session_date,
+          event_date, recorded_at, last_verified_at, superseded_by, source_signal_ids, camp_tag,
+          metadata_json
         ) VALUES (
           @id, @namespace, @entityId, @entityName, @relation, @claimText, @tier, @halfLifeDays,
-          @baseWeight, @confidence, @reuseCount, @lifecycle, @validFrom, @validTo, @recordedAt,
-          @lastVerifiedAt, @supersededBy, @sourceSignalIds, @campTag, @metadataJson
+          @baseWeight, @confidence, @reuseCount, @lifecycle, @validFrom, @validTo, @sessionDate,
+          @eventDate, @recordedAt, @lastVerifiedAt, @supersededBy, @sourceSignalIds, @campTag,
+          @metadataJson
         )`,
       )
       .run({
@@ -272,6 +310,8 @@ export class BeliefGraphStore {
         lifecycle: belief.lifecycle,
         validFrom: belief.validFrom,
         validTo: belief.validTo,
+        sessionDate: belief.sessionDate,
+        eventDate: belief.eventDate,
         recordedAt: belief.recordedAt,
         lastVerifiedAt: belief.lastVerifiedAt,
         supersededBy: belief.supersededBy,
@@ -413,9 +453,20 @@ export class BeliefGraphStore {
     }
   }
 
-  queryGraph(opts: QueryGraphOptions = {}): Belief[] {
+  queryGraphWithMetadata(opts: QueryGraphOptions = {}): {
+    beliefs: QueryGraphResult
+    metadata: QueryGraphMetadata
+  } {
     const clauses: string[] = []
     const params: unknown[] = []
+
+    const intent =
+      opts.query !== undefined
+        ? detectHistoryIntent(opts.query)
+        : { isHistorical: false, matchedTriggers: [] }
+    const historyRoutingApplied =
+      opts.includeHistory === true || (opts.includeHistory !== false && intent.isHistorical)
+    const effectiveIncludeSuperseded = opts.includeSuperseded === true || historyRoutingApplied
 
     if (opts.namespace !== undefined) {
       clauses.push('namespace = ?')
@@ -447,7 +498,13 @@ export class BeliefGraphStore {
     const includeAll = opts.includeSuperseded === true
     const hasTemporal = opts.asOfValidAt !== undefined || opts.asOfRecordedAt !== undefined
     if (!includeAll) {
-      if (hasTemporal) {
+      if (historyRoutingApplied) {
+        const allowed: string[] = ['active', 'stale', 'superseded']
+        if (opts.includeArchived) allowed.push('archived')
+        if (opts.includeRetracted) allowed.push('retracted')
+        clauses.push(`lifecycle IN (${allowed.map(() => '?').join(',')})`)
+        params.push(...allowed)
+      } else if (hasTemporal) {
         // Time travel needs the historically valid superseded row. Archived/retracted stay
         // hidden unless explicitly requested; retracted is also excluded from historical views.
         const allowed: string[] = ['active', 'stale', 'superseded']
@@ -505,33 +562,204 @@ export class BeliefGraphStore {
 
     const limited =
       opts.limit !== undefined && opts.limit >= 0 ? filtered.slice(0, opts.limit) : filtered
-    return limited.map((entry) => entry.belief)
+    const metadata: QueryGraphMetadata = {
+      historyRoutingApplied,
+      matchedTriggers: intent.matchedTriggers,
+      includeSuperseded: effectiveIncludeSuperseded,
+    }
+    const beliefs = limited.map((entry) => entry.belief) as QueryGraphResult
+    // Attach non-enumerable metadata so array equality/JSON serialization stays 100% backward-compatible.
+    Object.defineProperties(beliefs, {
+      historyRoutingApplied: { value: metadata.historyRoutingApplied, enumerable: false },
+      metadata: { value: metadata, enumerable: false },
+    })
+    return { beliefs, metadata }
+  }
+
+  queryGraph(opts: QueryGraphOptions = {}): QueryGraphResult {
+    return this.queryGraphWithMetadata(opts).beliefs
   }
 
   /**
    * Render beliefs as clean Markdown bullets for prompt/agent injection.
    * Internal identifiers (`id`, `entity_id`, `superseded_by`, signal ids) never appear.
+   *
+   * When history mode is active (explicitly via `opts.historyMode`, or automatically when
+   * `beliefs` includes superseded rows or came from a history-routed `queryGraph` call),
+   * superseded + active beliefs are grouped into explicit chronological timelines.
    */
-  renderForInjection(beliefs: Belief[]): string {
-    return beliefs
-      .map((belief) => {
-        const entity = String(belief.entityName ?? '').replace(/\s+/g, ' ').trim()
-        const relation = String(belief.relation ?? 'claim').replace(/\s+/g, ' ').trim()
-        const claim = String(belief.claimText ?? '').replace(/\s+/g, ' ').trim()
-        const parts = [`**${entity}** — ${relation}: ${claim}`]
-        const meta: string[] = []
-        if (Number.isFinite(belief.confidence)) {
-          meta.push(`confidence ${belief.confidence.toFixed(2)}`)
+  renderForInjection(beliefs: Belief[], opts: RenderForInjectionOptions = {}): string {
+    if (beliefs.length === 0) return ''
+
+    const tagged = beliefs as QueryGraphResult
+    const hasSuperseded = beliefs.some((b) => b.lifecycle === 'superseded')
+    const useHistoryMode =
+      opts.historyMode === true ||
+      (opts.historyMode !== false && (hasSuperseded || tagged.historyRoutingApplied === true))
+
+    const clean = (value: unknown): string => String(value ?? '').replace(/\s+/g, ' ').trim()
+    const shortDate = (iso: string | null | undefined): string | null => {
+      if (!iso) return null
+      const trimmed = iso.trim()
+      if (!trimmed) return null
+      return trimmed.slice(0, 10)
+    }
+
+    if (!useHistoryMode) {
+      return beliefs
+        .map((belief) => {
+          const entity = clean(belief.entityName)
+          const relation = clean(belief.relation || 'claim')
+          const claim = clean(belief.claimText)
+          const parts = [`**${entity}** — ${relation}: ${claim}`]
+          const meta: string[] = []
+          if (Number.isFinite(belief.confidence)) {
+            meta.push(`confidence ${belief.confidence.toFixed(2)}`)
+          }
+          const eventDay = shortDate(belief.eventDate)
+          const sessionDay = shortDate(belief.sessionDate)
+          const validDay = shortDate(belief.validFrom)
+          if (eventDay && sessionDay && eventDay !== sessionDay) {
+            meta.push(`event: ${eventDay}, noted: ${sessionDay}`)
+          } else if (eventDay) {
+            meta.push(`event: ${eventDay}`)
+          } else if (sessionDay) {
+            if (validDay && validDay !== sessionDay) {
+              meta.push(`valid from ${validDay}, noted: ${sessionDay}`)
+            } else {
+              meta.push(`noted: ${sessionDay}`)
+            }
+          } else if (validDay) {
+            meta.push(`valid from ${validDay}`)
+          }
+          if (belief.campTag) {
+            meta.push(`camp ${clean(belief.campTag)}`)
+          }
+          if (meta.length > 0) parts.push(`(${meta.join(', ')})`)
+          return `- ${parts.join(' ')}`
+        })
+        .join('\n')
+    }
+
+    const formatHistoryStep = (belief: Belief): string => {
+      const claim = clean(belief.claimText)
+      const validFromDay = shortDate(belief.validFrom) ?? 'unknown'
+      const validToDay = shortDate(belief.validTo)
+      const eventDay = shortDate(belief.eventDate)
+      const sessionDay = shortDate(belief.sessionDate)
+
+      const bracket: string[] = []
+      if (belief.lifecycle === 'superseded') {
+        bracket.push(`valid: ${validFromDay} → ${validToDay ?? 'ended'}`)
+      } else if (validToDay) {
+        bracket.push(`valid: ${validFromDay} → ${validToDay}`)
+      } else {
+        bracket.push(`valid: ${validFromDay} → ${belief.lifecycle}`)
+      }
+
+      if (eventDay && sessionDay && eventDay !== sessionDay) {
+        bracket.push(`event: ${eventDay}, noted: ${sessionDay}`)
+      } else if (eventDay) {
+        bracket.push(`event: ${eventDay}`)
+      } else if (sessionDay) {
+        bracket.push(`noted: ${sessionDay}`)
+      }
+
+      if (belief.lifecycle === 'superseded') {
+        bracket.push('superseded')
+      } else if (validToDay) {
+        bracket.push(belief.lifecycle)
+      }
+
+      if (belief.campTag) {
+        bracket.push(`camp: ${clean(belief.campTag)}`)
+      }
+      return `${claim} [${bracket.join(', ')}]`
+    }
+
+    const chronoCompare = (a: Belief, b: Belief): number => {
+      const aTime = a.eventDate ?? a.validFrom ?? a.sessionDate ?? a.recordedAt
+      const bTime = b.eventDate ?? b.validFrom ?? b.sessionDate ?? b.recordedAt
+      const cmp = aTime.localeCompare(bTime)
+      if (cmp !== 0) return cmp
+      const aSess = a.sessionDate ?? a.recordedAt
+      const bSess = b.sessionDate ?? b.recordedAt
+      return aSess.localeCompare(bSess)
+    }
+
+    const byId = new Map<string, Belief>()
+    const indexById = new Map<string, number>()
+    beliefs.forEach((b, i) => {
+      byId.set(b.id, b)
+      indexById.set(b.id, i)
+    })
+
+    // 1. Reconstruct explicit supersede chains via `supersededBy` (in-memory only; IDs never printed).
+    const hasPredecessor = new Set<string>()
+    for (const b of beliefs) {
+      if (b.supersededBy && byId.has(b.supersededBy) && b.supersededBy !== b.id) {
+        hasPredecessor.add(b.supersededBy)
+      }
+    }
+
+    const visited = new Set<string>()
+    const groups: Array<{ order: number; chain: Belief[] }> = []
+
+    const walkChain = (start: Belief): Belief[] => {
+      const chain: Belief[] = []
+      let curr: Belief | undefined = start
+      while (curr && !visited.has(curr.id)) {
+        visited.add(curr.id)
+        chain.push(curr)
+        curr = curr.supersededBy ? byId.get(curr.supersededBy) : undefined
+      }
+      return chain
+    }
+
+    for (const b of beliefs) {
+      if (visited.has(b.id)) continue
+      if (!hasPredecessor.has(b.id) && b.supersededBy && byId.has(b.supersededBy)) {
+        const chain = walkChain(b)
+        const order = Math.min(...chain.map((node) => indexById.get(node.id) ?? Number.MAX_SAFE_INTEGER))
+        groups.push({ order, chain })
+      }
+    }
+
+    // 2. Group remaining unchained beliefs by (entityName, relation) only when a superseded row is present.
+    const unchained = beliefs.filter((b) => !visited.has(b.id))
+    const bySubjectPredicate = new Map<string, Belief[]>()
+    for (const b of unchained) {
+      const key = `${clean(b.entityName).toLowerCase()}::${clean(b.relation || 'claim').toLowerCase()}`
+      const bucket = bySubjectPredicate.get(key)
+      if (bucket) bucket.push(b)
+      else bySubjectPredicate.set(key, [b])
+    }
+
+    for (const bucket of bySubjectPredicate.values()) {
+      const containsSuperseded = bucket.some((b) => b.lifecycle === 'superseded')
+      if (bucket.length > 1 && containsSuperseded) {
+        const sorted = [...bucket].sort(chronoCompare)
+        const order = Math.min(...sorted.map((node) => indexById.get(node.id) ?? Number.MAX_SAFE_INTEGER))
+        groups.push({ order, chain: sorted })
+      } else {
+        for (const single of bucket) {
+          groups.push({
+            order: indexById.get(single.id) ?? Number.MAX_SAFE_INTEGER,
+            chain: [single],
+          })
         }
-        if (belief.validFrom) {
-          const date = belief.validFrom.slice(0, 10)
-          if (date) meta.push(`valid from ${date}`)
-        }
-        if (belief.campTag) {
-          meta.push(`camp ${String(belief.campTag).replace(/\s+/g, ' ').trim()}`)
-        }
-        if (meta.length > 0) parts.push(`(${meta.join(', ')})`)
-        return `- ${parts.join(' ')}`
+      }
+    }
+
+    groups.sort((a, b) => a.order - b.order)
+
+    return groups
+      .map(({ chain }) => {
+        const head = chain[chain.length - 1]
+        const entity = clean(head.entityName)
+        const relation = clean(head.relation || 'claim')
+        const steps = chain.map(formatHistoryStep).join(' → ')
+        return `- **${entity}** — ${relation}: ${steps}`
       })
       .join('\n')
   }

@@ -231,6 +231,12 @@ function parseBeliefFields(raw: JsonObject): Partial<BeliefInsertInput> {
   const validTo = optionalNullableString(raw, ['validTo', 'valid_to'], 'validTo')
   if (validTo !== undefined) out.validTo = validTo
 
+  const sessionDate = optionalNullableString(raw, ['sessionDate', 'session_date'], 'sessionDate')
+  if (sessionDate !== undefined) out.sessionDate = sessionDate
+
+  const eventDate = optionalNullableString(raw, ['eventDate', 'event_date'], 'eventDate')
+  if (eventDate !== undefined) out.eventDate = eventDate
+
   const recordedAt = optionalString(raw, ['recordedAt', 'recorded_at'], 'recordedAt')
   if (recordedAt !== undefined) out.recordedAt = recordedAt
 
@@ -1057,7 +1063,7 @@ export function mountMiddlewareRoutes(app: Hono, deps: MiddlewareRoutesDeps): vo
     return c.json({ ok: true, action: 'reinforce', data: reinforced })
   }))
 
-  app.get('/api/v1/graph/beliefs', handle((c) => {
+  const handleGraphQuery = handle((c) => {
     const query = c.req.query()
     try {
       const opts: Parameters<KnowledgeMiddlewareStore['beliefs']['queryGraph']>[0] = {}
@@ -1069,6 +1075,11 @@ export function mountMiddlewareRoutes(app: Hono, deps: MiddlewareRoutesDeps): vo
       if (entityQuery) opts.entityQuery = entityQuery
       const campTag = query.campTag?.trim()
       if (campTag) opts.campTag = campTag
+      const userQuery = query.query?.trim()
+      if (userQuery) opts.query = userQuery
+      const includeHistoryRaw = query.includeHistory ?? query.include_history
+      const includeHistory = parseBooleanParam(includeHistoryRaw, 'includeHistory')
+      if (includeHistory !== undefined) opts.includeHistory = includeHistory
       const asOfValidAt = query.asOfValidAt?.trim()
       if (asOfValidAt) opts.asOfValidAt = parseTimestamp(asOfValidAt, 'asOfValidAt')
       const asOfRecordedAt = query.asOfRecordedAt?.trim()
@@ -1089,17 +1100,22 @@ export function mountMiddlewareRoutes(app: Hono, deps: MiddlewareRoutesDeps): vo
         return fail(c, 400, 'format must be "json" or "markdown"')
       }
 
-      const beliefs = knowledge.beliefs.queryGraph(opts)
+      const { beliefs, metadata } = knowledge.beliefs.queryGraphWithMetadata(opts)
       if (formatRaw === 'markdown') {
-        const markdown = knowledge.beliefs.renderForInjection(beliefs)
-        return c.json({ ok: true, format: 'markdown', data: markdown })
+        const markdown = knowledge.beliefs.renderForInjection(beliefs, {
+          historyMode: metadata.historyRoutingApplied,
+        })
+        return c.json({ ok: true, format: 'markdown', data: markdown, meta: metadata })
       }
-      return c.json({ ok: true, format: 'json', data: beliefs })
+      return c.json({ ok: true, format: 'json', data: beliefs, meta: metadata })
     } catch (error) {
       if (error instanceof RouteInputError) return fail(c, 400, error.message)
       return fail(c, 400, errorMessage(error))
     }
-  }))
+  })
+
+  app.get('/api/v1/graph/beliefs', handleGraphQuery)
+  app.get('/api/v1/knowledge/graph', handleGraphQuery)
 
   app.post('/api/v1/graph/decay', handle(async (c) => {
     const body = await readJsonObject(c)

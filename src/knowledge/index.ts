@@ -13,6 +13,8 @@ import {
 
 export * from './sqlite-schema.ts'
 export * from './belief-formula.ts'
+export * from './history-intent.ts'
+export * from './relative-date.ts'
 export * from './belief-store.ts'
 export * from './schema-validator.ts'
 export * from './record-store.ts'
