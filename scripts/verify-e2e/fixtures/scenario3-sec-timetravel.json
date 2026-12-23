@@ -1,0 +1,163 @@
+{
+  "description": "Deterministic US Equities SEC Filings quarterly time-travel replay + VC portfolio pitfall fixtures.",
+  "beliefs": {
+    "nvdaQ2": {
+      "id": "belief-nvda-q2-fy27-internal-uuid-11111111-2222-3333-4444-555555555555",
+      "namespace": "capital_gradient_sec",
+      "entityId": "cik:0001045810",
+      "entityName": "NVIDIA",
+      "relation": "non_marketable_equity_securities",
+      "claimText": "NVIDIA Q2 FY27 non-marketable equity securities carrying value was $22.25B (10-Q Note 6)",
+      "tier": "structural",
+      "confidence": 0.98,
+      "validFrom": "2026-08-26T00:00:00Z",
+      "eventDate": "2026-08-26",
+      "sessionDate": "2026-08-27",
+      "recordedAt": "2026-08-27T10:00:00Z",
+      "lastVerifiedAt": "2026-08-27T10:00:00Z",
+      "sourceSignalIds": ["sec:0001045810-26-000088"],
+      "metadata": {
+        "provenanceUrl": "https://www.sec.gov/Archives/edgar/data/1045810/000104581026000088/nvda-20260726.htm",
+        "form": "10-Q",
+        "fiscalQuarter": "Q2 FY27"
+      }
+    },
+    "nvdaQ3": {
+      "id": "belief-nvda-q3-fy27-internal-uuid-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+      "claimText": "NVIDIA Q3 FY27 non-marketable equity securities carrying value rose to $47.90B (10-Q Note 6)",
+      "tier": "structural",
+      "confidence": 0.99,
+      "validFrom": "2026-12-09T00:00:00Z",
+      "eventDate": "2026-12-09",
+      "sessionDate": "2026-12-10",
+      "recordedAt": "2026-12-10T09:30:00Z",
+      "lastVerifiedAt": "2026-12-10T09:30:00Z",
+      "sourceSignalIds": ["sec:0001045810-26-000142"],
+      "metadata": {
+        "provenanceUrl": "https://www.sec.gov/Archives/edgar/data/1045810/000104581026000142/nvda-20261025.htm",
+        "form": "10-Q",
+        "fiscalQuarter": "Q3 FY27"
+      }
+    },
+    "metaHyperion": {
+      "id": "belief-meta-hyperion-internal-uuid-66666666-7777-8888-9999-000000000000",
+      "namespace": "capital_gradient_sec",
+      "entityId": "cik:0001326801",
+      "entityName": "Meta Platforms",
+      "relation": "ai_infra_joint_venture",
+      "claimText": "Meta 10-Q disclosed the Hyperion AI data center joint venture financing structure with external infrastructure partners",
+      "tier": "structural",
+      "confidence": 0.97,
+      "validFrom": "2026-10-30T00:00:00Z",
+      "eventDate": "2026-10-30",
+      "sessionDate": "2026-10-31",
+      "recordedAt": "2026-10-31T08:00:00Z",
+      "lastVerifiedAt": "2026-10-31T08:00:00Z",
+      "sourceSignalIds": ["sec:0001326801-26-000091"],
+      "metadata": {
+        "provenanceUrl": "https://www.sec.gov/Archives/edgar/data/1045810/meta-hyperion-10q.htm",
+        "officialProvenanceUrl": "https://www.sec.gov/Archives/edgar/data/1326801/000132680126000091/meta-20260930.htm",
+        "form": "10-Q"
+      }
+    },
+    "amazonOpenAi": {
+      "id": "belief-amzn-openai-internal-uuid-12345678-1234-1234-1234-1234567890ab",
+      "namespace": "capital_gradient_sec",
+      "entityId": "cik:0001018724",
+      "entityName": "Amazon",
+      "relation": "strategic_ai_partnership",
+      "claimText": "Amazon 8-K disclosed multi-year AWS compute and strategic AI commercial agreement referencing OpenAI workload commitments",
+      "tier": "structural",
+      "confidence": 0.96,
+      "validFrom": "2026-11-18T00:00:00Z",
+      "eventDate": "2026-11-18",
+      "sessionDate": "2026-11-19",
+      "recordedAt": "2026-11-19T07:45:00Z",
+      "lastVerifiedAt": "2026-11-19T07:45:00Z",
+      "sourceSignalIds": ["sec:0001018724-26-000077"],
+      "metadata": {
+        "provenanceUrl": "https://www.sec.gov/Archives/edgar/data/1018724/000101872426000077/amzn-8k.htm",
+        "form": "8-K"
+      }
+    }
+  },
+  "queries": {
+    "currentEn": "What is NVIDIA's current non-marketable equity value?",
+    "historyZh": "相比上一季 NVIDIA 非上市股权总额变化了多少？之前是多少？",
+    "historyEn": "How did NVIDIA's non-marketable equity change compared to the previous quarter?"
+  },
+  "vcPortfolios": {
+    "nventuresPrevious": [
+      {
+        "companyName": "CoreWeave",
+        "websiteUrl": "https://www.coreweave.com/",
+        "sector": "AI Infrastructure",
+        "stage": "Growth",
+        "modified": "2026-11-01T00:00:00Z",
+        "event_date": "2023-04-20"
+      },
+      {
+        "companyName": "Mistral AI",
+        "websiteUrl": "https://mistral.ai/",
+        "sector": "Foundation Models",
+        "stage": "Series B",
+        "modified": "2026-11-01T00:00:00Z",
+        "event_date": "2024-06-11"
+      }
+    ],
+    "nventuresCurrent": [
+      {
+        "companyName": "CoreWeave",
+        "websiteUrl": "https://www.coreweave.com/",
+        "sector": "AI Infrastructure",
+        "stage": "Growth",
+        "modified": "2026-12-22T12:00:00Z",
+        "event_date": "2023-04-20"
+      },
+      {
+        "companyName": "Mistral AI",
+        "websiteUrl": "https://mistral.ai/",
+        "sector": "Foundation Models",
+        "stage": "Series B",
+        "modified": "2026-12-22T12:00:00Z",
+        "event_date": "2024-06-11"
+      },
+      {
+        "companyName": "Reflection AI",
+        "websiteUrl": "https://reflection.ai/",
+        "sector": "Autonomous Coding",
+        "stage": "Series A",
+        "modified": "2026-12-22T12:00:00Z",
+        "event_date": "2026-12-15"
+      }
+    ],
+    "gvPrevious": [
+      { "rawName": "Flatiron Health*", "websiteUrl": "https://flatiron.com/", "sector": "Life Sciences" },
+      { "rawName": "Stripe", "websiteUrl": "https://stripe.com/", "sector": "Fintech" },
+      { "rawName": "Verge Genomics", "websiteUrl": "https://vergegenomics.com/", "sector": "Biotech" }
+    ],
+    "gvCurrent": [
+      { "rawName": "Flatiron Health", "websiteUrl": "https://flatiron.com/", "sector": "Life Sciences" },
+      { "rawName": "Stripe*", "websiteUrl": "https://stripe.com/", "sector": "Fintech" },
+      { "rawName": "Verge Genomics", "websiteUrl": "https://vergegenomics.com/", "sector": "Biotech" }
+    ],
+    "m12Previous": [
+      {
+        "companyName": "d-Matrix",
+        "websiteUrl": "https://www.d-matrix.ai/",
+        "sector": "AI Silicon",
+        "event_date": "2023-09-06",
+        "modified": "2026-11-10T04:00:00Z"
+      }
+    ],
+    "m12Current": [
+      {
+        "companyName": "d-Matrix",
+        "websiteUrl": "https://www.d-matrix.ai/",
+        "sector": "AI Silicon",
+        "event_date": "2023-09-06",
+        "modified": "2026-12-22T23:59:59Z"
+      }
+    ]
+  }
+}

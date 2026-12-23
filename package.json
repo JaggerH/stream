@@ -23,6 +23,7 @@
     "gen:ad-fixtures": "tsx scripts/gen-ad-fixtures.ts",
     "recipe:absorb": "node scripts/recipe-absorb.mjs",
     "packages:bundle": "node scripts/bundle-code-packages.mjs",
+    "verify:e2e": "tsx scripts/verify-e2e-suite.ts",
     "typecheck": "tsc --noEmit",
     "test": "scripts/qrun.sh node_modules/.bin/vitest run",
     "test:tmp-residue": "node scripts/check-tmp-residue.mjs",

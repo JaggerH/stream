@@ -1,0 +1,299 @@
+{
+  "description": "Deterministic Bug Hunter catalog & security commit fixtures modeled on Immunefi, Cantina, Sherlock, CodeHawks, and GitHub security-path commits.",
+  "baselineCatalog": [
+    {
+      "id": "immunefi:raydium",
+      "platform": "immunefi",
+      "project": "Raydium",
+      "status": "live",
+      "isPaused": false,
+      "inviteOnly": false,
+      "isDepositPool": false,
+      "features": ["Triaged by Immunefi"],
+      "maxBounty": 2300000,
+      "scope": [
+        "https://github.com/raydium-io/raydium-clmm",
+        "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK"
+      ],
+      "updatedDate": "2026-12-20T01:00:00Z",
+      "description": "Raydium AMM and CLMM bug bounty program on Solana."
+    },
+    {
+      "id": "immunefi:aether-vault",
+      "platform": "immunefi",
+      "project": "Aether Vault",
+      "status": "live",
+      "isPaused": false,
+      "inviteOnly": false,
+      "isDepositPool": false,
+      "features": ["PoC Required"],
+      "maxBounty": 100000,
+      "scope": [
+        "0x1111111111111111111111111111111111111111"
+      ],
+      "updatedDate": "2026-12-18T12:00:00Z",
+      "description": "Cross-chain yield vault."
+    },
+    {
+      "id": "sherlock:hyperbridge-v2",
+      "platform": "sherlock",
+      "project": "Hyperbridge V2",
+      "status": "paused",
+      "isPaused": true,
+      "inviteOnly": false,
+      "isDepositPool": false,
+      "features": [],
+      "maxBounty": 150000,
+      "scope": [
+        "0x2222222222222222222222222222222222222222"
+      ],
+      "updatedDate": "2026-12-19T08:00:00Z",
+      "description": "Optimistic state proof bridge."
+    },
+    {
+      "id": "codehawks:lending-core",
+      "platform": "codehawks",
+      "project": "Lending Core",
+      "status": "live",
+      "isPaused": false,
+      "inviteOnly": false,
+      "isDepositPool": false,
+      "features": [],
+      "maxBounty": 75000,
+      "scope": [
+        "0x3333333333333333333333333333333333333333"
+      ],
+      "updatedDate": "2026-12-19T09:00:00Z",
+      "description": "Isolated lending pools."
+    }
+  ],
+  "jitterOnlyCatalog": [
+    {
+      "description": "Raydium AMM & CLMM bug bounty program — refreshed marketing copy!",
+      "updatedDate": "2026-12-23T04:00:00Z",
+      "scope": [
+        "https://github.com/raydium-io/raydium-clmm",
+        "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK"
+      ],
+      "maxBounty": 2300000,
+      "features": ["Triaged by Immunefi"],
+      "isDepositPool": false,
+      "inviteOnly": false,
+      "isPaused": false,
+      "status": "live",
+      "project": "Raydium",
+      "platform": "immunefi",
+      "id": "immunefi:raydium"
+    },
+    {
+      "updatedDate": "2026-12-23T04:00:00Z",
+      "id": "immunefi:aether-vault",
+      "platform": "immunefi",
+      "project": "Aether Vault",
+      "status": "live",
+      "isPaused": false,
+      "inviteOnly": false,
+      "isDepositPool": false,
+      "features": ["PoC Required"],
+      "maxBounty": 100000,
+      "scope": [
+        "0x1111111111111111111111111111111111111111"
+      ],
+      "description": "Cross-chain yield vault — minor copy edit."
+    },
+    {
+      "id": "codehawks:lending-core",
+      "platform": "codehawks",
+      "project": "Lending Core",
+      "status": "live",
+      "isPaused": false,
+      "inviteOnly": false,
+      "isDepositPool": false,
+      "features": [],
+      "maxBounty": 75000,
+      "scope": [
+        "0x3333333333333333333333333333333333333333"
+      ],
+      "updatedDate": "2026-12-23T04:00:00Z",
+      "description": "Isolated lending pools — refreshed banner text."
+    },
+    {
+      "id": "cantina:noise-paused",
+      "platform": "cantina",
+      "project": "Paused Noise Protocol",
+      "status": "paused",
+      "isPaused": true,
+      "inviteOnly": false,
+      "isDepositPool": false,
+      "features": [],
+      "maxBounty": 50000,
+      "scope": ["0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"],
+      "updatedDate": "2026-12-23T04:00:00Z",
+      "description": "Paused program must be filtered out."
+    },
+    {
+      "id": "cantina:noise-invite-only",
+      "platform": "cantina",
+      "project": "Invite Only Private Audit",
+      "status": "live",
+      "isPaused": false,
+      "inviteOnly": true,
+      "isDepositPool": false,
+      "features": [],
+      "maxBounty": 300000,
+      "scope": ["0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+      "updatedDate": "2026-12-23T04:00:00Z",
+      "description": "Invite-only competition must be filtered out."
+    },
+    {
+      "id": "immunefi:noise-pay-to-submit",
+      "platform": "immunefi",
+      "project": "Paywalled Submission Pool",
+      "status": "live",
+      "isPaused": false,
+      "inviteOnly": false,
+      "isDepositPool": false,
+      "features": ["Pay to Submit"],
+      "maxBounty": 200000,
+      "scope": ["0xcccccccccccccccccccccccccccccccccccccccc"],
+      "updatedDate": "2026-12-23T04:00:00Z",
+      "description": "Pay-to-submit must be filtered out."
+    },
+    {
+      "id": "cantina:noise-deposit-pool",
+      "platform": "cantina",
+      "project": "USDC Reward Deposit Pool",
+      "status": "live",
+      "isPaused": false,
+      "inviteOnly": false,
+      "isDepositPool": true,
+      "features": ["Deposit Pool"],
+      "maxBounty": 500000,
+      "scope": ["0xdddddddddddddddddddddddddddddddddddddddd"],
+      "updatedDate": "2026-12-23T04:00:00Z",
+      "description": "Deposit pool entry must be filtered out."
+    }
+  ],
+  "mutatedCatalog": [
+    {
+      "id": "immunefi:raydium",
+      "platform": "immunefi",
+      "project": "Raydium",
+      "status": "live",
+      "isPaused": false,
+      "inviteOnly": false,
+      "isDepositPool": false,
+      "features": ["Triaged by Immunefi"],
+      "maxBounty": 2300000,
+      "scope": [
+        "https://github.com/raydium-io/raydium-clmm",
+        "CAMMCzo5YL8w4VFF8KVHrK22GGUsp5VTaW7grrKgrWqK"
+      ],
+      "updatedDate": "2026-12-23T04:10:00Z",
+      "description": "Raydium copy changed again — still zero alert."
+    },
+    {
+      "id": "cantina:zero-knowledge-rollup-audit",
+      "platform": "cantina",
+      "project": "ZK Rollup Prover Competition",
+      "status": "upcoming",
+      "isPaused": false,
+      "inviteOnly": false,
+      "isDepositPool": false,
+      "features": ["Public Competition"],
+      "maxBounty": 400000,
+      "scope": [
+        "https://github.com/zk-rollup/prover-contracts",
+        "0x9999999999999999999999999999999999999999"
+      ],
+      "updatedDate": "2026-12-23T04:10:00Z",
+      "description": "New UPCOMING high-value audit competition."
+    },
+    {
+      "id": "immunefi:aether-vault",
+      "platform": "immunefi",
+      "project": "Aether Vault",
+      "status": "live",
+      "isPaused": false,
+      "inviteOnly": false,
+      "isDepositPool": false,
+      "features": ["PoC Required"],
+      "maxBounty": 250000,
+      "scope": [
+        "0x1111111111111111111111111111111111111111"
+      ],
+      "updatedDate": "2026-12-23T04:10:00Z",
+      "description": "Bounty cap increased $100k -> $250k."
+    },
+    {
+      "id": "sherlock:hyperbridge-v2",
+      "platform": "sherlock",
+      "project": "Hyperbridge V2",
+      "status": "live",
+      "isPaused": false,
+      "inviteOnly": false,
+      "isDepositPool": false,
+      "features": [],
+      "maxBounty": 150000,
+      "scope": [
+        "0x2222222222222222222222222222222222222222"
+      ],
+      "updatedDate": "2026-12-23T04:10:00Z",
+      "description": "Status flipped from paused -> live."
+    },
+    {
+      "id": "codehawks:lending-core",
+      "platform": "codehawks",
+      "project": "Lending Core",
+      "status": "live",
+      "isPaused": false,
+      "inviteOnly": false,
+      "isDepositPool": false,
+      "features": [],
+      "maxBounty": 75000,
+      "scope": [
+        "0x3333333333333333333333333333333333333333",
+        "0x4444444444444444444444444444444444444444"
+      ],
+      "updatedDate": "2026-12-23T04:10:00Z",
+      "description": "New VaultProxy contract address added to scope."
+    },
+    {
+      "id": "cantina:noise-paused-2",
+      "platform": "cantina",
+      "project": "Still Paused",
+      "status": "paused",
+      "isPaused": true,
+      "inviteOnly": false,
+      "isDepositPool": false,
+      "features": [],
+      "maxBounty": 80000,
+      "scope": ["0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"],
+      "updatedDate": "2026-12-23T04:10:00Z",
+      "description": "Should remain filtered."
+    }
+  ],
+  "githubCommits": [
+    {
+      "sha": "a1b2c3d4e5f60001",
+      "repo": "aether-protocol/vault-v3",
+      "message": "fix(vault): tighten withdraw accounting check on flash-loan callback",
+      "files": ["contracts/Vault.sol", "contracts/interfaces/IVault.sol"],
+      "committedAt": "2026-12-23T03:50:00Z"
+    },
+    {
+      "sha": "a1b2c3d4e5f60002",
+      "repo": "aether-protocol/vault-v3",
+      "message": "docs: update architecture diagram and deployment notes",
+      "files": ["docs/README.md"],
+      "committedAt": "2026-12-23T03:52:00Z"
+    },
+    {
+      "sha": "a1b2c3d4e5f60003",
+      "repo": "aether-protocol/relayer",
+      "message": "test: stabilize flaky mock assertion in relayer suite",
+      "files": ["pkg/relayer/foo_test.go"],
+      "committedAt": "2026-12-23T03:55:00Z"
+    }
+  ]
+}

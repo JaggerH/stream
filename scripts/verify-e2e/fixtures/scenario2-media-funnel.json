@@ -1,0 +1,164 @@
+{
+  "description": "Deterministic Capital Gradient / self-media daily 'verify primary source' funnel fixtures.",
+  "articles": {
+    "nvidiaNewsroom": {
+      "url": "https://nvidianews.nvidia.com/news/nvidia-blackwell-ultra-rack-scale-ai-factories",
+      "html": "<!doctype html><html><head><title>NVIDIA Announces Blackwell Ultra AI Factory Rack Architecture</title><meta property=\"article:published_time\" content=\"2026-12-22T14:00:00Z\" /><meta name=\"author\" content=\"NVIDIA Newsroom\" /></head><body><nav><a href=\"/\">Home</a><a href=\"/news\">News</a></nav><article><h1>NVIDIA Announces Blackwell Ultra AI Factory Rack Architecture</h1><p>SANTA CLARA, Calif. — NVIDIA today introduced the Blackwell Ultra NVL72 rack-scale platform engineered for high-throughput reasoning inference and frontier model training across sovereign and hyperscale AI factories.</p><p>Advertisement</p><p>The updated platform delivers 1.5x higher FP4 compute density and 288GB of HBM3e memory per GPU, allowing inference operators to serve long-context reasoning workloads with significantly lower cost per million tokens.</p><p>Cloud service providers including Microsoft Azure, Amazon Web Services, Google Cloud, and Oracle Cloud Infrastructure confirmed initial production deployments beginning in the second half of the fiscal year, backed by Spectrum-X Ethernet networking.</p></article><footer>Copyright 2026 NVIDIA Corporation</footer></body></html>"
+    },
+    "adblockTrap": {
+      "url": "https://paywalled-aggregator.example/story/nvidia-rumor",
+      "html": "<!doctype html><html><head><title>Story</title></head><body><article><h1>Notice</h1><p>A required part of this site couldn't load. Please disable your ad blocker and enable JavaScript to continue reading this article.</p></article></body></html>"
+    },
+    "loaderShellTrap": {
+      "url": "https://empty-spa-news.example/article/9912",
+      "html": "<!doctype html><html><head><title>Loading</title></head><body><main><p>Home</p><p>Markets</p><p>Sign in or register</p><p>loader.svg</p><p>Privacy Policy</p><p>Terms of Service</p><p>© 2026 Empty News Media. All rights reserved.</p></main></body></html>"
+    }
+  },
+  "capitalGradientCustomDomains": [
+    "a16z.news",
+    "sequoiacap.com",
+    "semianalysis.com",
+    "ark-funds.com"
+  ],
+  "attributionClusters": [
+    {
+      "name": "nvidia_from_hn_and_telegram",
+      "expectedReason": "official_domain",
+      "expectedPrimaryDomain": "nvidianews.nvidia.com",
+      "signals": [
+        {
+          "signalId": "sig_tg_nvda",
+          "sourceId": "telegram:ai_flash",
+          "sourceKind": "telegram",
+          "url": "https://t.me/ai_flash/4821",
+          "publishedAt": "2026-12-22T14:05:00Z",
+          "bodyText": "Breaking: NVIDIA Blackwell Ultra NVL72 official announcement: https://nvidianews.nvidia.com/news/nvidia-blackwell-ultra-rack-scale-ai-factories?utm_source=tg"
+        },
+        {
+          "signalId": "sig_hn_nvda",
+          "sourceId": "hn:frontpage",
+          "url": "https://hn.algolia.com/item?id=42900111",
+          "outboundUrl": "https://nvidianews.nvidia.com/news/nvidia-blackwell-ultra-rack-scale-ai-factories",
+          "publishedAt": "2026-12-22T14:02:00Z"
+        }
+      ]
+    },
+    {
+      "name": "microsoft_from_aggregator",
+      "expectedReason": "official_domain",
+      "expectedPrimaryDomain": "blogs.microsoft.com",
+      "signals": [
+        {
+          "signalId": "sig_agg_msft",
+          "sourceId": "reddit:LocalLLaMA",
+          "url": "https://reddit.com/r/LocalLLaMA/comments/abc123/msft_datacenter_capex/",
+          "outboundUrl": "https://blogs.microsoft.com/blog/2026/12/22/ai-infrastructure-expansion/",
+          "publishedAt": "2026-12-22T15:00:00Z"
+        }
+      ]
+    },
+    {
+      "name": "sec_from_telegram",
+      "expectedReason": "official_domain",
+      "expectedPrimaryDomain": "sec.gov",
+      "signals": [
+        {
+          "signalId": "sig_tg_sec",
+          "sourceId": "telegram:equities_wire",
+          "url": "https://t.me/equities_wire/9042",
+          "publishedAt": "2026-12-22T16:10:00Z",
+          "bodyText": "New 8-K filed with SEC: https://www.sec.gov/Archives/edgar/data/1045810/000104581026000112/nvda-8k.htm"
+        }
+      ]
+    },
+    {
+      "name": "a16z_custom_preset_from_aggregator",
+      "expectedReason": "official_domain",
+      "expectedPrimaryDomain": "a16z.news",
+      "signals": [
+        {
+          "signalId": "sig_tm_a16z",
+          "sourceId": "techmeme:frontpage",
+          "url": "https://techmeme.com/261222/p12",
+          "outboundUrl": "https://www.a16z.news/p/ai-infrastructure-capital-cycle-2027?utm_source=techmeme",
+          "publishedAt": "2026-12-22T17:00:00Z"
+        }
+      ]
+    },
+    {
+      "name": "independent_analyst_outbound_primary",
+      "expectedReason": "outbound_primary",
+      "expectedPrimaryDomain": "stratechery.com",
+      "signals": [
+        {
+          "signalId": "sig_hn_stratechery",
+          "sourceId": "hn:frontpage",
+          "url": "https://hn.algolia.com/item?id=42900999",
+          "outboundUrl": "https://stratechery.com/2026/ai-capex-and-silicon-margins/?utm_source=hn",
+          "publishedAt": "2026-12-22T18:00:00Z"
+        }
+      ]
+    }
+  ],
+  "seenLedgerBatch": [
+    {
+      "signalId": "s1",
+      "sourceId": "nvidia-newsroom",
+      "title": "NVIDIA Announces Blackwell Ultra",
+      "canonicalUrl": "https://nvidianews.nvidia.com/news/nvidia-blackwell-ultra-rack-scale-ai-factories"
+    },
+    {
+      "signalId": "s2",
+      "sourceId": "twitter-relay",
+      "title": "NVIDIA Announces Blackwell Ultra (UTM duplicate)",
+      "canonicalUrl": "https://nvidianews.nvidia.com/news/nvidia-blackwell-ultra-rack-scale-ai-factories?utm_source=twitter&utm_medium=social&utm_campaign=launch&ref=feed"
+    },
+    {
+      "signalId": "s3",
+      "sourceId": "sequoia-feed",
+      "title": "Sequoia AI Supply Chain Memo",
+      "canonicalUrl": "https://www.sequoiacap.com/article/ai-supply-chain-2027/"
+    }
+  ],
+  "antiOverMergeCases": {
+    "shouldVetoGroup": [
+      {
+        "signalId": "m_roundup",
+        "sourceId": "tech-digest",
+        "title": "NVIDIA Blackwell Ultra and Vera Rubin Release Overview",
+        "bodyText": "NVIDIA released two new AI rack architectures in its annual hardware overview digest.",
+        "canonicalUrl": "https://digest.example/nvidia-release-overview"
+      },
+      {
+        "signalId": "m_critique",
+        "sourceId": "semianalysis",
+        "title": "Deep-Dive Critique: Blackwell Ultra Memory Wall Benchmark Analysis",
+        "bodyText": "An independent deep-dive benchmark critique examining HBM3e packaging yield and power bottlenecks.",
+        "canonicalUrl": "https://www.semianalysis.com/p/blackwell-ultra-memory-wall-critique"
+      }
+    ],
+    "shouldAllowBilingualGroup": [
+      {
+        "signalId": "b_en",
+        "sourceId": "nvidianews",
+        "title": "NVIDIA Announces Blackwell Ultra NVL72 Platform",
+        "bodyText": "NVIDIA officially announced the Blackwell Ultra NVL72 platform for AI factories.",
+        "canonicalUrl": "https://nvidianews.nvidia.com/news/blackwell-ultra-nvl72"
+      },
+      {
+        "signalId": "b_zh",
+        "sourceId": "zh-tech-wire",
+        "title": "英伟达正式发布 Blackwell Ultra NVL72 平台",
+        "bodyText": "英伟达正式发布面向 AI 工厂的 Blackwell Ultra NVL72 平台。",
+        "canonicalUrl": "https://zh-wire.example/nvidia-blackwell-ultra-nvl72"
+      }
+    ]
+  },
+  "arkkCsvPrevious": "date,fund,company,ticker,cusip,shares,market value ($),weight (%)\n12/21/2026,ARKK,TESLA INC,TSLA,88160R101,3100000,\"$992,000,000.00\",10.42%\n12/21/2026,ARKK,PALANTIR TECHNOLOGIES INC,PLTR,69608A108,8200000,\"$615,000,000.00\",6.45%\n12/21/2026,ARKK,NVIDIA CORP,NVDA,67066G104,1200000,\"$168,000,000.00\",1.76%\n",
+  "arkkCsvCurrent": "date,fund,company,ticker,cusip,shares,market value ($),weight (%)\n12/22/2026,ARKK,TESLA INC,TSLA,88160R101,3100000,\"$992,000,000.00\",10.42%\n12/22/2026,ARKK,PALANTIR TECHNOLOGIES INC,PLTR,69608A108,7900000,\"$592,500,000.00\",6.21%\n12/22/2026,ARKK,NVIDIA CORP,NVDA,67066G104,1450000,\"$203,000,000.00\",2.13%\n12/22/2026,ARKK,TEMPUS AI INC,TEM,88023B103,450000,\"$27,000,000.00\",0.28%\n",
+  "portfolioTruncation": {
+    "previousRowCount": 905,
+    "truncatedRowCount": 21,
+    "minRetentionRatio": 0.5
+  }
+}
