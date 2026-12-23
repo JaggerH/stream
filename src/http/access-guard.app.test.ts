@@ -3,6 +3,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { Hono } from 'hono'
 import { createHttpApiFixture, type HttpApiFixture } from './__fixtures__/app-harness.ts'
+import { UNAUTHORIZED_REMOTE_MESSAGE } from './access-guard.ts'
 
 const TOKEN = 'c'.repeat(64)
 const EXT_ID = 'dmhlfkdjljnilhnfajjpaobehenbokij'
@@ -44,10 +45,16 @@ const req = (
 }
 
 describe('/api/* 的门 —— 来源维度（本机免密 / 外来要 token）', () => {
-  it('放行本机，拦住不带凭证的局域网访问', async () => {
+  it('放行本机，拦住不带凭证的局域网访问并给出 headless Bearer 引导', async () => {
     const app = build()
     expect((await req(app, '/api/__probe', { address: '127.0.0.1' })).status).toBe(200)
-    expect((await req(app, '/api/__probe', { address: '10.9.8.21', host: '10.9.8.21:8900' })).status).toBe(401)
+    const denied = await req(app, '/api/__probe', { address: '10.9.8.21', host: '10.9.8.21:8900' })
+    expect(denied.status).toBe(401)
+    const body = (await denied.json()) as { error: { code: string; message: string } }
+    expect(body.error.code).toBe('unauthorized')
+    expect(body.error.message).toBe(UNAUTHORIZED_REMOTE_MESSAGE)
+    expect(body.error.message).toContain('STREAM_API_TOKEN')
+    expect(body.error.message).not.toContain('设置页')
   })
 
   it('局域网带对 token 就放行，带错的照拦', async () => {
@@ -160,7 +167,7 @@ describe('/api/* 的门 —— 别的口上的页面（trustedOrigins 接线）'
 describe('/api/* 的门 —— 覆盖面', () => {
   it('豁免的那几条仍然不需要凭证——它们正是连不上时要用的', async () => {
     const app = build()
-    for (const path of ['/api/health', '/api/ext/relay-status', '/api/browser-capability']) {
+    for (const path of ['/api/health', '/api/v1/openapi.json', '/llms.txt', '/api/ext/relay-status', '/api/browser-capability']) {
       const r = await req(app, path, { address: '10.9.8.21', host: '10.9.8.21:8900' })
       expect(r.status).not.toBe(401)
     }

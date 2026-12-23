@@ -75,6 +75,26 @@ CREATE INDEX IF NOT EXISTS idx_knowledge_records_schema_key_latest
 
 CREATE INDEX IF NOT EXISTS idx_knowledge_records_schema_updated
   ON knowledge_records(schema_id, updated_at);
+
+CREATE TABLE IF NOT EXISTS imported_sources (
+  source_id TEXT PRIMARY KEY,
+  format TEXT NOT NULL,
+  name TEXT NOT NULL,
+  adapter TEXT NOT NULL,
+  url TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  credibility_tier INTEGER,
+  camp_tag TEXT,
+  tags_json TEXT NOT NULL DEFAULT '[]',
+  poll_interval_minutes INTEGER,
+  meta_json TEXT NOT NULL DEFAULT '{}',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  imported_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_imported_sources_format_kind_enabled
+  ON imported_sources(format, kind, enabled);
 `
 
 /** Create all L3 tables/indexes if they do not exist. Idempotent. */

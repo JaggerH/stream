@@ -212,3 +212,26 @@ describe('loadConfig：音乐下载目录缺省落在 Stream 根目录下', () =
     expect(loadConfig(write('vault_enabled: true\n')).audio_archive_root).toBe('/srv/music')
   })
 })
+
+describe('loadConfig：STREAM_API_TOKEN 优先级高于 config.yaml api_token', () => {
+  let dir: string
+  const savedToken = process.env.STREAM_API_TOKEN
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'stream-cfg-token-'))
+    delete process.env.STREAM_API_TOKEN
+  })
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true })
+    if (savedToken === undefined) delete process.env.STREAM_API_TOKEN; else process.env.STREAM_API_TOKEN = savedToken
+  })
+  const write = (yaml: string): string => { const p = join(dir, 'config.yaml'); writeFileSync(p, yaml); return p }
+
+  it('STREAM_API_TOKEN 存在时覆盖 config.yaml 的 api_token', () => {
+    process.env.STREAM_API_TOKEN = 'env-token-wins'
+    expect(loadConfig(write('api_token: yaml-token\n')).api_token).toBe('env-token-wins')
+  })
+
+  it('STREAM_API_TOKEN 未设时使用 config.yaml 的 api_token', () => {
+    expect(loadConfig(write('api_token: yaml-token\n')).api_token).toBe('yaml-token')
+  })
+})

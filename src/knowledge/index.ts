@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3'
 import { BeliefGraphStore, type Belief, type BeliefInsertInput } from './belief-store.ts'
 import { CustomSchemaStore, type WriteRecordsResult } from './record-store.ts'
+import { ImportedSourcesStore } from './imported-sources-store.ts'
 import { IntelligenceMiddlewareStore } from '../intelligence/index.ts'
 import {
   WebhookDispatcher,
@@ -15,6 +16,7 @@ export * from './belief-formula.ts'
 export * from './belief-store.ts'
 export * from './schema-validator.ts'
 export * from './record-store.ts'
+export * from './imported-sources-store.ts'
 
 export interface IngestRouterInput {
   /** `'graphiti'` / omitted → Mode A knowledge graph; otherwise a registered schema id. */
@@ -75,6 +77,7 @@ export class KnowledgeMiddlewareStore {
   readonly db: Database.Database
   readonly beliefs: BeliefGraphStore
   readonly schemas: CustomSchemaStore
+  readonly importedSources: ImportedSourcesStore
   readonly intelligence: IntelligenceMiddlewareStore
   readonly webhooks: KnowledgeWebhookRuntime
 
@@ -82,6 +85,7 @@ export class KnowledgeMiddlewareStore {
     this.db = db
     this.beliefs = new BeliefGraphStore(db)
     this.schemas = new CustomSchemaStore(db)
+    this.importedSources = new ImportedSourcesStore(db)
     this.intelligence = new IntelligenceMiddlewareStore(db)
     const webhookStore = new WebhookSubscriptionStore(db, {
       ...(opts.webhookStore ?? {}),
