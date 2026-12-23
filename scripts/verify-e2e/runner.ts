@@ -18,14 +18,9 @@ import {
   type VerifySuiteOptions,
 } from './types.ts'
 
-export const DEFAULT_CORTANA_URL = 'http://[fd7a:115c:a1e0::3033:8e6b]:8900'
-
 export async function runVerifySuite(opts: VerifySuiteOptions): Promise<SuiteReport> {
   const start = performance.now()
-  const effectiveOpts: VerifySuiteOptions = {
-    ...opts,
-    ...(opts.live && !opts.cortanaUrl ? { cortanaUrl: DEFAULT_CORTANA_URL } : {}),
-  }
+  const effectiveOpts: VerifySuiteOptions = { ...opts }
 
   const scenarios: ScenarioResult[] = []
   scenarios.push(await runScenario1BugHunter(effectiveOpts))
@@ -119,7 +114,7 @@ export function formatScorecardMarkdown(report: SuiteReport): string {
   lines.push(`- **Mode**: \`${report.mode}\``)
   lines.push(`- **Generated At**: \`${report.generatedAt}\``)
   if (report.cortanaUrl) {
-    lines.push(`- **Cortana Audit URL**: \`${report.cortanaUrl}\` (strictly read-only GET/POST checks, zero writes)`)
+    lines.push(`- **Remote Stream Audit URL**: \`${report.cortanaUrl}\` (strictly read-only GET/POST checks, zero writes)`)
   }
   lines.push(
     `- **Deterministic Scenarios**: **${report.summary.passedScenarios}/${report.summary.totalScenarios} PASS** (${report.summary.passedChecks}/${report.summary.totalChecks} assertions passed in ${report.summary.durationMs}ms)`,

@@ -52,7 +52,7 @@ interface Scenario3Fixture {
 
 const FIXTURE_PATH = fileURLToPath(new URL('../fixtures/scenario3-sec-timetravel.json', import.meta.url))
 const UUID_RE = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i
-const SEC_USER_AGENT = 'StreamValidation/1.0 (contact: jagger@stream.local)'
+const SEC_USER_AGENT = 'StreamValidation/1.0 (contact: validation@stream.local)'
 
 const SEC_FILING_SCHEMA: JsonSchema = {
   type: 'object',
