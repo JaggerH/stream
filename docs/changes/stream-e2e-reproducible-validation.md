@@ -18,7 +18,8 @@ monitoring) while exercising real `stream` modules with zero toy mocks:
   suite plus strictly read-only GET/POST probes against 15 real public endpoints (Immunefi,
   Cantina, Sherlock, CodeHawks, NVIDIA Newsroom, Microsoft Blog, a16z News, Sequoia, ARK ARKK,
   SEC EDGAR NVDA/MSFT, NVentures, GitHub Releases) and 5 read-only protocol/auth checks against
-  Cortana `:8900` (zero writes to Cortana production DB or X.com).
+  a target remote Stream `:8900` instance when `--cortana-url <url>` / `--target-url <url>` is
+  provided (zero writes to production DB or X.com).
 - **Guard & Repo Hygiene**: All suite code and real-world test URLs live under
   `scripts/verify-e2e/**` and `scripts/verify-e2e-suite*.ts`; `src/**` is untouched and both
   `src/no-facility-names.guard.test.ts` and `src/engine/no-process-env.guard.test.ts` remain
@@ -68,9 +69,9 @@ pnpm verify:e2e
 
 # Live real-world read-only verification + JSON & Markdown scorecards
 pnpm verify:e2e -- --live \
-  --cortana-url 'http://[fd7a:115c:a1e0::3033:8e6b]:8900' \
-  --json-out /tmp/stream-e2e-live.json \
-  --md-out /home/jagger/.orca/bots/personal-agent/memory/benchmarks/2026-12-23-stream-e2e-reproducible-validation.md
+  --cortana-url 'http://<stream-host>:8900' \
+  --json-out <output-path>.json \
+  --md-out <output-path>.md
 
 # Vitest gate + repository guard tests + typecheck
 pnpm typecheck
@@ -116,8 +117,8 @@ pnpm exec vitest run \
 | S3 | NVentures Live Portfolio JSON | 200 | 55.3ms | OK | `companies=125`, `repeat-diff=0`. |
 | S4 | GitHub Releases (`JaggerH/stream`) | 200 | 127.6ms | OK | `releases=2`, `latestTag=desktop-ort-v1`, `$.releases[*].tag_name` repeat-diff `0`. |
 | S4 | GitHub Releases (`modelcontextprotocol/typescript-sdk`) | 200 | 157.1ms | OK | `releases=3`, `latestTag=v2.6.0`, `$.releases[*].tag_name` repeat-diff `0`. |
-| S6 | Cortana `GET /api/health` | 200 | 491.0ms | OK | `ok=true`, `browserBackend=any-use`, `commit=b4ea212`. |
-| S6 | Cortana `GET /api/v1/openapi.json` | 200 | 1475.7ms | OK | `openapi=3.1.0`, `paths=21` (public). |
-| S6 | Cortana `GET /llms.txt` | 200 | 249.7ms | OK | `chars=2810` (public). |
-| S6 | Cortana Unauth `GET /api/v1/schemas` | 401 | 237.3ms | OK | Fail-closed HTTP 401 with Bearer guidance and zero deleted Settings-page text. |
-| S6 | Cortana Unauth `POST /api/mcp/v1` | 401 | 239.0ms | OK | Properly gated fail-closed HTTP 401 for remote unauthenticated callers. |
+| S6 | Remote Stream `GET /api/health` | 200 | 491.0ms | OK | `ok=true`, `browserBackend=any-use`, `commit=b4ea212`. |
+| S6 | Remote Stream `GET /api/v1/openapi.json` | 200 | 1475.7ms | OK | `openapi=3.1.0`, `paths=21` (public). |
+| S6 | Remote Stream `GET /llms.txt` | 200 | 249.7ms | OK | `chars=2810` (public). |
+| S6 | Remote Stream Unauth `GET /api/v1/schemas` | 401 | 237.3ms | OK | Fail-closed HTTP 401 with Bearer guidance and zero deleted Settings-page text. |
+| S6 | Remote Stream Unauth `POST /api/mcp/v1` | 401 | 239.0ms | OK | Properly gated fail-closed HTTP 401 for remote unauthenticated callers. |

@@ -9,8 +9,8 @@
  *   (6 `readOnlyHint: true`, 6 write, `stream_query_graph` includes `query` & `include_history`)
  * - Unauthenticated remote `GET /api/v1/schemas` -> HTTP 401 fail-closed without deleted Settings-page text
  *
- * Live (`--live --cortana-url ...`): runs the exact same strictly read-only audit against
- * Cortana `:8900` (ZERO writes to Cortana production DB!).
+ * Live (`--live --cortana-url <url>`): runs the exact same strictly read-only audit against
+ * a target remote Stream `:8900` instance (ZERO writes to production DB!).
  */
 import { performance } from 'node:perf_hooks'
 import { startEphemeralStreamServer } from '../ephemeral-server.ts'
@@ -108,8 +108,8 @@ async function callMcpJsonRpc(
   }
 }
 
-async function runLiveCortanaAudit(cortanaUrl: string, timeoutMs: number): Promise<LiveProbeResult[]> {
-  const base = cortanaUrl.replace(/\/+$/, '')
+async function runLiveRemoteAudit(targetUrl: string, timeoutMs: number): Promise<LiveProbeResult[]> {
+  const base = targetUrl.replace(/\/+$/, '')
   const probes: LiveProbeResult[] = []
 
   // 1. GET /api/health
@@ -119,7 +119,7 @@ async function runLiveCortanaAudit(cortanaUrl: string, timeoutMs: number): Promi
     try {
       const json = JSON.parse(healthRes.text) as Record<string, unknown>
       probes.push({
-        name: 'Cortana GET /api/health',
+        name: 'Remote Stream GET /api/health',
         url: healthUrl,
         ok: json.ok === true && json.browserBackend === 'any-use',
         httpStatus: healthRes.status,
@@ -128,7 +128,7 @@ async function runLiveCortanaAudit(cortanaUrl: string, timeoutMs: number): Promi
       })
     } catch (err) {
       probes.push({
-        name: 'Cortana GET /api/health',
+        name: 'Remote Stream GET /api/health',
         url: healthUrl,
         ok: false,
         httpStatus: healthRes.status,
@@ -138,7 +138,7 @@ async function runLiveCortanaAudit(cortanaUrl: string, timeoutMs: number): Promi
     }
   } else {
     probes.push({
-      name: 'Cortana GET /api/health',
+      name: 'Remote Stream GET /api/health',
       url: healthUrl,
       ok: false,
       httpStatus: healthRes.status,
@@ -155,7 +155,7 @@ async function runLiveCortanaAudit(cortanaUrl: string, timeoutMs: number): Promi
       const spec = JSON.parse(openapiRes.text) as Record<string, unknown>
       const pathCount = spec.paths && typeof spec.paths === 'object' ? Object.keys(spec.paths).length : 0
       probes.push({
-        name: 'Cortana GET /api/v1/openapi.json',
+        name: 'Remote Stream GET /api/v1/openapi.json',
         url: openapiUrl,
         ok: spec.openapi === '3.1.0' && pathCount >= 10,
         httpStatus: openapiRes.status,
@@ -165,7 +165,7 @@ async function runLiveCortanaAudit(cortanaUrl: string, timeoutMs: number): Promi
       })
     } catch (err) {
       probes.push({
-        name: 'Cortana GET /api/v1/openapi.json',
+        name: 'Remote Stream GET /api/v1/openapi.json',
         url: openapiUrl,
         ok: false,
         httpStatus: openapiRes.status,
@@ -175,7 +175,7 @@ async function runLiveCortanaAudit(cortanaUrl: string, timeoutMs: number): Promi
     }
   } else {
     probes.push({
-      name: 'Cortana GET /api/v1/openapi.json',
+      name: 'Remote Stream GET /api/v1/openapi.json',
       url: openapiUrl,
       ok: false,
       httpStatus: openapiRes.status,
@@ -188,7 +188,7 @@ async function runLiveCortanaAudit(cortanaUrl: string, timeoutMs: number): Promi
   const llmsUrl = `${base}/llms.txt`
   const llmsRes = await safeLiveGet(llmsUrl, { timeoutMs })
   probes.push({
-    name: 'Cortana GET /llms.txt',
+    name: 'Remote Stream GET /llms.txt',
     url: llmsUrl,
     ok: llmsRes.ok && llmsRes.text.includes('/api/mcp/v1') && llmsRes.text.includes('/api/v1/openapi.json'),
     httpStatus: llmsRes.status,
@@ -203,7 +203,7 @@ async function runLiveCortanaAudit(cortanaUrl: string, timeoutMs: number): Promi
   const schemasRes = await safeLiveGet(schemasUrl, { timeoutMs })
   const noDeletedSettingsText = !DELETED_SETTINGS_TEXT_RE.test(schemasRes.text)
   probes.push({
-    name: 'Cortana Unauthenticated GET /api/v1/schemas (401 fail-closed)',
+    name: 'Remote Stream Unauthenticated GET /api/v1/schemas (401 fail-closed)',
     url: schemasUrl,
     ok: schemasRes.status === 401 && noDeletedSettingsText,
     httpStatus: schemasRes.status,
@@ -229,7 +229,7 @@ async function runLiveCortanaAudit(cortanaUrl: string, timeoutMs: number): Promi
     (mcpInit.status === 401 && !DELETED_SETTINGS_TEXT_RE.test(mcpInit.rawText)) ||
     (mcpInit.status === 200 && Boolean(mcpInit.payload?.result))
   probes.push({
-    name: 'Cortana POST /api/mcp/v1 (read-only auth/init probe)',
+    name: 'Remote Stream POST /api/mcp/v1 (read-only auth/init probe)',
     url: mcpUrl,
     ok: mcpFailClosedOrReady,
     httpStatus: mcpInit.status,
@@ -377,7 +377,7 @@ export async function runScenario6ProtocolAudit(opts: VerifySuiteOptions): Promi
 
   const liveProbes =
     opts.live && opts.cortanaUrl
-      ? await runLiveCortanaAudit(opts.cortanaUrl, opts.liveTimeoutMs ?? 12_000)
+      ? await runLiveRemoteAudit(opts.cortanaUrl, opts.liveTimeoutMs ?? 12_000)
       : undefined
 
   const allPassed = checks.every((c) => c.passed)
