@@ -1,0 +1,30 @@
+services:
+  stream:
+    build: .
+    image: stream-middleware:latest
+    restart: unless-stopped
+    ports:
+      - "${STREAM_PORT:-8900}:8900"
+    environment:
+      STREAM_HOST: "::"
+      STREAM_PORT: "8900"
+      STREAM_DATA_DIR: /data
+      STREAM_API_TOKEN: ${STREAM_API_TOKEN:-}
+      ANY_USE_RELAYS: ${ANY_USE_RELAYS:-}
+    volumes:
+      - stream-data:/data
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:8900/api/health').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  stream-data:

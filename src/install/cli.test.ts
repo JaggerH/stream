@@ -423,3 +423,98 @@ describe('stream restart', () => {
     expect(HELP).toMatch(/restart \[--force\]/)
   })
 })
+
+describe('统一中台子命令解析（init / serve / mcp --profile / import / read / query / doctor / skills）', () => {
+  it('init [--preset ...] [--dir ...] [--force]', () => {
+    expect(parseCliArgs(['init']).command).toEqual({ kind: 'init', force: false })
+    expect(parseCliArgs(['init', '--preset', 'ai-investing', '--dir', './my-dir', '--force']).command).toEqual({
+      kind: 'init',
+      preset: 'ai-investing',
+      dir: resolve('./my-dir'),
+      force: true,
+    })
+    expect(parseCliArgs(['init', '--preset=security-bounty']).command).toEqual({
+      kind: 'init',
+      preset: 'security-bounty',
+      force: false,
+    })
+    expect(parseCliArgs(['init', '--preset', 'unknown']).error).toMatch(/未知 preset/)
+  })
+
+  it('serve [--port] [--host] 并传入 envForServer', () => {
+    const o = parseCliArgs(['serve', '--host', '127.0.0.1', '--port', '9100'])
+    expect(o.command).toEqual({ kind: 'serve', host: '127.0.0.1' })
+    expect(o.port).toBe(9100)
+    const env = envForServer(o, {})
+    expect(env.STREAM_PORT).toBe('9100')
+    expect(env.STREAM_HOST).toBe('127.0.0.1')
+  })
+
+  it('mcp [--profile middleware|legacy]', () => {
+    expect(parseCliArgs(['mcp', '--profile', 'middleware']).command).toEqual({ kind: 'mcp', profile: 'middleware' })
+    expect(parseCliArgs(['mcp', '--profile=legacy']).command).toEqual({ kind: 'mcp', profile: 'legacy' })
+    expect(parseCliArgs(['mcp', '--profile', 'bogus']).error).toMatch(/未知 MCP profile/)
+  })
+
+  it('import <horizon|opml|substack|osint> [fileOrSlug] [--apply] [--url] [--token] [--json]', () => {
+    expect(parseCliArgs(['import', 'horizon', 'h.json', '--apply', '--url', 'http://localhost:8900', '--token', 't', '--json']).command).toEqual({
+      kind: 'import',
+      format: 'horizon',
+      target: 'h.json',
+      apply: true,
+      url: 'http://localhost:8900',
+      token: 't',
+      json: true,
+    })
+    expect(parseCliArgs(['import', 'osint']).command).toEqual({
+      kind: 'import',
+      format: 'osint',
+      apply: false,
+      json: false,
+    })
+    expect(parseCliArgs(['import', 'horizon']).error).toMatch(/stream import horizon/)
+    expect(parseCliArgs(['import', 'bogus']).error).toMatch(/不支持的 import 格式/)
+  })
+
+  it('read <url> [--format markdown|json]', () => {
+    expect(parseCliArgs(['read', 'https://example.com']).command).toEqual({
+      kind: 'read',
+      url: 'https://example.com',
+      format: 'markdown',
+    })
+    expect(parseCliArgs(['read', 'https://example.com', '--format', 'json']).command).toEqual({
+      kind: 'read',
+      url: 'https://example.com',
+      format: 'json',
+    })
+    expect(parseCliArgs(['read']).error).toMatch(/stream read <url>/)
+  })
+
+  it('query <graph|records> [options]', () => {
+    expect(parseCliArgs(['query', 'graph', '--entity', 'nvidia', '--as-of', '2026-06-01T00:00:00Z', '--json']).command).toEqual({
+      kind: 'query',
+      target: 'graph',
+      entity: 'nvidia',
+      asOf: '2026-06-01T00:00:00Z',
+      format: 'json',
+    })
+    expect(parseCliArgs(['query', 'records', '--schema', 'ai_investing_signal', '--since', '2026-06-01T00:00:00Z']).command).toEqual({
+      kind: 'query',
+      target: 'records',
+      schema: 'ai_investing_signal',
+      since: '2026-06-01T00:00:00Z',
+      format: 'markdown',
+    })
+    expect(parseCliArgs(['query', 'records']).error).toMatch(/--schema/)
+  })
+
+  it('doctor [--url] [--token] [--json] 与 skills install', () => {
+    expect(parseCliArgs(['doctor', '--json']).command).toEqual({ kind: 'doctor', json: true })
+    expect(parseCliArgs(['skills', 'install', '--hosts', 'claude-code,codex']).command).toEqual({
+      kind: 'skills-install',
+      hosts: ['claude-code', 'codex'],
+      json: false,
+    })
+    expect(parseCliArgs(['skills']).error).toMatch(/stream skills install/)
+  })
+})

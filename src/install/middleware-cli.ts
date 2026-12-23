@@ -1,0 +1,722 @@
+/**
+ * Unified Headless Middleware CLI subcommands:
+ * - `stream import <horizon|opml|substack|osint> [fileOrSlug] [--apply]`
+ * - `stream read <url> [--format markdown|json]`
+ * - `stream query <graph|records> [options]`
+ * - `stream doctor [--url <baseUrl>] [--token <tok>] [--json]`
+ * - `stream skills install [--url <baseUrl>] [--token <tok>] [--json]`
+ */
+import { existsSync, readFileSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { parse as parseYaml } from 'yaml'
+import { safeFetchText } from '../adapters/safe-fetch.ts'
+import { htmlToMarkdown } from '../content/article-text.ts'
+import { guardArticleText } from '../content/boilerplate-guard.ts'
+import { extractArticleFromHtml } from '../content/extract.ts'
+import { importSources, type ImportFormat } from '../middleware/importers/index.ts'
+import { resolveAnyUseLauncherOptions } from '../replay/omni-use-launcher.ts'
+import {
+  ALL_HOSTS,
+  installSkills,
+  materializeSkills,
+  type HostResult,
+  type SkillHost,
+} from '../skills/install.ts'
+import { SKILLS_ROOT_REL } from '../skills/shipped.ts'
+import { defaultDataDir } from './cli.ts'
+import { DEFAULT_BACKEND_URL } from './mcp-command.ts'
+
+export interface CliIo {
+  stdout: (line: string) => void
+  stderr: (line: string) => void
+}
+
+const defaultIo: CliIo = {
+  stdout: (line) => console.log(line),
+  stderr: (line) => console.error(line),
+}
+
+export interface SharedMiddlewareDeps {
+  fetch?: typeof globalThis.fetch
+  env?: NodeJS.ProcessEnv
+  port?: number
+  dataDir?: string
+  homeDir?: string
+  io?: CliIo
+}
+
+export function resolveBackendBaseUrl(
+  explicitUrl: string | undefined,
+  deps: Pick<SharedMiddlewareDeps, 'env' | 'port'>,
+): string {
+  const env = deps.env ?? process.env
+  const raw = explicitUrl?.trim()
+    || (deps.port ? `http://127.0.0.1:${deps.port}` : undefined)
+    || env.STREAM_BACKEND_URL?.trim()
+    || DEFAULT_BACKEND_URL
+  return raw.replace(/\/+$/, '')
+}
+
+export function resolveApiToken(
+  explicitToken: string | undefined,
+  env: NodeJS.ProcessEnv = process.env,
+): string | undefined {
+  const tok = explicitToken?.trim() || env.STREAM_API_TOKEN?.trim()
+  return tok || undefined
+}
+
+function authHeaders(token: string | undefined, jsonBody = false): Record<string, string> {
+  const headers: Record<string, string> = {}
+  if (jsonBody) headers['content-type'] = 'application/json'
+  if (token) headers.authorization = `Bearer ${token}`
+  return headers
+}
+
+// ── 1. stream import ─────────────────────────────────────────────────────────────
+
+export interface ImportCommand {
+  kind: 'import'
+  format: ImportFormat
+  target?: string
+  apply: boolean
+  url?: string
+  token?: string
+  json: boolean
+  categories?: string[]
+}
+
+export async function runImportCommand(
+  cmd: ImportCommand,
+  deps: SharedMiddlewareDeps = {},
+): Promise<number> {
+  const io = deps.io ?? defaultIo
+  const env = deps.env ?? process.env
+  const fetchImpl = deps.fetch ?? globalThis.fetch
+
+  let content: string | undefined
+  let categories = cmd.categories
+
+  if (cmd.format === 'horizon' || cmd.format === 'opml') {
+    if (!cmd.target) {
+      io.stderr(`stream import: format "${cmd.format}" requires a file path`)
+      return 2
+    }
+    const candidatePath = resolve(cmd.target)
+    if (existsSync(candidatePath)) {
+      content = readFileSync(candidatePath, 'utf8')
+    } else if (
+      (cmd.format === 'horizon' && cmd.target.trim().startsWith('{'))
+      || (cmd.format === 'opml' && /<(?:opml|\?xml)/i.test(cmd.target.trim()))
+    ) {
+      content = cmd.target
+    } else {
+      io.stderr(`stream import: file not found: ${cmd.target}`)
+      return 2
+    }
+  } else if (cmd.format === 'substack') {
+    if (!cmd.target) {
+      io.stderr('stream import: format "substack" requires a publication URL or slug')
+      return 2
+    }
+    content = cmd.target
+  } else if (cmd.format === 'osint') {
+    if (!categories?.length && cmd.target) {
+      categories = cmd.target.split(',').map((s) => s.trim()).filter(Boolean)
+    }
+  }
+
+  // Local dry-run (offline-capable, no daemon required)
+  if (!cmd.apply) {
+    try {
+      const result = importSources({
+        format: cmd.format,
+        ...(content !== undefined ? { content } : {}),
+        ...(categories?.length ? { categories } : {}),
+      })
+      if (cmd.json) {
+        io.stdout(JSON.stringify({ ok: true, applied: false, data: result }, null, 2))
+        return 0
+      }
+      io.stdout(`[dry-run] format=${result.format} sources=${result.sources.length} warnings=${result.warnings.length}`)
+      for (const src of result.sources) {
+        io.stdout(`  - ${src.sourceId}  [${src.adapter}]  ${src.name}  ${src.url}`)
+      }
+      for (const w of result.warnings) {
+        io.stderr(`  warn: ${w}`)
+      }
+      io.stdout('Pass --apply to submit these sources to a running Stream server.')
+      return 0
+    } catch (err) {
+      io.stderr(`stream import: ${(err as Error).message}`)
+      return 2
+    }
+  }
+
+  // Apply to running server via POST /api/v1/sources/import
+  const base = resolveBackendBaseUrl(cmd.url, deps)
+  const token = resolveApiToken(cmd.token, env)
+  try {
+    const res = await fetchImpl(`${base}/api/v1/sources/import`, {
+      method: 'POST',
+      headers: authHeaders(token, true),
+      body: JSON.stringify({
+        format: cmd.format,
+        ...(content !== undefined ? { content } : {}),
+        ...(categories?.length ? { categories } : {}),
+        apply: true,
+      }),
+    })
+    const body = (await res.json().catch(() => ({}))) as {
+      ok?: boolean
+      error?: string
+      data?: { format?: string; sources?: Array<{ sourceId?: string; id?: string; adapter: string; name: string; url: string }>; warnings?: string[] }
+    }
+    if (!res.ok || body.ok === false) {
+      io.stderr(`stream import --apply failed (HTTP ${res.status}): ${body.error ?? res.statusText}`)
+      return 1
+    }
+    if (cmd.json) {
+      io.stdout(JSON.stringify({ ...body, applied: true }, null, 2))
+      return 0
+    }
+    const sources = body.data?.sources ?? []
+    const warnings = body.data?.warnings ?? []
+    io.stdout(`[applied] ${base}/api/v1/sources/import format=${body.data?.format ?? cmd.format} sources=${sources.length} warnings=${warnings.length}`)
+    for (const src of sources) {
+      io.stdout(`  - ${src.sourceId ?? src.id ?? 'source'}  [${src.adapter}]  ${src.name}  ${src.url}`)
+    }
+    for (const w of warnings) {
+      io.stderr(`  warn: ${w}`)
+    }
+    return 0
+  } catch (err) {
+    io.stderr(`stream import: cannot reach ${base} (${(err as Error).message})`)
+    return 5
+  }
+}
+
+// ── 2. stream read <url> ─────────────────────────────────────────────────────────
+
+export interface ReadCommand {
+  kind: 'read'
+  url: string
+  format: 'markdown' | 'json'
+}
+
+export interface ReadCommandDeps extends SharedMiddlewareDeps {
+  fetchPage?: (url: string) => Promise<{ html: string; finalUrl: string } | null>
+}
+
+export async function runReadCommand(
+  cmd: ReadCommand,
+  deps: ReadCommandDeps = {},
+): Promise<number> {
+  const io = deps.io ?? defaultIo
+  try {
+    const parsed = new URL(cmd.url)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      io.stderr(`stream read: URL must use http:// or https:// (got ${cmd.url})`)
+      return 2
+    }
+  } catch {
+    io.stderr(`stream read: invalid URL "${cmd.url}"`)
+    return 2
+  }
+
+  const fetchPage = deps.fetchPage ?? ((u: string) => safeFetchText(u))
+  let page: { html: string; finalUrl: string } | null
+  try {
+    page = await fetchPage(cmd.url)
+  } catch (err) {
+    io.stderr(`stream read: fetch failed for ${cmd.url}: ${(err as Error).message}`)
+    return 1
+  }
+
+  if (!page?.html) {
+    const msg = `unable to fetch HTML from ${cmd.url} (for JS-rendered or login-gated pages, use any-use)`
+    if (cmd.format === 'json') {
+      io.stdout(JSON.stringify({ ok: false, url: cmd.url, error: msg }))
+    } else {
+      io.stderr(`stream read: ${msg}`)
+    }
+    return 1
+  }
+
+  const article = extractArticleFromHtml(page.html, page.finalUrl)
+  if (!article?.html) {
+    const msg = `no readable article body extracted from ${page.finalUrl} (for JS-rendered or login-gated pages, use any-use)`
+    if (cmd.format === 'json') {
+      io.stdout(JSON.stringify({ ok: false, url: page.finalUrl, error: msg }))
+    } else {
+      io.stderr(`stream read: ${msg}`)
+    }
+    return 1
+  }
+
+  const rawMarkdown = htmlToMarkdown(article.html)
+  const guarded = guardArticleText(rawMarkdown)
+  if (!guarded.ok) {
+    const msg = `blocked by boilerplate-guard (${guarded.reason ?? 'boilerplate'}) — for JS-rendered or login-gated pages, use any-use`
+    if (cmd.format === 'json') {
+      io.stdout(JSON.stringify({ ok: false, url: article.sourceUrl, reason: guarded.reason, error: msg }))
+    } else {
+      io.stderr(`stream read: ${msg}`)
+    }
+    return 1
+  }
+
+  if (cmd.format === 'json') {
+    io.stdout(JSON.stringify({
+      ok: true,
+      url: article.sourceUrl,
+      title: article.title,
+      author: article.author,
+      published: article.published,
+      domain: article.domain,
+      wordCount: article.wordCount,
+      markdown: guarded.text,
+    }, null, 2))
+    return 0
+  }
+
+  const header: string[] = []
+  if (article.title) header.push(`# ${article.title}`)
+  const metaParts: string[] = []
+  if (article.author) metaParts.push(`Author: ${article.author}`)
+  if (article.published) metaParts.push(`Published: ${article.published}`)
+  metaParts.push(`Source: ${article.sourceUrl}`)
+  if (metaParts.length) header.push(metaParts.join(' | '))
+  io.stdout(header.length ? `${header.join('\n')}\n\n${guarded.text}` : guarded.text)
+  return 0
+}
+
+// ── 3. stream query <graph|records> ──────────────────────────────────────────────
+
+export interface QueryCommand {
+  kind: 'query'
+  target: 'graph' | 'records'
+  schema?: string
+  namespace?: string
+  entity?: string
+  since?: string
+  asOf?: string
+  camp?: string
+  where?: string
+  limit?: number
+  format: 'markdown' | 'json'
+  url?: string
+  token?: string
+}
+
+function formatRecordsMarkdown(schemaId: string, rows: Array<Record<string, unknown>>): string {
+  if (rows.length === 0) return `# ${schemaId}\n\n(no matching records)`
+  const lines: string[] = [`# ${schemaId} (${rows.length} record${rows.length === 1 ? '' : 's'})`, '']
+  for (const row of rows) {
+    const payload = (row.data && typeof row.data === 'object' ? row.data : row) as Record<string, unknown>
+    const pk = row.primaryKey ?? row.primary_key ?? payload.id ?? ''
+    const title = payload.headline ?? payload.title ?? payload.name ?? pk
+    const ts = row.observedAt ?? row.observed_at ?? row.updatedAt ?? row.updated_at ?? ''
+    lines.push(`- **${String(title || pk || 'record')}**${ts ? ` (${String(ts)})` : ''}`)
+    const preview = Object.entries(payload)
+      .filter(([k]) => !['headline', 'title', 'name'].includes(k))
+      .slice(0, 6)
+      .map(([k, v]) => `${k}=${typeof v === 'string' ? v : JSON.stringify(v)}`)
+      .join(' · ')
+    if (preview) lines.push(`  ${preview}`)
+  }
+  return lines.join('\n')
+}
+
+export async function runQueryCommand(
+  cmd: QueryCommand,
+  deps: SharedMiddlewareDeps = {},
+): Promise<number> {
+  const io = deps.io ?? defaultIo
+  const env = deps.env ?? process.env
+  const fetchImpl = deps.fetch ?? globalThis.fetch
+  const base = resolveBackendBaseUrl(cmd.url, deps)
+  const token = resolveApiToken(cmd.token, env)
+
+  let endpoint: string
+  if (cmd.target === 'graph') {
+    const params = new URLSearchParams()
+    if (cmd.namespace) params.set('namespace', cmd.namespace)
+    if (cmd.entity) params.set('entityQuery', cmd.entity)
+    if (cmd.asOf) params.set('asOfValidAt', cmd.asOf)
+    if (cmd.camp) params.set('campTag', cmd.camp)
+    if (cmd.limit !== undefined) params.set('limit', String(cmd.limit))
+    params.set('format', cmd.format)
+    endpoint = `${base}/api/v1/graph/beliefs?${params.toString()}`
+  } else {
+    if (!cmd.schema) {
+      io.stderr('stream query records: missing required --schema <schemaId>')
+      return 2
+    }
+    const params = new URLSearchParams()
+    if (cmd.since) params.set('since', cmd.since)
+    if (cmd.where) params.set('where', cmd.where)
+    if (cmd.limit !== undefined) params.set('limit', String(cmd.limit))
+    const qs = params.toString()
+    endpoint = `${base}/api/v1/schemas/${encodeURIComponent(cmd.schema)}/records${qs ? `?${qs}` : ''}`
+  }
+
+  try {
+    const res = await fetchImpl(endpoint, { headers: authHeaders(token) })
+    const body = (await res.json().catch(() => ({}))) as {
+      ok?: boolean
+      error?: string
+      format?: string
+      data?: unknown
+    }
+    if (!res.ok || body.ok === false) {
+      io.stderr(`stream query failed (HTTP ${res.status}): ${body.error ?? res.statusText}`)
+      return 1
+    }
+    if (cmd.format === 'json') {
+      io.stdout(JSON.stringify(body, null, 2))
+      return 0
+    }
+    if (cmd.target === 'graph') {
+      if (typeof body.data === 'string') {
+        io.stdout(body.data.trim() ? body.data : '(no matching beliefs)')
+      } else {
+        io.stdout(JSON.stringify(body.data ?? [], null, 2))
+      }
+      return 0
+    }
+    const rows = Array.isArray(body.data) ? (body.data as Array<Record<string, unknown>>) : []
+    io.stdout(formatRecordsMarkdown(cmd.schema!, rows))
+    return 0
+  } catch (err) {
+    io.stderr(`stream query: cannot reach ${base} (${(err as Error).message})`)
+    return 5
+  }
+}
+
+// ── 4. stream doctor ─────────────────────────────────────────────────────────────
+
+export interface DoctorCommand {
+  kind: 'doctor'
+  url?: string
+  token?: string
+  json: boolean
+}
+
+export interface DoctorCheck {
+  name: string
+  status: 'pass' | 'warn' | 'fail'
+  detail: string
+  meta?: Record<string, unknown>
+}
+
+export interface DoctorCommandDeps extends SharedMiddlewareDeps {
+  nodeVersion?: string
+}
+
+function findExistingPath(candidates: string[]): string | undefined {
+  for (const p of candidates) {
+    if (existsSync(p)) return p
+  }
+  return undefined
+}
+
+function checkTokenConfig(dataDir: string, explicitToken: string | undefined, env: NodeJS.ProcessEnv): DoctorCheck {
+  const fromArgOrEnv = resolveApiToken(explicitToken, env)
+  if (fromArgOrEnv) {
+    return {
+      name: 'api_token',
+      status: 'pass',
+      detail: explicitToken ? 'configured via --token' : 'configured via STREAM_API_TOKEN',
+      meta: { source: explicitToken ? 'flag' : 'env' },
+    }
+  }
+  const tokenFile = findExistingPath([join(dataDir, 'api-token'), join(dataDir, 'data', 'api-token')])
+  if (tokenFile) {
+    const content = readFileSync(tokenFile, 'utf8').trim()
+    if (content) {
+      const mode = statSync(tokenFile).mode & 0o777
+      const tight = process.platform === 'win32' || (mode & 0o077) === 0
+      return {
+        name: 'api_token',
+        status: tight ? 'pass' : 'warn',
+        detail: tight
+          ? `present at ${tokenFile} (mode 0${mode.toString(8)})`
+          : `present at ${tokenFile} but permissions are 0${mode.toString(8)} (recommend 0600)`,
+        meta: { source: 'file', path: tokenFile, mode: `0${mode.toString(8)}` },
+      }
+    }
+  }
+  const cfgPath = findExistingPath([join(dataDir, 'config.yaml')])
+  if (cfgPath) {
+    try {
+      const parsed = parseYaml(readFileSync(cfgPath, 'utf8')) as { api_token?: string } | null
+      if (parsed?.api_token?.trim()) {
+        return {
+          name: 'api_token',
+          status: 'pass',
+          detail: `configured in ${cfgPath}`,
+          meta: { source: 'config.yaml', path: cfgPath },
+        }
+      }
+    } catch {
+      // ignore malformed YAML here
+    }
+  }
+  return {
+    name: 'api_token',
+    status: 'warn',
+    detail: `no api-token found under ${dataDir} (run \`stream init\` to generate a 0600 token)`,
+  }
+}
+
+export async function runDoctorCommand(
+  cmd: DoctorCommand,
+  deps: DoctorCommandDeps = {},
+): Promise<number> {
+  const io = deps.io ?? defaultIo
+  const env = deps.env ?? process.env
+  const fetchImpl = deps.fetch ?? globalThis.fetch
+  const homeDir = deps.homeDir ?? homedir()
+  const dataDir = resolve(deps.dataDir ?? defaultDataDir(env, homeDir))
+  const base = resolveBackendBaseUrl(cmd.url, deps)
+  const token = resolveApiToken(cmd.token, env)
+
+  const checks: DoctorCheck[] = []
+
+  // 1. Node.js version (>= 20)
+  const nodeVer = deps.nodeVersion ?? process.versions.node
+  const major = Number(nodeVer.split('.')[0])
+  checks.push({
+    name: 'node_version',
+    status: Number.isFinite(major) && major >= 20 ? 'pass' : 'fail',
+    detail: Number.isFinite(major) && major >= 20
+      ? `Node.js v${nodeVer} (>= 20 required)`
+      : `Node.js v${nodeVer} is too old (Node 20+ required)`,
+    meta: { version: nodeVer, major },
+  })
+
+  // 2. Running Stream daemon `/api/health` (`browserBackend`)
+  try {
+    const res = await fetchImpl(`${base}/api/health`, {
+      headers: authHeaders(token),
+      signal: AbortSignal.timeout(2500),
+    })
+    if (res.ok) {
+      const health = (await res.json().catch(() => ({}))) as { ok?: boolean; browserBackend?: string }
+      const backend = health.browserBackend ?? 'unknown'
+      checks.push({
+        name: 'daemon_health',
+        status: health.ok ? 'pass' : 'fail',
+        detail: health.ok
+          ? `${base}/api/health ok (browserBackend=${backend})`
+          : `${base}/api/health returned ok=false`,
+        meta: { url: `${base}/api/health`, ok: Boolean(health.ok), browserBackend: backend },
+      })
+    } else {
+      checks.push({
+        name: 'daemon_health',
+        status: 'fail',
+        detail: `${base}/api/health returned HTTP ${res.status}`,
+        meta: { url: `${base}/api/health`, status: res.status },
+      })
+    }
+  } catch (err) {
+    checks.push({
+      name: 'daemon_health',
+      status: 'fail',
+      detail: `unreachable at ${base}/api/health (${(err as Error).message}) — start with \`stream serve\``,
+      meta: { url: `${base}/api/health` },
+    })
+  }
+
+  // 3. `knowledge.db` presence
+  const dbPath = findExistingPath([join(dataDir, 'knowledge.db'), join(dataDir, 'data', 'knowledge.db')])
+  if (dbPath) {
+    const sizeBytes = statSync(dbPath).size
+    checks.push({
+      name: 'knowledge_db',
+      status: 'pass',
+      detail: `found at ${dbPath} (${sizeBytes} bytes)`,
+      meta: { path: dbPath, sizeBytes },
+    })
+  } else {
+    checks.push({
+      name: 'knowledge_db',
+      status: 'warn',
+      detail: `not created yet under ${dataDir} (created automatically on first \`stream serve\`)`,
+      meta: { expectedPath: join(dataDir, 'knowledge.db') },
+    })
+  }
+
+  // 4. API token status
+  checks.push(checkTokenConfig(dataDir, cmd.token, env))
+
+  // 5. `any-use` relay discovery & reachability
+  let relayUrl: string | undefined
+  let relayToken: string | undefined
+  try {
+    const resolved = resolveAnyUseLauncherOptions({ env, homeDir })
+    relayUrl = resolved.relayUrl
+    relayToken = resolved.relayToken
+  } catch {
+    // Not configured
+  }
+
+  if (!relayUrl) {
+    checks.push({
+      name: 'any_use_relay',
+      status: 'warn',
+      detail: 'not configured (public sources work; set ANY_USE_RELAYS or ~/.config/any-use/relays.json for login-gated capture)',
+    })
+  } else {
+    try {
+      const res = await fetchImpl(`${relayUrl}/health`, {
+        headers: authHeaders(relayToken),
+        signal: AbortSignal.timeout(2500),
+      })
+      if (res.ok) {
+        checks.push({
+          name: 'any_use_relay',
+          status: 'pass',
+          detail: `reachable at ${relayUrl}`,
+          meta: { relayUrl, status: res.status },
+        })
+      } else if (res.status === 401 || res.status === 403) {
+        checks.push({
+          name: 'any_use_relay',
+          status: 'warn',
+          detail: `reachable at ${relayUrl} but auth rejected (HTTP ${res.status}) — check ANY_USE_RELAY_TOKEN`,
+          meta: { relayUrl, status: res.status },
+        })
+      } else {
+        checks.push({
+          name: 'any_use_relay',
+          status: 'warn',
+          detail: `${relayUrl}/health returned HTTP ${res.status}`,
+          meta: { relayUrl, status: res.status },
+        })
+      }
+    } catch (err) {
+      checks.push({
+        name: 'any_use_relay',
+        status: 'warn',
+        detail: `configured (${relayUrl}) but unreachable (${(err as Error).message})`,
+        meta: { relayUrl },
+      })
+    }
+  }
+
+  const ok = checks.every((c) => c.status !== 'fail')
+  if (cmd.json) {
+    io.stdout(JSON.stringify({ ok, checks }, null, 2))
+  } else {
+    io.stdout('Stream Middleware Doctor')
+    for (const c of checks) {
+      const badge = c.status === 'pass' ? '[PASS]' : c.status === 'warn' ? '[WARN]' : '[FAIL]'
+      io.stdout(`  ${badge} ${c.name}: ${c.detail}`)
+    }
+  }
+  return ok ? 0 : 1
+}
+
+// ── 5. stream skills install ─────────────────────────────────────────────────────
+
+export interface SkillsInstallCommand {
+  kind: 'skills-install'
+  url?: string
+  token?: string
+  hosts?: SkillHost[]
+  json: boolean
+}
+
+export interface SkillsInstallDeps extends SharedMiddlewareDeps {
+  sourceRoot?: string
+}
+
+function findBundledSkillsRoot(): string | undefined {
+  const here = dirname(fileURLToPath(import.meta.url))
+  const candidates = [
+    resolve(here, '..', 'resources'),
+    resolve(here, '..', '..'),
+    process.cwd(),
+  ]
+  for (const root of candidates) {
+    if (existsSync(join(root, SKILLS_ROOT_REL))) return root
+  }
+  return undefined
+}
+
+function printSkillHosts(
+  io: CliIo,
+  dir: string,
+  hosts: HostResult[],
+  via: 'api' | 'local',
+): void {
+  io.stdout(`Installed Stream skills (${via}) → ${dir}`)
+  for (const h of hosts) {
+    const linked = h.landings.filter((l) => l.mode === 'link').length
+    const copied = h.landings.filter((l) => l.mode === 'copy').length
+    const skipped = h.landings.filter((l) => l.skipped).length
+    io.stdout(`  ${h.host} (${h.root}): ${linked} linked, ${copied} copied, ${skipped} skipped`)
+  }
+}
+
+export async function runSkillsInstallCommand(
+  cmd: SkillsInstallCommand,
+  deps: SkillsInstallDeps = {},
+): Promise<number> {
+  const io = deps.io ?? defaultIo
+  const env = deps.env ?? process.env
+  const fetchImpl = deps.fetch ?? globalThis.fetch
+  const base = resolveBackendBaseUrl(cmd.url, deps)
+  const token = resolveApiToken(cmd.token, env)
+
+  // 1. Try running daemon POST /api/skills/install first
+  try {
+    const res = await fetchImpl(`${base}/api/skills/install`, {
+      method: 'POST',
+      headers: authHeaders(token, true),
+      body: JSON.stringify(cmd.hosts ? { hosts: cmd.hosts } : {}),
+    })
+    const body = (await res.json().catch(() => ({}))) as {
+      dir?: string
+      hosts?: HostResult[]
+      error?: string
+    }
+    if (res.ok && body.dir && Array.isArray(body.hosts)) {
+      if (cmd.json) {
+        io.stdout(JSON.stringify({ ok: true, via: 'api', ...body }, null, 2))
+      } else {
+        printSkillHosts(io, body.dir, body.hosts, 'api')
+      }
+      return 0
+    }
+    io.stderr(`stream skills install failed (HTTP ${res.status}): ${body.error ?? res.statusText}`)
+    return 1
+  } catch {
+    // Daemon unreachable — fall back to direct local skill installation
+  }
+
+  const sourceRoot = deps.sourceRoot ?? findBundledSkillsRoot()
+  if (!sourceRoot) {
+    io.stderr(`stream skills install: daemon unreachable at ${base} and bundled ${SKILLS_ROOT_REL} not found`)
+    return 1
+  }
+  const home = deps.homeDir ?? homedir()
+  const dataDir = resolve(deps.dataDir ?? defaultDataDir(env, home))
+  try {
+    const { dir } = materializeSkills({ sourceRoot, dataDir })
+    const hosts = installSkills({ dataDir, home, hosts: cmd.hosts ?? ALL_HOSTS })
+    if (cmd.json) {
+      io.stdout(JSON.stringify({ ok: true, via: 'local', dir, hosts }, null, 2))
+    } else {
+      printSkillHosts(io, dir, hosts, 'local')
+    }
+    return 0
+  } catch (err) {
+    io.stderr(`stream skills install: ${(err as Error).message}`)
+    return 1
+  }
+}
