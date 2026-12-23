@@ -1,320 +1,196 @@
-# Stream
+# Stream (`@streamapp/stream`)
 
 [English](https://github.com/JaggerH/stream/blob/main/cli/README.md) | **简体中文**
 
-**让你的 AI 探一次路，Stream 把这条路记下来——之后定时跑、不花 token、能进桌面 app，坏了再叫 AI 来修。**
+**Stream —— 面向 AI Agents 的 Headless 数据中台（L1–L5）。**
 
-今天的 agent（Claude Code / Codex / OpenClaw / 豆包）都能替你操作浏览器和电脑，但同一件事做第二遍，
-它不比第一遍便宜、也不比第一遍稳。Stream 把 agent 跑通的那条路固化成一份 **recipe**——不是提示词，
-是一份可执行的数据——然后由本机的调度器按时重放：在你**自己登录着的 Chrome** 里、在**桌面客户端**
-（微信 / QQ / 券商）里，不经模型、不花 token，锁屏了也照跑，每一次都有回执。网站改版了，重放会在
-断言那一步停下、把现场落盘、再把 agent 叫回来修。
+Stream 采集公开源与登录态站点，完成正文抽取与去噪（`AEB 181 F1 0.9517`，中位耗时 `34.1ms`），并将
+结构化知识持久化在单文件零外部依赖的 SQLite（`knowledge.db`）中——双时态信念图谱 + 自定义 JSON
+Schema 表 + 带护栏 L4 反茧房（`Community Notes Precision 1.00`）+ L5 贝叶斯信源声誉——统一经
+MCP（`/api/mcp/v1`）、HTTP CaaS API（`/api/v1/*`）、签名 Webhook 与 `stream` CLI 暴露给下游 Agent。
 
-它同时是一个自托管的**收件箱**：小红书 / B 站 / 抖音 / 播客 / 网盘 / RSS 借你自己的登录态汇进来，
-整个收件箱开放给 AI（MCP）。所有数据都在你自己机器上。
-
-## 你需要哪一种 Stream？
-
-| 路 | 你是谁 | 怎么装 |
-|---|---|---|
-| **① 贴一段话给你的 agent** | 已经在用 Claude Code / Codex / OpenClaw | 把下面那段提示词丢给它，它自己装、自己接上 |
-| **② 装了直接用** | 想要一个收件箱 + 定时跑的东西，不一定有 agent | `npm i -g @streamapp/stream && stream`，打开 <http://127.0.0.1:8900> |
-| **③ 从源码跑** | 要改代码、写 RSSHub 路由 | [仓库 README 的「从源码跑」一节](https://github.com/JaggerH/stream/blob/main/README.zh-CN.md#从源码跑) |
-
-### ① 贴给你的 agent
-
-把这段话原样贴进 Claude Code / Codex / OpenClaw：
-
-```text
-Install Stream with `npm i -g @streamapp/stream`, start it with `stream`, verify
-`curl -s 127.0.0.1:8900/api/health` returns ok:true, then register it as an MCP server
-(`claude mcp add stream -- stream mcp`, or the equivalent one line for this host) and install its
-skills with `curl -s -X POST 127.0.0.1:8900/api/skills/install`. If the browser extension is not
-connected (`/api/browser-capability` is not "ready"), walk me through loading it.
-```
-
-装完 agent 多了一组 `stream_*` / `cdp_*` / `run_action_recipe` 工具和一批 `stream-` 前缀的 skill。
-agent 跑通的动作 recipe 之后不需要它在场：下面「跑一条 recipe，不经 agent」那一节的命令行就是
-交给调度中心的那句话。
-
-### ② 装了直接用
-
-```bash
-npx @streamapp/stream                    # 试一下
-npm i -g @streamapp/stream && stream     # 长期用
-```
-
-需要 **Node 20+**（`node -v` 查；没有就去 <https://nodejs.org> 装 LTS，Windows 上
-`winget install OpenJS.NodeJS.LTS` 也行）。**除了 Node 别的什么都不用装**——不需要 git、不需要
-Docker、不需要 Python 或编译器（原生依赖有预编译包）。
-开箱这一次是 96 个包 / 230MB / 十几秒。
-
-装完打开 <http://127.0.0.1:8900>。
-
-```
-stream [--port <n>] [--data <dir>]        起后端
-stream mcp                                给 agent 用的 stdio 入口（后端没起就替你起一份）
-stream add <包名>                          装一个能力 / recipe 包
-stream update [<包名>…] [--yes]            把内置 / 已装的包更到 npm 最新版（多了副作用要 --yes）
-stream restart [--force]                  重启后端（装 / 更 / 卸完有待重启项会问一句；
-                                          脚本里用 --restart / --no-restart 跳过那一问）
-stream recipe run <id> [--param 名字=值]… [--yes]
-                                          从命令行跑一条动作 recipe
-
-  --port, -p <n>   监听端口（默认 8900）
-  --data <dir>     数据目录（默认 ~/.stream）
-```
-
-- **数据全在 `~/.stream`**：删掉它就是重置；卸载 = 删掉它 + `npm rm -g @streamapp/stream`。
-- **只有一个端口**：前端、`/api/*`、`/ws`、插件全走 8900 这一扇门。
-- **大件用到才装**，不占开箱体积：RSSHub 在第一次跑到 RSSHub 源时装（约 400MB，43~147 秒，
-  看机器和网络）。
-- **`stream restart` 在前台档会把后端脱离终端**：前台 `stream` 起的后端重启时是自己再起一份、
-  旧的退出，新的那份不再挂在你的终端上——Ctrl-C 够不着它了，要停它按端口找 pid
-  （`lsof -i :8900` / `ss -ltnp`）。systemd 或 `stream mcp` 养着的后端没有这一层变化。
-
-### 跑一条 recipe，不经 agent
-
-```bash
-stream recipe run qq-send --param contact=张三 --param message=到了     # 只打印它会做什么
-stream recipe run qq-send --param contact=张三 --param message=到了 --yes  # 真跑
-```
-
-不带 `--yes` 只回执"会做什么"（目标应用 / 目标站点 / 参数），退出码 2，什么都不执行。退出码：
-0 做成 · 1 跑了但没读到落地回执 · 2 用法或参数 · 3 没正常收尾（**动作可能已做了一部分**，先核
-目标应用）· 4 环境（没连 Stream Desktop / any-use relay 未配置 / 要登录）· 5 够不着后端。`--json` 时
-stdout 只有一份 JSON。
-
-**要定时**：在 <http://127.0.0.1:8900> 的调度中心建一条任务，命令填 `stream`、参数填
-`recipe run qq-send --param contact=张三 --param message=到了 --yes`（不经 shell，参数逐个给）。
-从此它不需要任何 agent 在场；跑没跑成看任务的运行记录，退出码非 0 就是红。
+- **L0 设备执行**：[`any-use`](https://github.com/JaggerH/any-use)（Browser / Desktop / Android / iOS 登录态采集手脚）
+- **L1–L5 数据中台**：`Stream`（本包 —— 纯 Headless，无消费级 Web UI）
+- **L6 消费层 Agent**：`StreamLine`、Orca Bots、Claude Code、Codex、Cursor 或任意 Shell Agent
 
 ---
 
-## 上手：五步，每步都有判据
+## 安装与快速上手
 
-下面每一步都给了一条能跑的命令和一个该看到的答案。**判据不过就别往下走**——这条链路上每一种
-坏法都是安静的（采到游客态数据、流不排班、能力显示可用但一跑就失败），往下走只会把一个静默的
-失败带到更远的地方。
-
-### 1. 配置 any-use 浏览器 relay —— 不配的后果是静默的
-
-采集**借你自己浏览器的登录态**，底层由 [`any-use`](https://github.com/JaggerH/any-use) relay 驱动（Stream 不自带浏览器，也不碰你的
-密码）。没有配置 relay 时，小红书 / B 站 / 抖音这类站点只能拿到游客看得见的东西——**不报错，只是
-采得少、采得浅**。旧的 Chrome 扩展后端已经退役。
+需要 **Node 20+**（`node -v`）。无需 Neo4j 或外部图数据库，无需编译器。
 
 ```bash
-export ANY_USE_RELAY_URL=http://127.0.0.1:8766       # 或 ANY_USE_RELAY_HOST=cortana / ANY_USE_RELAYS='{...}'
-# ANY_USE_RELAY_HOST 会从 ~/.config/any-use/relays.json 解析对应条目
-# （兼容回退旧的 OMNI_USE_* 环境变量与 ~/.config/omni-use/relays.json）；
-# 可选 token：ANY_USE_RELAY_TOKEN（或 ANY_USE_TOKEN / STREAM_ANY_USE_RELAY_TOKEN）
+npm i -g @streamapp/stream
+stream init --preset ai-investing        # 生成 config.yaml、0600 权限 api-token、starter-pack.json 与 MCP 配置片段
+stream serve                             # 在 :8900 启动 Headless HTTP（/api/v1/*）与 MCP（/api/mcp/v1）
+stream doctor                            # 检查 Node 20+、/api/health、knowledge.db、api-token 与 any-use relay
 ```
 
-**判据**（health 会报告当前浏览器后端；旧中继诊断端点仍保留）：
+或在[源码仓库](https://github.com/JaggerH/stream)下用 Docker Compose 启动：
 
 ```bash
-curl -s 127.0.0.1:8900/api/health              # → {"ok":true,…,"browserBackend":"any-use"}
-curl -s 127.0.0.1:8900/api/browser-capability  # 旧扩展中继状态；未连旧中继时为 {"state":"never-seen",…}
+export STREAM_API_TOKEN="$(openssl rand -hex 32)"
+docker compose up -d
 ```
 
-relay 连不上时，采集会给出可执行的 `any-use` 配置错误，而不会去找已退役的 Chrome 扩展。
+**已经在用 Claude Code / Codex？** 把下面这段提示词直接贴给它：
 
-### 2. 订第一条流 —— 记得给它一个频道
+```text
+Install Stream with `npm i -g @streamapp/stream`, run `stream init --preset ai-investing`, start it
+with `stream serve`, verify `stream doctor` passes (`/api/health` returns ok:true and
+browserBackend:"any-use"), connect MCP via
+`claude mcp add --transport http stream http://127.0.0.1:8900/api/mcp/v1` (or `stream mcp` over stdio),
+and run `stream skills install`.
+```
 
-先找源：
+---
+
+## CLI 命令总览
+
+```text
+stream init [--preset ai-investing|osint-core|security-bounty] [--dir <path>] [--force]
+stream serve [--port <n>] [--host <addr>] [--data <dir>]
+stream mcp [--profile middleware|legacy]
+stream import <horizon|opml|substack|osint> [fileOrSlug] [--apply] [--url <baseUrl>] [--token <tok>] [--json]
+stream read <url> [--format markdown|json]
+stream query <graph|records> [options] [--url <baseUrl>] [--token <tok>] [--json]
+stream doctor [--url <baseUrl>] [--token <tok>] [--json]
+stream skills install [--url <baseUrl>] [--token <tok>] [--hosts claude-code,codex] [--json]
+stream add <包名>[@<版本>] [--restart|--no-restart]
+stream remove <包名> [--restart|--no-restart]
+stream update [<包名>…] [--yes] [--restart|--no-restart]
+stream restart [--force]
+stream recipe run <id> [--param k=v]… [--yes] [--json]
+stream recipe contribute <id> [--step <label> | --area <名字>]
+stream cdp-bind --server <url> --state <file> [--cdp <url>]
+```
+
+- 裸命令 `stream` 等同于 `stream serve`。
+- 所有可写状态保存在 `--data` 目录（默认 `~/.stream`：`config.yaml`、`api-token`、`knowledge.db`、`data/items.db`、`recipes/`、`skills/`）。删掉它即重置；卸载为删除该目录 + `npm rm -g @streamapp/stream`。
+
+---
+
+## 分步验证
+
+每一步都按副作用核验，不要靠“看起来好了”判断：
+
+### 1. 初始化并核验服务健康状态
 
 ```bash
-curl -s -G 127.0.0.1:8900/api/sources --data-urlencode "q=播客"
+stream init --preset ai-investing
+stream serve
+stream doctor
 ```
 
-`members[].source` 填它回的 `id`（**真正必须对的是这一个**），`plugin` 填它的 `adapter`
-（`rsshub` / `replay` / `builtin` …）：
+手工核验：
 
-运行下面的例子前，把 `<播客节目 id>` 换成小宇宙播客 URL 中的节目 id。
+```bash
+curl -s 127.0.0.1:8900/api/health
+# → {"ok":true,...,"browserBackend":"any-use"}
+```
+
+### 2. 配置 `any-use` relay（仅登录态 / 动态渲染站点需要）
+
+公开源与 `stream read <url>` 开箱即用，无需配置浏览器 relay。需要登录态的站点（X.com、小红书、抖音、
+微信公众号、Vulbox 等）通过 [`any-use`](https://github.com/JaggerH/any-use) relay 复用你的浏览器会话（Stream 不自带浏览器，也不保存密码）：
+
+```bash
+export ANY_USE_RELAYS='{"default":{"url":"http://127.0.0.1:8766","token":"<relay-token>"}}'
+# 或将同结构 JSON 写入 ~/.config/any-use/relays.json
+# （同时兼容回退旧的 OMNI_USE_* 环境变量与 ~/.config/omni-use/relays.json）
+stream doctor
+```
+
+### 3. 导入数据源或订阅定时流
+
+支持导入 Horizon、OPML、Substack 或内置 OSINT 预设（默认本地离线 dry-run；加 `--apply` 提交至 `POST /api/v1/sources/import`）：
+
+```bash
+stream import horizon ./horizon-config.json --apply
+stream import opml ./feeds.opml --apply
+stream import substack stratechery --apply
+stream import osint --apply
+```
+
+通过 HTTP 建定时流时，**必须在创建请求里直接带上 `channel_id`**（不属于任何频道的流只在本次会话生效，重启后会消失）：
 
 ```bash
 curl -s -X POST 127.0.0.1:8900/api/streams -H 'content-type: application/json' -d '{
-  "id": "my-podcast",
-  "label": "我的播客",
+  "id": "my-feed",
+  "label": "我的订阅",
   "strategy": "fanout",
-  "cadence_seconds": 86400,
+  "cadence_seconds": 3600,
   "options": {},
-  "channel_id": "default-audio",
-  "members": [{ "plugin": "rsshub", "source": "@streamapp/rsshub/xiaoyuzhou-podcast",
-                "params": { "id": "<播客节目 id>" } }]
+  "channel_id": "default-timeline",
+  "members": [{ "plugin": "rsshub", "source": "<source-id>", "params": {} }]
 }'
+curl -s -X POST 127.0.0.1:8900/api/streams/my-feed/refresh   # → {"fetched":...,"written":...}
 ```
 
-**`channel_id` 不是可选的讲究**：一条不属于任何频道的流，这次会话在调度里、**重启之后就没了**
-（开机只装载被某个频道引用的流）。要绑就在建流这一句里绑，别建完再补。频道用
-`curl -s 127.0.0.1:8900/api/channels` 看，开箱自带四个（`default-timeline` / `default-audio` /
-`default-video` / `default-tasks`）。
-
-**判据**：
+### 4. 在命令行抽取正文与查询结构化知识
 
 ```bash
-curl -s -X POST 127.0.0.1:8900/api/streams/my-podcast/refresh   # → {"fetched":961,"written":961}
+# 一行正文抽取（Readability + boilerplate-guard）
+stream read https://example.com/article --format markdown
+
+# 查询模式 A 双时态信念图谱（GET /api/v1/graph/beliefs）
+stream query graph --entity nvidia --as-of 2026-06-01T00:00:00Z --format markdown
+
+# 查询模式 B 自定义 JSON Schema 记录（GET /api/v1/schemas/:id/records）
+stream query records --schema ai_investing_signal --since 2026-06-01T00:00:00Z --json
 ```
 
-`fetched: 0` **不是**"没有新内容"。常见成因：那个 `source` 在本机解析不到、参数不对、缺登录态、
-或者那条源坏了。去 `curl -s "127.0.0.1:8900/api/debug/log?channel=harvest"` 看这一轮的分阶段
-结论——**日志里连一条这个源的记录都没有，就是根本没跑到它**，而不是跑了没结果。
+### 5. 接入 MCP 并安装 Agent Skills
 
-### 3. 打开需要钥匙的能力（转写 / 认字 / 摘要）
-
-先问它现在缺什么：
+**HTTP MCP（后端常驻时推荐）：**
 
 ```bash
-curl -s 127.0.0.1:8900/api/conversion-kinds
-# extract 那一行的 branches: {"stt":false,"ocr":true,"article":true}   ← stt 缺钥匙
+claude mcp add --transport http stream http://127.0.0.1:8900/api/mcp/v1
 ```
 
-要语音转文字就配一把 Groq 的 key。**Stream 可以替你去申请**——它在你自己的 Chrome 里打开厂商
-控制台、用你**已经登录**的账号建一把新 key，写进本地配置（不经过任何第三方）。
-
-> **前提：先在那个 Chrome 里登录 <https://console.groq.com>**（Groq 支持用 Google 账号登录，免费额度
-> 够用）。这一步用的就是你现成的登录态——没登录的话它会停在登录页，这不是失败，是缺前提。
-
+**stdio MCP 转发壳（后端未起时自动拉起）：**
 
 ```bash
-curl -s -X POST 127.0.0.1:8900/api/source-runtime-config/provision \
-  -H 'content-type: application/json' \
-  -d '{"pluginId":"builtin","sourceId":"groq-whisper","params":{"name":"stream-auto-7f3a"}}'
-# → secrets.apiKey.configured: true            实测约 17 秒
+claude mcp add stream -- stream mcp                   # 默认 middleware 档（/api/mcp/v1，404 自动降级 /api/mcp）
+claude mcp add stream -- stream mcp --profile legacy  # 显式使用 legacy 档（/api/mcp）
 ```
 
-自己去 <https://console.groq.com/keys> 拿一把、用 `PUT /api/source-runtime-config` 填进去也行。
-**配完不用重启**，下一次问就变了：
+**Codex**（`~/.codex/config.toml`）：
+
+```toml
+[mcp_servers.stream]
+command = "stream"
+args = ["mcp"]
+```
+
+**将 Stream Skills 安装进 Claude Code（`~/.claude/skills/`）与 Codex（`~/.agents/skills/`）：**
 
 ```bash
-curl -s 127.0.0.1:8900/api/conversion-kinds     # branches.stt → true
+stream skills install
+curl -s 127.0.0.1:8900/api/skills   # 核验 hosts[].landings[].mode
 ```
 
-转写一集：
+### 6. 运行动作 Recipe 与管理能力包
 
 ```bash
-curl -s -X POST 127.0.0.1:8900/api/conversions -H 'content-type: application/json' \
-     -d '{"kind":"extract","item":"<item id>"}'      # → {"id":"cv_…","status":"running"}
-curl -s 127.0.0.1:8900/api/conversions/cv_…          # 轮到 status:"done"，result.text 就是文字稿
+stream add @streamapp/netdisk
+stream update --yes --restart
+stream recipe run <recipe-id> --param key=value        # 仅预览会做什么（退出码 2）
+stream recipe run <recipe-id> --param key=value --yes  # 真正执行并输出回执
 ```
-
-一小时的播客约 4~5 分钟（取媒体和重编码占大头，真正的识别只要几十秒）。
-
-### 4. 接一个对话宿主（可选）
-
-Stream 自己没有对话，用你已有的 agent。三步，第三步才是可选的：
-
-**一、装 Stream。** 第 1 步已经做完了（`npm i -g @streamapp/stream && stream`）。
-**装了它就有电脑操作**——用户自己那个已登录的 Chrome，加上原生桌面窗口。
-
-**二、宿主那边配一行，指向 Stream。**
-
-```bash
-claude mcp add stream -- stream mcp      # Codex 是 config.toml 的 mcp_servers 一行
-```
-
-`stream mcp` 是一层 stdio 壳：它探一次本机的后端，在场就整面转发到 `/api/mcp`，不在场就先把
-后端拉起来再转发。**这一行此后不用再改**——往 Stream 里加多少能力，工具都从同一个口出去。
-
-**三、想要更多能力就往里加：**
-
-```bash
-stream add @streamapp/netdisk      # 网盘：验分享 / 转存 / 直链 / 跳转
-stream remove @streamapp/netdisk   # 不想要了
-```
-
-能力包是 Stream 包的一格槽位（`package.json#stream.capability`），装进 `<dataDir>/recipes/`
-后由后端在**自己进程里**挂上——登录态不出这个进程。界面上的「组件」页里点装是同一条路。
-**装完要重启后端才生效**（安装那一刻只落盘），装上了没有的话先重启再排查。
-
-内容检索与下载适配器不随新安装默认带上；需要时由你明确选择安装：
-
-```bash
-stream add @streamapp/bt0
-stream add @streamapp/btbtla
-stream add @streamapp/1lou
-stream add @streamapp/zuna
-stream add @streamapp/toubiec
-stream add @streamapp/shooter
-stream add @streamapp/iqiyi
-```
-
-它们仍是独立的 Stream 包，默认不带只是避免发行包替用户决定内容来源；安装、审核与卸载都走同一条
-`stream add` / `stream remove` 链路。
-
-再往下：第 5 节把 Stream 的 skill 装给你的 agent（MCP 给工具，skill 给"什么时候用哪个"）。
-
-#### DSH 用户多一样：Stream UI bundle
-
-DSH 装上它之后整张脸就是 Stream（内容流 + 对话）。它也读第 5 节装的那批 skill（同一个
-`~/.agents/skills/` 目录）：
-
-```bash
-npm i -g @deepseek-ai/dsh@0.2.0-rc.2   # 引擎版本要对得上：这份 bundle 按 0.2.0 的客户端模块表构建
-# 装进已经带 web 界面的那个 profile（$DSH_HOME/profiles/web）——bundle 关掉的是 web-app 的整页壳，
-# 新建的空 profile 里没有它可关。想单独留一个 profile 给 Stream：先 cp -r profiles/web profiles/stream，再把下面的 web 换成 stream。
-dsh plugin --profile web add @streamapp/dsh-plugin-stream-ui
-dsh web                                                          # 单独的 profile 就是 dsh --profile stream
-```
-
-这份 bundle 是**唯一**要装进 DSH profile 的东西；能力包一律装进 Stream，DSH 那边一个字都不用改。
-Stream 后端照常跑着就行（`stream`），那张页在本机哪个口上都不用告诉它——本机来源默认可信。
-后端和 DSH 不在同一台机器时才需要登记：`STREAM_TRUSTED_ORIGINS=http://<那台机器>:<口> stream`。
-
-> **模型是你自己的**：在 DSH 的「设置 - 模型」页配 provider；Stream 不参与。
-> **前面三步都不依赖它**——收集、采集、转写都不用模型。
-
-### 接给别的 AI 客户端（MCP）
-
-不走 `stream mcp` 也行：后端跑着就直接用 HTTP 这一档 `http://127.0.0.1:8900/api/mcp`
-（设了 `api_token` 才需要 `Authorization: Bearer …`）。不想让后端常驻就用 stdio 那一档，
-客户端按需拉起进程。三条路的工具集一样。
-
-### 5. 把 Stream 的 skill 装进你自己的 agent（Claude Code / Codex）
-
-上一步给的是**工具**，这一步给的是**手艺**——什么时候用哪个、按什么顺序、什么算数。
-
-```bash
-curl -s -X POST 127.0.0.1:8900/api/skills/install
-```
-
-它把随包出货的 skill 刷进 `~/.stream/skills/`，再从 `~/.claude/skills/`（Claude Code）和
-`~/.agents/skills/`（Codex）**链接**过去。是链接不是拷贝——升级之后两边同时变新。
-
-**判据**：
-
-```bash
-curl -s 127.0.0.1:8900/api/skills      # hosts[].landings[].mode 都是 "link"
-```
-
-Claude Code 里敲 `/stream-` 看得到它们，Codex 里是 `$stream-`。名字一律带 `stream-` 前缀，
-**不会顶掉你自己的同名 skill**；那个位置已经有别的东西就跳过并说明。撤销用
-`POST /api/skills/uninstall`（只删它自己建的那些）。`mode` 报 `"copy"` 说明这台机器建不出
-符号链接——功能一样，但升级后要再跑一次 install。
 
 ---
 
-## 出问题时先跑这几句
+## 排查速查表
 
-**以副作用为准，不要以"应该好了"为准**——每一种坏法都是安静的。
-
-| 问 | 命令 | 绿的样子 |
+| 问题 | 命令 | 正常的绿灯样子 |
 |---|---|---|
-| 后端活着吗 | `curl -s 127.0.0.1:8900/api/health` | `{"ok":true}` |
-| 采集的手在不在 | `curl -s 127.0.0.1:8900/api/browser-capability` | `"state":"ready"` |
-| 这条流在调度里吗 | `curl -s 127.0.0.1:8900/api/streams` | 看得到你建的那个 id |
-| 它真采到东西了吗 | `POST /api/streams/<id>/refresh` | `fetched > 0` **且** `written > 0` |
-| 这个能力现在能用吗 | `curl -s 127.0.0.1:8900/api/conversion-kinds` | 那条的 `available` / `branches.*` 为 true |
-| 我自己写的 recipe 装载了吗 | `curl -s 127.0.0.1:8900/api/recipes/local` | `ok: true`（`dir` 就是该往哪写；没装载会带 `error` 原文） |
-| 这件事为什么做不了 | MCP 工具 `capability_status` | 它会分清「缺钥匙且我能替他申请」/「缺钥匙只能他自己拿」/「根本不是缺钥匙」 |
+| 一键环境自检 | `stream doctor` | 退出码 0（`node_version`、`daemon_health`、`knowledge_db`、`api_token`、`any_use_relay`） |
+| 后端活着吗 | `curl -s 127.0.0.1:8900/api/health` | `{"ok":true,...,"browserBackend":"any-use"}` |
+| 流真采到东西了吗 | `curl -s -X POST 127.0.0.1:8900/api/streams/<id>/refresh` | `fetched > 0` 且 `written > 0` |
+| 转换能力可用吗 | `curl -s 127.0.0.1:8900/api/conversion-kinds` | 对应 `available` / `branches.*` 为 `true` |
+| Agent Skills 装好了吗 | `curl -s 127.0.0.1:8900/api/skills` | `hosts[].landings[].mode` 为 `"link"`（或 `"copy"`） |
 
-三个最容易误判的地方：
+完整仓库与 API 文档：<https://github.com/JaggerH/stream>。
 
-- **`fetched: 0` 不等于「没有新内容」**（见第 2 步）。
-- **建流不带 `channel_id`**：这次能跑，重启后消失。
-- **「配好了」不等于「能用了」**：判据是那条能力自己的自述（`/api/conversion-kinds`），
-  不是配置那一格的 `configured`。
-
----
-
-Apache-2.0 · 数据全在本机，不上传任何地方。
+Apache-2.0 · 所有数据均保存在本机。

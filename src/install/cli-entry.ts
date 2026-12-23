@@ -1,13 +1,9 @@
 /**
- * `stream` 命令的入口（被 `scripts/build-cli.mjs` 打成 `cli/bin/stream.mjs`）。
+ * `stream` 命令的入口（被 `scripts/build-cli.mjs` 打成 `cli/bin/stream.mjs`，也可经 `tsx src/install/cli.ts` 直接调用）。
  *
- * 不给子命令时它只做三件事：认参数、把 cwd 挪到资源目录、import 后端。**没有第四件**——
- * 发行形态的启动契约在 `cli.ts` 头注里，这里不许再长出别的逻辑。
- *
- * 子命令（`mcp` / `add` / `remove` / `recipe …`）在那三件事**之前**就分叉出去：它们
- * **不 chdir 到资源目录、不 import server.mjs**。`mcp` 是一层 stdio 壳（后端在别处，可能是
- * 它自己 spawn 的那一份），`add` / `remove` 只碰 `<dataDir>/recipes/`，`recipe run` 是打后端
- * HTTP 的薄客户端。走进 chdir 那条路的代价不是慢一点，是**在这个进程里把整个后端起起来**。
+ * 子命令（`init` / `mcp` / `import` / `read` / `query` / `doctor` / `skills` / `add` / `remove` /
+ * `update` / `restart` / `recipe` / `cdp-bind`）在起后端**之前**分叉出去：它们不 chdir 到资源目录、
+ * 也不 import `server.mjs`。只有 `serve`（或裸 `stream`）起 Headless 后端。
  */
 import { dirname, join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -36,21 +32,56 @@ if (opts.error) {
   process.exit(2)
 }
 
-if (opts.command) {
-  if (opts.command.kind === 'mcp') {
+if (opts.command && opts.command.kind !== 'serve') {
+  if (opts.command.kind === 'init') {
+    const { runInitCommand } = await import('./init-command.ts')
+    const result = runInitCommand(opts.command, {
+      env: process.env,
+      dataDir: opts.dataDir,
+      port: opts.port,
+    })
+    process.exitCode = result.exitCode
+  } else if (opts.command.kind === 'mcp') {
     // **stdout 从这一刻起只有 JSON-RPC**：日志一律走 stderr（runMcpCommand 自己守着这条）。
     const { runMcpCommand } = await import('./mcp-command.ts')
-    // `--port` / `--data` 不能被静默吞掉：探针和「探不到就替你起一份」都要照这两个值走，不然
-    // 用户传了 `--port 9001` 却看着命令探/起在 8900 上，百思不得其解。显式 flag 优先于环境里
-    // 已经有的 STREAM_BACKEND_URL / STREAM_DATA_DIR。
     const env = { ...process.env }
     if (opts.port) env.STREAM_BACKEND_URL = `http://127.0.0.1:${opts.port}`
     if (opts.dataDir) env.STREAM_DATA_DIR = opts.dataDir
-    await runMcpCommand({ env })
+    await runMcpCommand({ env, ...(opts.command.profile ? { profile: opts.command.profile } : {}) })
+  } else if (opts.command.kind === 'import') {
+    const { runImportCommand } = await import('./middleware-cli.ts')
+    process.exitCode = await runImportCommand(opts.command, {
+      env: process.env,
+      port: opts.port,
+      dataDir: opts.dataDir,
+    })
+  } else if (opts.command.kind === 'read') {
+    const { runReadCommand } = await import('./middleware-cli.ts')
+    process.exitCode = await runReadCommand(opts.command, { env: process.env })
+  } else if (opts.command.kind === 'query') {
+    const { runQueryCommand } = await import('./middleware-cli.ts')
+    process.exitCode = await runQueryCommand(opts.command, {
+      env: process.env,
+      port: opts.port,
+      dataDir: opts.dataDir,
+    })
+  } else if (opts.command.kind === 'doctor') {
+    const { runDoctorCommand } = await import('./middleware-cli.ts')
+    process.exitCode = await runDoctorCommand(opts.command, {
+      env: process.env,
+      port: opts.port,
+      dataDir: opts.dataDir,
+    })
+  } else if (opts.command.kind === 'skills-install') {
+    const { runSkillsInstallCommand } = await import('./middleware-cli.ts')
+    process.exitCode = await runSkillsInstallCommand(opts.command, {
+      env: process.env,
+      port: opts.port,
+      dataDir: opts.dataDir,
+    })
   } else if (opts.command.kind === 'recipe-run') {
     const { runRecipeRunCommand } = await import('./recipe-run.ts')
     const { DEFAULT_BACKEND_URL } = await import('./mcp-command.ts')
-    // `--port` 优先于环境里的 STREAM_BACKEND_URL，理由同上面 mcp 那格。
     const backendUrl = opts.port ? `http://127.0.0.1:${opts.port}` : (process.env.STREAM_BACKEND_URL ?? DEFAULT_BACKEND_URL)
     process.exitCode = await runRecipeRunCommand(opts.command, { backendUrl, apiToken: process.env.STREAM_API_TOKEN })
   } else if (opts.command.kind === 'recipe-contribute') {
@@ -61,12 +92,10 @@ if (opts.command) {
       streamVersion: typeof __STREAM_CLI_VERSION__ === 'string' ? __STREAM_CLI_VERSION__ : 'dev',
     })
   } else if (opts.command.kind === 'cdp-bind') {
-    // 独立长驻进程：不 chdir 到资源目录、不 import 后端（见 cdp-bind-command.ts 头注）。
     const { runCdpBindCommand } = await import('./cdp-bind-command.ts')
     process.exitCode = await runCdpBindCommand(opts.command)
   } else {
     const { runAddCommand, runRemoveCommand, runUpdateCommand, runRestartCommand } = await import('./add-command.ts')
-    // `--port` 优先于环境里的 STREAM_BACKEND_URL，理由同上面 mcp 那格：探的是哪个后端就装到哪个后端。
     const env = { ...process.env }
     if (opts.port) env.STREAM_BACKEND_URL = `http://127.0.0.1:${opts.port}`
     const shared = { env, dataDir: opts.dataDir, selfEntry: process.argv[1] }
@@ -80,25 +109,27 @@ if (opts.command) {
   }
 } else {
   const here = dirname(fileURLToPath(import.meta.url))
-  const resources = join(here, '..', 'resources')
-  const server = join(resources, 'server.mjs')
-  if (!existsSync(server)) {
-    // 空壳包的样子：装上了、命令在、一跑就找不到后端。`prepack` 那道闸拦的就是这个，
-    // 但万一漏过去了，这里要说人话而不是抛一个 ERR_MODULE_NOT_FOUND。
-    console.error(`stream: 这份安装里没有后端（${server} 不在）——包可能是空壳，重装一次：npm i -g @streamapp/stream`)
-    process.exit(1)
-  }
+  const packagedResources = join(here, '..', 'resources')
+  const packagedServer = join(packagedResources, 'server.mjs')
+  const sourceServer = join(here, '..', 'serve.ts')
 
   const dataDir = opts.dataDir ?? defaultDataDir()
   mkdirSync(dataDir, { recursive: true })
   Object.assign(process.env, envForServer(opts))
 
-  // **cwd 必须是资源目录**：后端按相对路径找内置包和那份 job 清单。这一步漏了，症状是
-  // "一个源都没有"而不是报错。
-  process.chdir(resources)
+  const port = process.env.STREAM_PORT ?? '8900'
+  const host = process.env.STREAM_HOST ?? '::'
 
-  console.log(`[stream] 数据目录 ${dataDir}`)
-  console.log(`[stream] 起来之后打开 http://127.0.0.1:${process.env.STREAM_PORT ?? 8900}`)
-
-  await import(pathToFileURL(server).href)
+  if (existsSync(packagedServer)) {
+    // **cwd 必须是资源目录**：发行包后端按相对路径找内置包和那份 job 清单。
+    process.chdir(packagedResources)
+    console.log(`[stream] Headless middleware dataDir=${dataDir} listen=${host}:${port} (HTTP /api/v1/*, MCP /api/mcp/v1)`)
+    await import(pathToFileURL(packagedServer).href)
+  } else if (existsSync(sourceServer)) {
+    console.log(`[stream] Headless middleware (source) dataDir=${dataDir} listen=${host}:${port} (HTTP /api/v1/*, MCP /api/mcp/v1)`)
+    await import(pathToFileURL(sourceServer).href)
+  } else {
+    console.error(`stream: 找不到后端入口（${packagedServer} 或 ${sourceServer}）——包可能是空壳，请重装 @streamapp/stream`)
+    process.exit(1)
+  }
 }
