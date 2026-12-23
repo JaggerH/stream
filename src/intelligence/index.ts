@@ -1,9 +1,11 @@
 import type Database from 'better-sqlite3'
 import {
   attributePrimarySource,
+  resolveOfficialDomains,
   type AttributionOptions,
   type AttributionResult,
   type AttributionSignal,
+  type ResolveOfficialDomainsOptions,
 } from './attribution.ts'
 import {
   detectBlindspots,
@@ -65,6 +67,10 @@ export class IntelligenceMiddlewareStore {
     opts?: AttributionOptions,
   ): AttributionResult<T> {
     return attributePrimarySource(signals, opts)
+  }
+
+  resolveOfficialDomains(opts?: ResolveOfficialDomainsOptions): string[] {
+    return resolveOfficialDomains(opts)
   }
 
   evaluateBridging(signals: ReadonlyArray<BridgingSignal>, policy?: BridgingPolicy): BridgingEvaluation {
