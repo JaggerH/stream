@@ -2,7 +2,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { ArticleCache, extractArticleFromHtml, selectedArticleExtractor } from './extract.ts'
+import {
+  ArticleCache,
+  disposeTrafilaturaWorker,
+  extractArticleFromHtml,
+  getTrafilaturaWorkerStats,
+  selectedArticleExtractor,
+} from './extract.ts'
 
 const articles = new ArticleCache()
 import { ownedFetch } from '../http/owned-outbound.ts'
@@ -140,20 +146,64 @@ describe('articles.extract — 页面元数据的发布时间', () => {
   })
 })
 
-describe('extractor engine selection (opt-in trafilatura)', () => {
+describe('extractor engine selection (opt-in trafilatura / hybrid)', () => {
   const BODY = '<article><p>Real body paragraph one with enough words to be scored as content here.</p>'
     + '<p>Second paragraph also with a fair number of words to keep the scorer happy.</p></article>'
+  const LONG_BODY = '<article>'
+    + '<p>First full paragraph with plenty of prose words so Readability word count easily clears the hybrid threshold without needing any external fallback.</p>'
+    + '<p>Second full paragraph providing concrete narrative detail, multiple sentences, and clean structure that passes boilerplate guards cleanly on its own.</p>'
+    + '<p>Third full paragraph ensuring total word count is comfortably above sixty words for pure Node extraction verification in hybrid mode.</p>'
+    + '</article>'
 
-  afterEach(() => {
+  function makeFakePythonWrapper(dir: string, payload: Record<string, unknown>): string {
+    const fake = join(dir, 'fake-python')
+    const jsonPayload = JSON.stringify(payload)
+    // Executable wrapper invoking Node to speak the persistent JSON-lines protocol (zero Python needed in CI)
+    writeFileSync(
+      fake,
+      `#!${process.execPath}
+const readline = require('node:readline');
+const payload = ${jsonPayload};
+process.stdout.write(JSON.stringify({ ready: true, pid: process.pid, version: 'fake-2.4.0' }) + '\\n');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const req = JSON.parse(trimmed);
+  if (req.cmd === 'shutdown') {
+    process.stdout.write(JSON.stringify({ id: req.id, ok: true, pid: process.pid, shutdown: true }) + '\\n');
+    process.exit(0);
+  }
+  process.stdout.write(JSON.stringify({ id: req.id, ok: true, pid: process.pid, result: payload }) + '\\n');
+});
+`,
+    )
+    chmodSync(fake, 0o755)
+    return fake
+  }
+
+  afterEach(async () => {
     delete process.env.STREAM_ARTICLE_EXTRACTOR
     delete process.env.STREAM_TRAFILATURA_PYTHON
+    delete process.env.STREAM_TRAFILATURA_WORKERS
+    delete process.env.STREAM_TRAFILATURA_IDLE_MS
+    delete process.env.STREAM_TRAFILATURA_TIMEOUT_MS
+    await disposeTrafilaturaWorker()
   })
 
-  it('defaults to pure-Node readability; only explicit trafilatura opts in', () => {
+  it('defaults to pure-Node readability; explicit trafilatura and hybrid opt in', () => {
     expect(selectedArticleExtractor({})).toBe('readability')
     expect(selectedArticleExtractor({ STREAM_ARTICLE_EXTRACTOR: 'readability' })).toBe('readability')
     expect(selectedArticleExtractor({ STREAM_ARTICLE_EXTRACTOR: 'nonsense' })).toBe('readability')
     expect(selectedArticleExtractor({ STREAM_ARTICLE_EXTRACTOR: 'trafilatura' })).toBe('trafilatura')
+    expect(selectedArticleExtractor({ STREAM_ARTICLE_EXTRACTOR: 'hybrid' })).toBe('hybrid')
+  })
+
+  it('never spawns trafilatura worker in default readability mode', async () => {
+    mockPage(`<!DOCTYPE html><html><head><title>Pure Node</title></head><body>${BODY}</body></html>`)
+    const a = await new ArticleCache().extract('https://example.com/pure-node')
+    expect(a?.title).toBe('Pure Node')
+    expect(getTrafilaturaWorkerStats()).toBeNull()
   })
 
   it('falls back to readability when python/trafilatura is absent', async () => {
@@ -165,30 +215,65 @@ describe('extractor engine selection (opt-in trafilatura)', () => {
     expect(a?.html).toContain('Real body paragraph')
   })
 
-  it('uses trafilatura output when the hook is present and succeeds', async () => {
+  it('reuses one warm persistent trafilatura worker across multiple URLs when enabled', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'stream-traf-test-'))
-    const fake = join(dir, 'fake-python')
-    const payload = JSON.stringify({
+    const fake = makeFakePythonWrapper(dir, {
       title: 'Traf Title',
       author: 'Traf Author',
       date: '2026-09-28',
       excerpt: 'Traf excerpt',
       image: 'https://example.com/traf.jpg',
-      text: '第一段：特рафилатура抽出的正文，用于验证可选钩子确实被调用。\n第二段：继续补充足够长的内容，确保守卫放行。',
+      text: '第一段：特拉菲拉图拉抽出的正文，用于验证持久工作进程确实被复用。\n第二段：继续补充足够长的内容，确保守卫放行。',
     })
-    writeFileSync(fake, `#!/bin/sh\ncat >/dev/null\nprintf '%s' '${payload}'\n`)
-    chmodSync(fake, 0o755)
     try {
       process.env.STREAM_ARTICLE_EXTRACTOR = 'trafilatura'
       process.env.STREAM_TRAFILATURA_PYTHON = fake
       mockPage(`<!DOCTYPE html><html><head><title>Base Title</title></head><body>${BODY}</body></html>`)
-      const a = await new ArticleCache().extract('https://example.com/traf-ok')
-      expect(a?.title).toBe('Traf Title')
-      expect(a?.author).toBe('Traf Author')
-      expect(a?.published).toBe('2026-09-28')
-      expect(a?.html).toContain('特рафилатура抽出的正文')
-      expect(a?.domain).toBe('example.com')
+      const cache = new ArticleCache()
+      const a1 = await cache.extract('https://example.com/traf-ok-1')
+      const a2 = await cache.extract('https://example.com/traf-ok-2')
+      expect(a1?.title).toBe('Traf Title')
+      expect(a1?.author).toBe('Traf Author')
+      expect(a1?.published).toBe('2026-09-28')
+      expect(a1?.html).toContain('特拉菲拉图拉抽出的正文')
+      expect(a1?.domain).toBe('example.com')
+      expect(a2?.title).toBe('Traf Title')
+
+      const stats = getTrafilaturaWorkerStats()
+      expect(stats?.spawns).toBe(1)
+      expect(stats?.requests).toBe(2)
+      expect(stats?.succeeded).toBe(2)
     } finally {
+      await disposeTrafilaturaWorker()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('hybrid mode skips trafilatura on clean pages and invokes it on hard/short pages', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'stream-traf-hybrid-'))
+    const fake = makeFakePythonWrapper(dir, {
+      title: 'Hybrid Recovered Title',
+      text: 'Recovered full article body from persistent trafilatura worker when Readability returned only a short stub.',
+    })
+    try {
+      process.env.STREAM_ARTICLE_EXTRACTOR = 'hybrid'
+      process.env.STREAM_TRAFILATURA_PYTHON = fake
+      const cache = new ArticleCache()
+
+      // Clean substantial page -> stays pure Node, zero Python spawn
+      mockPage(`<!DOCTYPE html><html><head><title>Clean Node Page</title></head><body>${LONG_BODY}</body></html>`)
+      const clean = await cache.extract('https://example.com/hybrid-clean')
+      expect(clean?.title).toBe('Clean Node Page')
+      expect(getTrafilaturaWorkerStats()).toBeNull()
+
+      // Short / shell page -> falls back to persistent trafilatura worker
+      mockPage('<!DOCTYPE html><html><head><title>Stub</title></head><body><div>Short stub only.</div></body></html>')
+      const hard = await cache.extract('https://example.com/hybrid-hard')
+      expect(hard?.title).toBe('Hybrid Recovered Title')
+      expect(hard?.html).toContain('Recovered full article body')
+      expect(getTrafilaturaWorkerStats()?.spawns).toBe(1)
+    } finally {
+      await disposeTrafilaturaWorker()
       rmSync(dir, { recursive: true, force: true })
     }
   })

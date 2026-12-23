@@ -5,15 +5,23 @@
  *  Comments are NOT extracted here — Readability treats them as clutter. Discussion threads
  *  are harvested per-community (see content/comments/*).
  *
- *  Optional `STREAM_ARTICLE_EXTRACTOR=trafilatura` swaps the body extraction to the Python
- *  trafilatura CLI/API when installed, and transparently falls back to Readability when
- *  Python/trafilatura is absent. The default stays pure Node for speed and zero dependencies. */
+ *  Optional `STREAM_ARTICLE_EXTRACTOR=trafilatura` (or `hybrid` for hard/fallback pages) swaps
+ *  body extraction to a lazy persistent Python `trafilatura` stdio worker pool when installed,
+ *  and transparently falls back to Readability when Python/trafilatura is absent. The default
+ *  stays pure Node for speed and zero dependencies. */
 
 import { Readability } from '@mozilla/readability'
-import { spawn } from 'node:child_process'
 import { parseHTML } from 'linkedom'
 import { safeFetchText } from '../adapters/safe-fetch.ts'
+import { htmlToMarkdown } from './article-text.ts'
+import { guardArticleText } from './boilerplate-guard.ts'
 import { sanitizeHtml } from './sanitize.ts'
+import {
+  TrafilaturaWorker,
+  TrafilaturaWorkerPool,
+  type TrafilaturaPoolStats,
+  type TrafilaturaResult,
+} from './trafilatura-worker.ts'
 import type { Article } from './types.ts'
 import type { ContentCache } from '../content-cache.ts'
 
@@ -284,102 +292,78 @@ function pageUrlFor(finalUrl: string): string | undefined {
   }
 }
 
-export type ArticleExtractorEngine = 'readability' | 'trafilatura'
+export type ArticleExtractorEngine = 'readability' | 'trafilatura' | 'hybrid'
 
 /** Which extraction backend is selected. Default = pure-Node Readability. Opt-in trafilatura
- *  via `STREAM_ARTICLE_EXTRACTOR=trafilatura`; unknown values fall back to the default. */
+ *  via `STREAM_ARTICLE_EXTRACTOR=trafilatura` or `hybrid` (Readability first, persistent
+ *  trafilatura worker on hard/fallback pages); unknown values fall back to the default. */
 export function selectedArticleExtractor(env: NodeJS.ProcessEnv = process.env): ArticleExtractorEngine {
-  return (env.STREAM_ARTICLE_EXTRACTOR ?? '').trim().toLowerCase() === 'trafilatura'
-    ? 'trafilatura'
-    : 'readability'
+  const mode = (env.STREAM_ARTICLE_EXTRACTOR ?? '').trim().toLowerCase()
+  if (mode === 'trafilatura' || mode === 'hybrid') return mode
+  return 'readability'
 }
 
-interface TrafilaturaResult {
-  text: string
-  title?: string
-  author?: string
-  date?: string
-  excerpt?: string
-  image?: string
+export { TrafilaturaWorker, TrafilaturaWorkerPool }
+export type { TrafilaturaPoolStats, TrafilaturaResult }
+
+function parseEnvInt(raw: string | undefined, fallback: number, min: number, max: number): number {
+  if (!raw?.trim()) return fallback
+  const n = Number.parseInt(raw.trim(), 10)
+  if (!Number.isFinite(n)) return fallback
+  return Math.max(min, Math.min(max, n))
 }
 
-const TRAFILATURA_SCRIPT = `
-import sys, json
-try:
-    import trafilatura
-except Exception:
-    raise SystemExit(3)
-html = sys.stdin.read()
-url = sys.argv[1] if len(sys.argv) > 1 else None
-try:
-    raw = trafilatura.extract(html, url=url, include_comments=False, output_format='json', with_metadata=True)
-except Exception:
-    raise SystemExit(4)
-if not raw:
-    raise SystemExit(5)
-sys.stdout.write(raw)
-`.trim()
+let sharedWorkerPool: TrafilaturaWorkerPool | null = null
+let sharedWorkerKey: string | null = null
 
-/** Optional trafilatura hook. Spawns Python with the trafilatura module, feeding the already
- *  fetched HTML on stdin. Any failure (missing python, missing module, timeout, bad JSON) returns
- *  null so callers fall back to Readability transparently. */
-export async function extractWithTrafilatura(html: string, finalUrl: string): Promise<TrafilaturaResult | null> {
-  const python = process.env.STREAM_TRAFILATURA_PYTHON?.trim() || 'python3'
-  return await new Promise<TrafilaturaResult | null>((resolve) => {
-    let settled = false
-    let child: ReturnType<typeof spawn>
-    const finish = (value: TrafilaturaResult | null) => {
-      if (settled) return
-      settled = true
-      clearTimeout(timer)
-      resolve(value)
-    }
-    const timer = setTimeout(() => {
-      try { child?.kill('SIGKILL') } catch { /* already gone */ }
-      finish(null)
-    }, 15_000)
-    try {
-      child = spawn(python, ['-c', TRAFILATURA_SCRIPT, finalUrl], { stdio: ['pipe', 'pipe', 'pipe'] })
-    } catch {
-      finish(null)
-      return
-    }
-    let stdout = ''
-    child.on('error', () => finish(null))
-    child.stdout?.on('data', (chunk: Buffer | string) => {
-      stdout += String(chunk)
-      if (stdout.length > 5_000_000) {
-        try { child.kill('SIGKILL') } catch { /* ignore */ }
-        finish(null)
-      }
-    })
-    child.stderr?.resume()
-    child.stdin?.on('error', () => { /* child exited before reading stdin */ })
-    child.on('close', (code) => {
-      if (code !== 0) return finish(null)
-      try {
-        const parsed = JSON.parse(stdout) as Record<string, unknown>
-        const text = typeof parsed.text === 'string' ? parsed.text.trim() : ''
-        if (!text) return finish(null)
-        const str = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : undefined)
-        finish({
-          text,
-          title: str(parsed.title),
-          author: str(parsed.author),
-          date: str(parsed.date),
-          excerpt: str(parsed.excerpt),
-          image: str(parsed.image),
-        })
-      } catch {
-        finish(null)
-      }
-    })
-    try {
-      child.stdin?.end(html)
-    } catch {
-      finish(null)
-    }
+function getSharedTrafilaturaPool(env: NodeJS.ProcessEnv = process.env): TrafilaturaWorkerPool {
+  const pythonBin = env.STREAM_TRAFILATURA_PYTHON?.trim() || 'python3'
+  const poolSize = parseEnvInt(env.STREAM_TRAFILATURA_WORKERS, 1, 1, 8)
+  const idleTimeoutMs = parseEnvInt(env.STREAM_TRAFILATURA_IDLE_MS, 60_000, 0, 3_600_000)
+  const requestTimeoutMs = parseEnvInt(env.STREAM_TRAFILATURA_TIMEOUT_MS, 10_000, 500, 120_000)
+  const key = `${pythonBin}\0${poolSize}\0${idleTimeoutMs}\0${requestTimeoutMs}`
+
+  if (sharedWorkerPool && sharedWorkerKey === key) {
+    return sharedWorkerPool
+  }
+
+  if (sharedWorkerPool) {
+    const previous = sharedWorkerPool
+    sharedWorkerPool = null
+    sharedWorkerKey = null
+    void previous.dispose()
+  }
+
+  sharedWorkerPool = new TrafilaturaWorkerPool({
+    pythonBin,
+    poolSize,
+    idleTimeoutMs,
+    requestTimeoutMs,
   })
+  sharedWorkerKey = key
+  return sharedWorkerPool
+}
+
+/** Dispose the module-level persistent Trafilatura worker pool (used on shutdown and in tests). */
+export async function disposeTrafilaturaWorker(): Promise<void> {
+  const previous = sharedWorkerPool
+  sharedWorkerPool = null
+  sharedWorkerKey = null
+  if (previous) await previous.dispose()
+}
+
+/** Snapshot stats for the lazy shared Trafilatura worker pool, or `null` if never started. */
+export function getTrafilaturaWorkerStats(): TrafilaturaPoolStats | null {
+  return sharedWorkerPool ? sharedWorkerPool.stats() : null
+}
+
+/** Optional trafilatura hook backed by a lazy persistent Python stdio worker pool.
+ *  Reuses warm worker processes across URLs to avoid per-URL interpreter/import cold start.
+ *  Any failure (missing python, missing module, timeout, crash, bad JSON) returns null so
+ *  callers fall back to pure-Node Readability transparently. */
+export async function extractWithTrafilatura(html: string, finalUrl: string): Promise<TrafilaturaResult | null> {
+  const pool = getSharedTrafilaturaPool(process.env)
+  return pool.extract(html, finalUrl)
 }
 
 function plainTextToHtml(text: string): string {
@@ -392,36 +376,79 @@ function plainTextToHtml(text: string): string {
     .join('\n')
 }
 
+function needsHybridTrafilaturaFallback(base: Article | null): boolean {
+  if (!base?.html) return true
+  if ((base.wordCount ?? 0) < 60) return true
+  try {
+    const guarded = guardArticleText(htmlToMarkdown(base.html))
+    return !guarded.ok
+  } catch {
+    return true
+  }
+}
+
+function buildTrafilaturaArticle(
+  traf: TrafilaturaResult,
+  finalUrl: string,
+  getBase: () => Article | null,
+): Article | null {
+  const html = sanitizeHtml(plainTextToHtml(traf.text))
+  if (!html) return null
+  const missingMeta = !traf.title || !traf.author || !traf.date || !traf.excerpt || !traf.image
+  const base = missingMeta ? getBase() : null
+  return {
+    sourceUrl: finalUrl,
+    title: traf.title || base?.title || '',
+    author: traf.author || base?.author || '',
+    published: traf.date || base?.published || '',
+    html,
+    excerpt: traf.excerpt || base?.excerpt || '',
+    leadImage: traf.image || base?.leadImage || '',
+    wordCount: countWords(traf.text),
+    domain: hostnameOf(finalUrl) || base?.domain || '',
+  }
+}
+
 async function doExtract(url: string): Promise<Article | null> {
   const page = await safeFetchText(url)
   if (!page) return null
 
-  const base = (() => {
-    try {
-      return extractArticleFromHtml(page.html, page.finalUrl)
-    } catch {
-      return null
+  let baseComputed = false
+  let cachedBase: Article | null = null
+  const getBase = (): Article | null => {
+    if (!baseComputed) {
+      baseComputed = true
+      try {
+        cachedBase = extractArticleFromHtml(page.html, page.finalUrl)
+      } catch {
+        cachedBase = null
+      }
     }
-  })()
+    return cachedBase
+  }
 
-  if (selectedArticleExtractor() === 'trafilatura') {
+  const engine = selectedArticleExtractor()
+
+  if (engine === 'trafilatura') {
     try {
       const traf = await extractWithTrafilatura(page.html, page.finalUrl)
       if (traf) {
-        const html = sanitizeHtml(plainTextToHtml(traf.text))
-        if (html) {
-          return {
-            sourceUrl: page.finalUrl,
-            title: traf.title || base?.title || '',
-            author: traf.author || base?.author || '',
-            published: traf.date || base?.published || '',
-            html,
-            excerpt: traf.excerpt || base?.excerpt || '',
-            leadImage: traf.image || base?.leadImage || '',
-            wordCount: countWords(traf.text),
-            domain: hostnameOf(page.finalUrl) || base?.domain || '',
-          }
-        }
+        const built = buildTrafilaturaArticle(traf, page.finalUrl, getBase)
+        if (built) return built
+      }
+    } catch {
+      /* fall through to Readability */
+    }
+    return getBase()
+  }
+
+  const base = getBase()
+  if (engine === 'hybrid' && needsHybridTrafilaturaFallback(base)) {
+    try {
+      const traf = await extractWithTrafilatura(page.html, page.finalUrl)
+      if (traf) {
+        const built = buildTrafilaturaArticle(traf, page.finalUrl, getBase)
+        if (built) return built
       }
     } catch {
       /* fall through to Readability */
