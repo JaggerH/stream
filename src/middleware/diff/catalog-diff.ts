@@ -11,6 +11,7 @@ import {
   sha256Hex,
   shortHash,
 } from '../internal.ts'
+import { parseJsonPath, projectByJsonPaths } from './jsonpath.ts'
 
 /**
  * Exact structured JSON catalog diff.
@@ -37,6 +38,30 @@ export interface CatalogDiffResult {
 export interface CatalogDiffOptions {
   ignoreFields?: string[]
   keyFn?: (record: unknown) => string
+  /** Optional single JSONPath (with or without `json:` prefix) restricting diff comparison. */
+  jsonPath?: string
+  /** Optional list of JSONPaths (with or without `json:` prefix) restricting diff comparison. */
+  jsonPaths?: string[]
+}
+
+export interface JsonSnapshotDiffOptions {
+  /** Optional single JSONPath (with or without `json:` prefix) restricting diff comparison. */
+  jsonPath?: string
+  /** Optional list of JSONPaths (with or without `json:` prefix) restricting diff comparison. */
+  jsonPaths?: string[]
+  ignoreFields?: string[]
+}
+
+export interface JsonSnapshotDiffResult {
+  changed: boolean
+  before: unknown
+  after: unknown
+  projectedBefore: unknown
+  projectedAfter: unknown
+  changedFields: string[]
+  canonicalBefore: string
+  canonicalAfter: string
+  appliedPaths: string[]
 }
 
 export interface CatalogDiffSignalOptions {
@@ -130,6 +155,31 @@ export function catalogRecordKey(record: unknown): string {
   return sha256Hex(canonicalCatalogJson(record))
 }
 
+function resolveJsonPathFilters(opts?: { jsonPath?: string; jsonPaths?: string[] }): string[] {
+  if (!opts) return []
+  const raw: string[] = []
+  if (opts.jsonPath !== undefined) {
+    raw.push(opts.jsonPath)
+  }
+  if (opts.jsonPaths !== undefined) {
+    if (!Array.isArray(opts.jsonPaths)) {
+      throw new TypeError('jsonPaths must be an array of JSONPath strings')
+    }
+    raw.push(...opts.jsonPaths)
+  }
+  if (raw.length === 0) return []
+  const normalized = new Set<string>()
+  for (const expr of raw) {
+    normalized.add(parseJsonPath(expr).normalized)
+  }
+  return [...normalized].sort(compareKeys)
+}
+
+function isSerializablePropertyValue(value: unknown): boolean {
+  const type = typeof value
+  return value !== undefined && type !== 'function' && type !== 'symbol'
+}
+
 function collectChangedFields(
   before: unknown,
   after: unknown,
@@ -143,8 +193,11 @@ function collectChangedFields(
     const out: string[] = []
     for (const key of keys) {
       const path = prefix ? `${prefix}.${key}` : key
-      const hasBefore = Object.prototype.hasOwnProperty.call(before, key)
-      const hasAfter = Object.prototype.hasOwnProperty.call(after, key)
+      const hasBefore =
+        Object.prototype.hasOwnProperty.call(before, key) && isSerializablePropertyValue(before[key])
+      const hasAfter =
+        Object.prototype.hasOwnProperty.call(after, key) && isSerializablePropertyValue(after[key])
+      if (!hasBefore && !hasAfter) continue
       if (!hasBefore || !hasAfter) {
         out.push(path)
         continue
@@ -183,6 +236,8 @@ function indexRecords(
 /**
  * Compute added / removed / updated records between two catalog snapshots.
  * Record order and object key order are insignificant.
+ * When `jsonPath` / `jsonPaths` is supplied, each matched pair is projected
+ * through `projectByJsonPaths` before canonical hashing and field diffing.
  */
 export function diffCatalogRecords(
   previous: unknown[],
@@ -193,6 +248,7 @@ export function diffCatalogRecords(
     throw new TypeError('diffCatalogRecords requires previous and current arrays')
   }
   const ignore = new Set(opts.ignoreFields ?? [])
+  const appliedPaths = resolveJsonPathFilters(opts)
   const keyFn = opts.keyFn ?? catalogRecordKey
   const prevIndex = indexRecords(previous, keyFn)
   const currIndex = indexRecords(current, keyFn)
@@ -208,13 +264,17 @@ export function diffCatalogRecords(
       added.push(curr.record)
       continue
     }
-    const beforeJson = serializeCanonical(prev.record, ignore)
-    const afterJson = serializeCanonical(curr.record, ignore)
+    const beforeComparable =
+      appliedPaths.length > 0 ? projectByJsonPaths(prev.record, appliedPaths) : prev.record
+    const afterComparable =
+      appliedPaths.length > 0 ? projectByJsonPaths(curr.record, appliedPaths) : curr.record
+    const beforeJson = serializeCanonical(beforeComparable, ignore)
+    const afterJson = serializeCanonical(afterComparable, ignore)
     if (beforeJson === afterJson) {
       unchangedCount += 1
       continue
     }
-    const changedFields = collectChangedFields(prev.record, curr.record, ignore, '')
+    const changedFields = collectChangedFields(beforeComparable, afterComparable, ignore, '')
     updated.push({
       key,
       before: prev.record,
@@ -228,6 +288,40 @@ export function diffCatalogRecords(
   }
 
   return { added, removed, updated, unchangedCount }
+}
+
+/**
+ * Diff two single structured JSON snapshots with optional JSONPath sub-field
+ * projection (`jsonPath` / `jsonPaths`) and deep `ignoreFields` stripping.
+ */
+export function diffJsonSnapshots(
+  previous: unknown,
+  current: unknown,
+  opts: JsonSnapshotDiffOptions = {},
+): JsonSnapshotDiffResult {
+  const appliedPaths = resolveJsonPathFilters(opts)
+  const ignore = new Set(opts.ignoreFields ?? [])
+  const projectedBefore =
+    appliedPaths.length > 0 ? projectByJsonPaths(previous, appliedPaths) : previous
+  const projectedAfter =
+    appliedPaths.length > 0 ? projectByJsonPaths(current, appliedPaths) : current
+  const canonicalBefore = serializeCanonical(projectedBefore, ignore)
+  const canonicalAfter = serializeCanonical(projectedAfter, ignore)
+  const changed = canonicalBefore !== canonicalAfter
+  const changedFields = changed
+    ? collectChangedFields(projectedBefore, projectedAfter, ignore, '')
+    : []
+  return {
+    changed,
+    before: previous,
+    after: current,
+    projectedBefore,
+    projectedAfter,
+    changedFields: changed ? (changedFields.length > 0 ? changedFields : ['$']) : [],
+    canonicalBefore,
+    canonicalAfter,
+    appliedPaths,
+  }
 }
 
 function recordDisplayName(record: unknown, fallback: string): string {

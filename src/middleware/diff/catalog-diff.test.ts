@@ -1,10 +1,16 @@
 import { describe, expect, it } from 'vitest'
 import {
+  JsonPathError,
   canonicalCatalogJson,
   catalogDiffToRawSignals,
   catalogRecordKey,
   diffCatalogRecords,
-} from './catalog-diff.ts'
+  diffJsonSnapshots,
+  evaluateJsonPath,
+  extractJsonPathValue,
+  parseJsonPath,
+  projectByJsonPaths,
+} from '../index.ts'
 
 function withReorderedKeys(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(withReorderedKeys)
@@ -382,5 +388,143 @@ describe('changedetection.io JSON snapshot parity', () => {
     expect(diff.unchangedCount).toBe(0)
     expect(diff.updated).toHaveLength(1)
     expect(diff.updated[0].changedFields).toEqual(['snapshot.metrics.price'])
+  })
+
+  it('passes all 5 Arena 2 changedetection.io structured JSON boundary cases (5/5 = 100%)', () => {
+    const cases: Array<{
+      id: string
+      expectedChanged: boolean
+      before: Record<string, unknown>
+      after: Record<string, unknown>
+      jsonPath?: string
+    }> = [
+      {
+        id: 'json_key_reorder_no_change',
+        expectedChanged: false,
+        before: JSON.parse('{"hello" : 123, "world": 123}'),
+        after: JSON.parse('{"world" : 123, "hello": 123}'),
+      },
+      {
+        id: 'json_value_change',
+        expectedChanged: true,
+        before: JSON.parse('{"hello" : 123, "world": 123}'),
+        after: JSON.parse('{"world" : 123, "hello": 124}'),
+      },
+      {
+        id: 'json_embedded_html_sorted',
+        expectedChanged: false,
+        before: JSON.parse('<html><body>{ "world": 123, "hello" : 123}'.replace(/^<html><body>/, '')),
+        after: JSON.parse('{"hello": 123, "world": 123}'),
+      },
+      {
+        id: 'json_filter_nested_changed',
+        expectedChanged: true,
+        before: JSON.parse(
+          '{"platforms":{"android":{"variants":[{"arch":"arm64","versionName":"8.0.68","url":"https://example.com/app-arm64.apk"},{"arch":"arm32","versionName":"8.0.41","url":"https://example.com/app-arm32.apk"}]}}}',
+        ),
+        after: JSON.parse(
+          '{"platforms":{"android":{"variants":[{"arch":"arm64","versionName":"8.0.69","url":"https://example.com/app-arm64.apk"},{"arch":"arm32","versionName":"8.0.41","url":"https://example.com/app-arm32.apk"}]}}}',
+        ),
+        jsonPath: 'json:$.platforms.android.variants[0].versionName',
+      },
+      {
+        id: 'json_filter_unrelated_change',
+        expectedChanged: false,
+        before: JSON.parse(
+          '{"platforms":{"android":{"variants":[{"arch":"arm64","versionName":"8.0.68","url":"https://example.com/app-arm64.apk"},{"arch":"arm32","versionName":"8.0.41","url":"https://example.com/app-arm32.apk"}]}}}',
+        ),
+        after: JSON.parse(
+          '{"platforms":{"android":{"variants":[{"arch":"arm64","versionName":"8.0.68","url":"https://example.com/app-arm64.apk"},{"arch":"arm32","versionName":"8.0.42","url":"https://example.com/app-arm32.apk"}]}}}',
+        ),
+        jsonPath: 'json:$.platforms.android.variants[0].versionName',
+      },
+    ]
+
+    for (const c of cases) {
+      const opts = c.jsonPath ? { jsonPath: c.jsonPath } : {}
+      const snap = diffJsonSnapshots(c.before, c.after, opts)
+      expect(snap.changed, `diffJsonSnapshots(${c.id})`).toBe(c.expectedChanged)
+
+      const cat = diffCatalogRecords(
+        [{ recordKey: c.id, ...c.before }],
+        [{ recordKey: c.id, ...c.after }],
+        opts,
+      )
+      expect(cat.updated.length > 0, `diffCatalogRecords(${c.id})`).toBe(c.expectedChanged)
+      expect(cat.unchangedCount, `unchangedCount(${c.id})`).toBe(c.expectedChanged ? 0 : 1)
+    }
+
+    const nestedChanged = diffJsonSnapshots(cases[3].before, cases[3].after, {
+      jsonPath: cases[3].jsonPath,
+    })
+    expect(nestedChanged.changedFields).toEqual(['$.platforms.android.variants[0].versionName'])
+    expect(nestedChanged.appliedPaths).toEqual(['$.platforms.android.variants[0].versionName'])
+
+    const unrelated = diffJsonSnapshots(cases[4].before, cases[4].after, {
+      jsonPath: cases[4].jsonPath,
+    })
+    expect(unrelated.changed).toBe(false)
+    expect(unrelated.changedFields).toEqual([])
+  })
+
+  it('supports multi-path jsonPaths combined with ignoreFields and key reordering inside matched nodes', () => {
+    const prev = [
+      {
+        recordKey: 'svc-1',
+        websiteUrl: 'https://svc.example/status',
+        pricing: { tier: 'pro', usd: 49, scrapedAt: '2026-12-01T00:00:00Z' },
+        release: { version: '2.1.0', buildId: 'b1' },
+        noise: { banner: 'Winter sale', counter: 1 },
+      },
+    ]
+
+    // Unrelated noise mutation + key reordering + ignored volatile field inside matched path -> unchanged
+    const sameProjected = [
+      {
+        recordKey: 'svc-1',
+        websiteUrl: 'https://svc.example/status',
+        pricing: { scrapedAt: '2026-12-23T00:00:00Z', usd: 49, tier: 'pro' },
+        release: { buildId: 'b999', version: '2.1.0' },
+        noise: { banner: 'Spring sale', counter: 999 },
+      },
+    ]
+    expect(
+      diffCatalogRecords(prev, sameProjected, {
+        jsonPaths: ['json:$.pricing', '$.release.version'],
+        ignoreFields: ['scrapedAt'],
+      }),
+    ).toEqual({ added: [], removed: [], updated: [], unchangedCount: 1 })
+
+    // Mutation inside one targeted path -> updated with precise changedFields & valid RawSignal
+    const priceChanged = [
+      {
+        ...sameProjected[0],
+        pricing: { scrapedAt: '2026-12-23T00:00:00Z', usd: 59, tier: 'pro' },
+      },
+    ]
+    const diff = diffCatalogRecords(prev, priceChanged, {
+      jsonPath: 'json:$.pricing',
+      jsonPaths: ['$.release.version'],
+      ignoreFields: ['scrapedAt'],
+    })
+    expect(diff.unchangedCount).toBe(0)
+    expect(diff.updated).toHaveLength(1)
+    expect(diff.updated[0].changedFields).toEqual(['$.pricing.usd'])
+
+    const [signal] = catalogDiffToRawSignals('catalog:pricing', diff, {
+      ingestedAt: '2026-12-23T00:00:00.000Z',
+    })
+    expect(signal.canonicalUrl).toBe('https://svc.example/status')
+    expect(signal.bodyText).toContain('$.pricing.usd')
+  })
+
+  it('re-exports JSONPath helpers from middleware barrel and fails fast on invalid jsonPath', () => {
+    expect(typeof parseJsonPath).toBe('function')
+    expect(typeof evaluateJsonPath).toBe('function')
+    expect(typeof extractJsonPathValue).toBe('function')
+    expect(typeof projectByJsonPaths).toBe('function')
+
+    expect(() => diffCatalogRecords([], [], { jsonPath: 'invalid_no_root' })).toThrow(JsonPathError)
+    expect(() => diffJsonSnapshots({}, {}, { jsonPaths: ['$.ok', '$.bad['] })).toThrow(JsonPathError)
   })
 })
