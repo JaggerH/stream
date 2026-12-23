@@ -20,6 +20,19 @@ import {
 import { SourceReputationStore } from './reputation.ts'
 import { SourceSandboxStore } from './sandbox.ts'
 import { bootstrapIntelligenceSchema } from './sqlite-schema.ts'
+import {
+  clusterSignalsWithLlm,
+  runIntelligenceLlmPipeline,
+  scoreClustersWithLlm,
+  type ClusterableSignal,
+  type ClusterSignalsOptions,
+  type ClusterSignalsResult,
+  type EventCluster,
+  type IntelligenceLlmPipelineOptions,
+  type IntelligenceLlmPipelineResult,
+  type ScoreClustersOptions,
+  type ScoreClustersResult,
+} from './llm-cluster.ts'
 
 export * from './sqlite-schema.ts'
 export * from './attribution.ts'
@@ -27,6 +40,7 @@ export * from './bridging.ts'
 export * from './blindspot.ts'
 export * from './reputation.ts'
 export * from './sandbox.ts'
+export * from './llm-cluster.ts'
 
 /**
  * Unified Stream M3-A intelligence facade (L2 + L4 + L5).
@@ -59,5 +73,26 @@ export class IntelligenceMiddlewareStore {
 
   detectBlindspots(events: ReadonlyArray<BlindspotEvent>, options: BlindspotOptions): BlindspotAlert[] {
     return detectBlindspots(events, options)
+  }
+
+  clusterSignalsWithLlm<T extends ClusterableSignal>(
+    signals: ReadonlyArray<T>,
+    options?: ClusterSignalsOptions,
+  ): Promise<ClusterSignalsResult<T>> {
+    return clusterSignalsWithLlm(signals, options)
+  }
+
+  scoreClustersWithLlm<T extends ClusterableSignal>(
+    clusters: ReadonlyArray<EventCluster<T>>,
+    options?: ScoreClustersOptions,
+  ): Promise<ScoreClustersResult<T>> {
+    return scoreClustersWithLlm(clusters, options)
+  }
+
+  runIntelligenceLlmPipeline<T extends ClusterableSignal>(
+    signals: ReadonlyArray<T>,
+    options?: IntelligenceLlmPipelineOptions,
+  ): Promise<IntelligenceLlmPipelineResult<T>> {
+    return runIntelligenceLlmPipeline(signals, options)
   }
 }
