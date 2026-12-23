@@ -216,17 +216,20 @@ export type ConfigEnv = Readonly<Record<string, string | undefined>>
 
 /** 环境变量 → `AppConfig.deployment`。今天这些开关只有环境变量一个入口，翻译集中在这一处。 */
 export function deploymentFromEnv(env: ConfigEnv): NonNullable<AppConfig['deployment']> {
-  const relayUrl = env.STREAM_OMNI_USE_RELAY_URL ?? env.OMNI_USE_RELAY_URL
-  const token = env.STREAM_OMNI_USE_RELAY_TOKEN ?? env.OMNI_USE_RELAY_TOKEN ?? env.OMNI_USE_TOKEN
-  const relayHost = env.STREAM_OMNI_USE_RELAY_HOST ?? env.OMNI_USE_RELAY_HOST
-  const relayBrowser = env.STREAM_OMNI_USE_BROWSER ?? env.OMNI_USE_BROWSER
+  const relayUrl = env.STREAM_ANY_USE_RELAY_URL ?? env.ANY_USE_RELAY_URL ?? env.STREAM_OMNI_USE_RELAY_URL ?? env.OMNI_USE_RELAY_URL
+  const token = env.STREAM_ANY_USE_RELAY_TOKEN ?? env.ANY_USE_RELAY_TOKEN ?? env.ANY_USE_TOKEN
+    ?? env.STREAM_OMNI_USE_RELAY_TOKEN ?? env.OMNI_USE_RELAY_TOKEN ?? env.OMNI_USE_TOKEN
+  const relayHost = env.STREAM_ANY_USE_RELAY_HOST ?? env.ANY_USE_RELAY_HOST ?? env.STREAM_OMNI_USE_RELAY_HOST ?? env.OMNI_USE_RELAY_HOST
+  const relays = env.STREAM_ANY_USE_RELAYS ?? env.ANY_USE_RELAYS ?? env.STREAM_OMNI_USE_RELAYS ?? env.OMNI_USE_RELAYS
+  const relayBrowser = env.STREAM_ANY_USE_BROWSER ?? env.ANY_USE_BROWSER ?? env.STREAM_OMNI_USE_BROWSER ?? env.OMNI_USE_BROWSER
   return {
     env,
     ...(env.STREAM_BROWSER_BACKEND ? { browser_backend: env.STREAM_BROWSER_BACKEND } : {}),
-    ...(relayUrl ? { omni_use_relay_url: relayUrl } : {}),
-    ...(token ? { omni_use_relay_token: token } : {}),
-    ...(relayHost ? { omni_use_relay_host: relayHost } : {}),
-    ...(relayBrowser ? { omni_use_browser: relayBrowser } : {}),
+    ...(relayUrl ? { any_use_relay_url: relayUrl, omni_use_relay_url: relayUrl } : {}),
+    ...(token ? { any_use_relay_token: token, omni_use_relay_token: token } : {}),
+    ...(relayHost ? { any_use_relay_host: relayHost, omni_use_relay_host: relayHost } : {}),
+    ...(relays ? { any_use_relays: relays } : {}),
+    ...(relayBrowser ? { any_use_browser: relayBrowser, omni_use_browser: relayBrowser } : {}),
     desktop_see_model: env.STREAM_DESKTOP_SEE_MODEL !== 'off',
     search_text_fold: env.STREAM_SEARCH_TEXT_FOLD !== '0',
     search_semantic_fold: env.STREAM_SEARCH_SEMANTIC_FOLD !== '0',
@@ -562,10 +565,19 @@ export async function bootstrap(
     ...(opts.nodes && { nodes: opts.nodes }),
     ...(deployment.env ? { env: deployment.env } : {}),
     ...(deployment.browser_backend ? { browserBackend: deployment.browser_backend } : {}),
-    ...(deployment.omni_use_relay_url ? { omniUseRelayUrl: deployment.omni_use_relay_url } : {}),
-    ...(deployment.omni_use_relay_token ? { omniUseRelayToken: deployment.omni_use_relay_token } : {}),
-    ...(deployment.omni_use_relay_host ? { omniUseRelayHost: deployment.omni_use_relay_host } : {}),
-    ...(deployment.omni_use_browser ? { omniUseBrowser: deployment.omni_use_browser } : {}),
+    ...((deployment.any_use_relay_url ?? deployment.omni_use_relay_url)
+      ? { anyUseRelayUrl: deployment.any_use_relay_url ?? deployment.omni_use_relay_url }
+      : {}),
+    ...((deployment.any_use_relay_token ?? deployment.omni_use_relay_token)
+      ? { anyUseRelayToken: deployment.any_use_relay_token ?? deployment.omni_use_relay_token }
+      : {}),
+    ...((deployment.any_use_relay_host ?? deployment.omni_use_relay_host)
+      ? { anyUseRelayHost: deployment.any_use_relay_host ?? deployment.omni_use_relay_host }
+      : {}),
+    ...(deployment.any_use_relays ? { anyUseRelays: deployment.any_use_relays } : {}),
+    ...((deployment.any_use_browser ?? deployment.omni_use_browser)
+      ? { anyUseBrowser: deployment.any_use_browser ?? deployment.omni_use_browser }
+      : {}),
     onDebug: opts.onDebug,
     notify: notifyDefect,
     broadcast: opts.broadcast,

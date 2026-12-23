@@ -94,7 +94,7 @@ export interface ExtCdpEvent {
  *  注意 ExtRelayTimeout 故意**不**继承它：那是连着的、某条命令挂了，可能是真故障。 */
 export class ExtRelayDisconnected extends EnvironmentUnavailableError {
   constructor() {
-    super('ext-relay socket disconnected (no relay connected; the Chrome extension is retired — configure omni-use via OMNI_USE_RELAY_URL / STREAM_OMNI_USE_RELAY_URL)')
+    super('ext-relay socket disconnected (no relay connected; the Chrome extension is retired — configure any-use via ANY_USE_RELAY_URL / STREAM_ANY_USE_RELAY_URL)')
     this.name = 'ExtRelayDisconnected'
   }
 }

@@ -619,7 +619,7 @@ async function runEvaluateStep(ctx: StepContext, step: EvaluateStep, index: numb
     try {
       body = await evalWithDetachRetry(driver, expr)
     } catch (e) {
-      // Relay/browser unavailable (e.g. omni-use relay offline) is an environment failure, not
+      // Relay/browser unavailable (e.g. any-use relay offline) is an environment failure, not
       // recipe drift: never wrap it into EvaluateDriftError (which would quarantine the source).
       if (isEnvironmentUnavailable(e)) throw e
       const msg = e instanceof Error ? e.message : String(e)

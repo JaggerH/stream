@@ -184,7 +184,7 @@ describe('harvestPlugin', () => {
   })
 
   // 接缝 4：desktopDriver 每次现判注册表里有没有桌面设备，不是启动那一刻的快照。
-  it('STREAM_BROWSER_BACKEND=omni-use 选中 omni-use relay launcher，且 ensureHarvestBrowser 不要求扩展在线', async () => {
+  it('STREAM_BROWSER_BACKEND=any-use 与兼容值 omni-use 均选中 any-use relay launcher，且 ensureHarvestBrowser 不要求扩展在线', async () => {
     const seen: Array<Record<string, unknown>> = []
     const fetchImpl = (async (_url: string, init?: RequestInit) => {
       const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
@@ -201,7 +201,7 @@ describe('harvestPlugin', () => {
       })
     }) as unknown as typeof fetch
     const { kernel } = await mount({
-      env: { STREAM_BROWSER_BACKEND: 'omni-use', STREAM_OMNI_USE_RELAY_URL: 'http://relay.test:8766' },
+      env: { STREAM_BROWSER_BACKEND: 'any-use', ANY_USE_RELAY_URL: 'http://relay.test:8766' },
       omniUseFetch: fetchImpl,
     })
     const h = kernel.harvest
@@ -210,12 +210,20 @@ describe('harvestPlugin', () => {
     const launched = await h.extLauncher.launch('https://entry.test')
     expect(seen[0]).toEqual({ target: 'browser:chrome', kind: 'tab-open', url: 'https://entry.test' })
     expect((launched.rawPage as { target?: string }).target).toBe('browser:chrome:7')
-    // Transport 的 driverFactory 取自 omni-use launcher（带共享的采集编排层动词）。
+    // Transport 的 driverFactory 取自 any-use launcher（带共享的采集编排层动词）。
     const driver = h.transport.driverFactory(launched.rawPage)
     expect(typeof driver.readState).toBe('function')
     await launched.close()
     expect(seen.at(-1)).toEqual({ target: 'browser:chrome:7', kind: 'tab-close' })
     await quiesceKernel(kernel)
+
+    // 兼容旧配置：STREAM_BROWSER_BACKEND=omni-use + STREAM_OMNI_USE_RELAY_URL 同样可用。
+    const legacy = await mount({
+      env: { STREAM_BROWSER_BACKEND: 'omni-use', STREAM_OMNI_USE_RELAY_URL: 'http://relay.test:8766' },
+      omniUseFetch: fetchImpl,
+    })
+    await expect(legacy.kernel.harvest.ensureHarvestBrowser()).resolves.toBeUndefined()
+    await quiesceKernel(legacy.kernel)
   })
 
   it('desktopDriver 每次现判是否有桌面设备在线', async () => {
@@ -257,12 +265,12 @@ describe('harvestPlugin', () => {
     await quiesceKernel(kernel)
   })
 
-  it('未配置 omni-use relay 时 ensureHarvestBrowser 给出可执行的配置错误（而不是去找已退役的 Chrome 扩展）', async () => {
+  it('未配置 any-use relay 时 ensureHarvestBrowser 给出可执行的配置错误（而不是去找已退役的 Chrome 扩展）', async () => {
     const { kernel } = await mount()
     const h = kernel.harvest
-    await expect(h.ensureHarvestBrowser()).rejects.toThrow(/omni-use browser backend is not configured/)
-    await expect(h.ensureHarvestBrowser()).rejects.toThrow(/OMNI_USE_RELAY_URL|STREAM_OMNI_USE_RELAY_URL/)
-    await expect(h.extLauncher.launch('https://entry.test')).rejects.toThrow(/omni-use browser backend is not configured/)
+    await expect(h.ensureHarvestBrowser()).rejects.toThrow(/any-use browser backend is not configured/)
+    await expect(h.ensureHarvestBrowser()).rejects.toThrow(/ANY_USE_RELAY_URL|STREAM_ANY_USE_RELAY_URL/)
+    await expect(h.extLauncher.launch('https://entry.test')).rejects.toThrow(/any-use browser backend is not configured/)
     await quiesceKernel(kernel)
   })
 })

@@ -322,7 +322,7 @@ export interface HttpDeps {
   extRelayStatus?: () => { connected: boolean; since: string | null }
   /** 本机扩展连接与构建信息（给 `/api/health` 组装 `extension` 漂移摘要用）。缺席则 `/api/health` 省略 `extension`。 */
   extHealth?: () => { connected: boolean; extVersion: string | null; extBuildCommit: string | null }
-  /** Active browser backend reported by `/api/health` (default `omni-use`; Chrome extension retired). */
+  /** Active browser backend reported by `/api/health` (default `any-use`; Chrome extension retired). */
   browserBackend?: string
   /** 后端此刻真正骑着的浏览器标签 id（`GET /api/ext/claimed-tabs`）。扩展拿它对账、
    *  回收后端重启后留在用户 Chrome 里的孤儿采集标签。 */

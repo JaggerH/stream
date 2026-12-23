@@ -3,7 +3,7 @@
 > **一句话定位**
 > **Horizon 给你发日报，WorldMonitor 给你看大屏，TrendRadar 给你推热搜；`Stream` 不做任何给人类刷的时间线、Tab 或监控墙——它是专为 AI Agents 打造的 Headless 采集与结构化知识数据中台（L1–L5）。**
 >
-> 上游**兼容主流开源情报源清单（Horizon / WorldMonitor / OPML / RSSHub / Substack）并直连 `omni-use` 打穿登录态站点**；内部将原始流清洗、去重、溯源，按 **Graphiti 风格双时态知识图谱** 或 **用户自定义 Schema** 持久化；对外只暴露标准 **MCP / HTTP Context API**，一次采集，同时喂饱 `StreamLine`、Orca 垂直 Bot 及任意外部 Agent。
+> 上游**兼容主流开源情报源清单（Horizon / WorldMonitor / OPML / RSSHub / Substack）并直连 [`any-use`](https://github.com/JaggerH/any-use) 打穿登录态站点**；内部将原始流清洗、去重、溯源，按 **Graphiti 风格双时态知识图谱** 或 **用户自定义 Schema** 持久化；对外只暴露标准 **MCP / HTTP Context API**，一次采集，同时喂饱 `StreamLine`、Orca 垂直 Bot 及任意外部 Agent。
 
 ---
 
@@ -11,12 +11,12 @@
 
 ```mermaid
 flowchart LR
-    subgraph L0["执行手脚 · omni-use"]
-        OU["Browser / Desktop / Android / iOS\n零扩展原生控制 · 0 数据 · 0 配方"]
+    subgraph L0["执行手脚 · any-use"]
+        AU["Browser / Desktop / Android / iOS\n零扩展原生控制 · 0 数据 · 0 配方"]
     end
 
     subgraph MID["Headless 数据中台 · Stream (L1–L5)"]
-        L1["L1 原始采集接入\n公开源兼容 + omni-use 登录态 Recipe"]
+        L1["L1 原始采集接入\n公开源兼容 + any-use 登录态 Recipe"]
         L2["L2 清洗与溯源\nL0 确定性过滤 → 72h 聚类 → 一手溯源"]
         L3["L3 双引擎结构化存储\nGraphiti 双时态图谱 + 用户自定义 Schema"]
         L4["L4 视角与反茧房标注\n阵营标签 · 跨阵营桥接 · 盲区雷达"]
@@ -31,14 +31,14 @@ flowchart LR
         EXT["外部 Agent / CaaS 客户"]
     end
 
-    OU -->|"登录态/动态页采集"| L1
+    AU -->|"登录态/动态页采集"| L1
     API --> SL
     API --> BOTS
     API --> EXT
     SL -.->|"有用 / 跳过 / 引用反馈"| L5
 ```
 
-- **彻底砍掉旧 `stream` 的历史包袱**：删除时间线 UI、多 Tab 阅读器、内置 Chrome 扩展中继与个人消费外壳；浏览器/桌面动态采集统一交给 `omni-use`，面向人的交互与审批统一交给 `StreamLine` / Orca。
+- **彻底砍掉旧 `stream` 的历史包袱**：删除时间线 UI、多 Tab 阅读器、内置 Chrome 扩展中继与个人消费外壳；浏览器/桌面动态采集统一交给 [`any-use`](https://github.com/JaggerH/any-use)，面向人的交互与审批统一交给 `StreamLine` / Orca。
 - **单一事实源**：任何采集任务只跑一次、只清洗一次，所有下游 Agent 通过同一套结构化接口按需订阅或检索。
 
 ---
@@ -52,7 +52,7 @@ flowchart LR
 | **开源协议** | 商业友好（洁净室，零 AGPL/GPL 源码污染） | MIT | **AGPL-3.0**（强传染） | **GPL-3.0**（强传染） | MIT / AGPL | Apache-2.0 |
 | **第一服务对象** | **AI Agents（多 Bot / 多租户共享中台）** | 个人人类读者（每日简报） | 人类分析员（3D 地球 / 战情大屏） | 人类运营（热搜关键字推送） | 人类 RSS 阅读器 | 开发者底层记忆库 |
 | **交互形态** | **纯 Headless**（MCP + HTTP CaaS API，零前端消费壳） | 静态 Markdown / GitHub Pages / 邮件 | Tauri 桌面 + WebGL 地球 + Redis 缓存 | 网页 + 企微/飞书/钉钉推送 | XML Feed / Web UI | Python/图数据库 SDK |
-| **能否穿透登录态/反爬站点** | **原生支持**（底层接 `omni-use`，AI 探一次路固化零 Token Recipe 定时重放） | 仅公开源 + 第三方付费抓取（Apify） | 仅公开 RSS / 公开 OSINT API | 仅公开榜单接口 | 依赖脆弱 Cookie 路由 | 无采集能力 |
+| **能否穿透登录态/反爬站点** | **原生支持**（底层接 `any-use`，AI 探一次路固化零 Token Recipe 定时重放） | 仅公开源 + 第三方付费抓取（Apify） | 仅公开 RSS / 公开 OSINT API | 仅公开榜单接口 | 依赖脆弱 Cookie 路由 | 无采集能力 |
 | **存储与数据模型** | **双引擎**：Graphiti 风格双时态图谱 **+** 用户自定义 Schema 落库 | 无状态批处理文件（按天出日报） | Redis 热缓存 + 固定地缘/宏观字段 | 榜单快照 + 关键词命中记录 | 扁平文章列表 | 通用双时态图谱（无采集/清洗） |
 | **客观清洗与去重（L2）** | L0 零 Token 过滤 + 72h 跨日事件聚类 + **一手源溯源与二手回声折叠** | URL/主题级当日去重 + LLM 打分 | 信源 Tier 1–4 标注 + 地理聚类 | 标题关键词匹配 | 无 | 仅实体合并 |
 | **反茧房与盲区（L4）** | 内置跨阵营桥接分 + 盲区雷达（客观事件属性） | 无（纯按个人 Rubric 过滤，易强化茧房） | 标注官媒/宣传风险标签 | 无 | 无 | 无 |
@@ -80,7 +80,7 @@ flowchart LR
 | **Substack / 播客 / 专栏生态** | 一键订阅 `<domain>/feed` + 播客音频转写门控 | 所有 Substack 专栏（`oneusefulthing`、`interconnects`、`Ahead of AI` 等）、Apple/Spotify 公开播客 RSS | 原生 RSS + 音频转写门控 |
 | **RSSHub / 标准 OPML** | 直接挂载 RSSHub 路由或导入任意标准 `.opml` | 数千条开源社区路由与传统博客/期刊 | 原生 HTTP / RSS Connector |
 | **TrendRadar 类公开热榜** | 公开热榜 Connector 模板 | 华尔街见闻、财联社、知乎/B站/微博等公开热榜（经 L0/L2 强降噪） | 原生 HTTP Connector |
-| **登录态 / 动态页 / 私有站点（独家壁垒）** | **Harvest Recipe（数据化配方）** | 小红书、抖音、微信公众号、雪球、闲鱼、Vulbox 漏洞盒子、企业内网/登录态门户 | **`omni-use` 零扩展原生执行**（AI 探路一次 → 零 Token 定时重放） |
+| **登录态 / 动态页 / 私有站点（独家壁垒）** | **Harvest Recipe（数据化配方）** | 小红书、抖音、微信公众号、雪球、闲鱼、Vulbox 漏洞盒子、企业内网/登录态门户 | **`any-use` 零扩展原生执行**（AI 探路一次 → 零 Token 定时重放） |
 
 ### 垂直生产场景：Self-Media Bot (`@capitalgradient`) 的 6 类真实数据源
 
@@ -89,11 +89,11 @@ flowchart LR
 | 生产源家族 | 接入方式 | 覆盖入口与数据 | 对应 Schema | 执行通道 |
 |---|---|---|---|---|
 | **1. 美股监管与一手披露（Regulatory & Filings）** | 官方公开 API + 可选本地分析 Connector | **SEC EDGAR** 官方 API（`data.sec.gov/api/xbrl/companyfacts`、`submissions`，覆盖 **10-Q / 10-K / 8-K / 12b-25 / 13F-HR / 13D / 13G / Form 4 / Form D / N-PORT**）、**IAPD ADV**；可选插拔的本地/私有 DuckDB 只读分析仓（13F/13D/13G 联合申报人、Form 4、Form D、N-PORT 未上市股权估值、议员 PTR、ARK 持仓变动） | `sec_filing_event` | 原生 HTTP / JSON Connector + 可插拔 `local-duckdb` / `warehouse` Connector |
-| **2. 一级市场 VC / 大厂战投组合与增量源（Primary Market Portfolio & Delta）** | 公开结构化 JSON / WP REST API / Sitemap（高优先自动源）+ `omni-use` 渲染页 | **NVIDIA NVentures**（`companies.json` + newsroom RSS）、**Microsoft M12**（`wp-json/wp/v2/portfolio`）、**a16z**（`data-companies` / `sitemap_index.xml`）、**Sequoia**（Framer `searchIndex` JSON）、**Founders Fund**（`wp-json/wp/v2/company`）、**Lightspeed**（`company-sitemap.xml`）；以及 **GV / CapitalG / AWS / Meta / SoftBank Vision Fund**（JS 渲染走 `omni-use`）/ **Coatue** 等官方组合页与新闻室（周度 `is_first_seen` 增量 diff） | `primary_investment` | 原生 HTTP / JSON / RSS / Sitemap Connector + `omni-use` |
-| **3. AI 产业链与大厂 IR（Industry, Supply Chain & IR）** | 官方 IR 页面 / 月度披露 / 公开 RSS + `omni-use` 兜底 | **OpenAI / Anthropic / NVIDIA IR / TSMC 月度营收与法说会 / Microsoft IR**；**SemiAnalysis / Stratechery / Fabricated Knowledge / Dwarkesh** 逐字稿与 RSS | `industry_supply_signal` | 原生 HTTP / RSS + `omni-use` |
-| **4. 买方研究与宏观信用（Buy-Side Research & Credit/Macro）** | 公开研究页 / 官方公告 / RSS 聚合 | **Oaktree / Bridgewater / AQR / GMO / BVP** 买方研究；**Federal Reserve / Commerce BIS**、信用评级快讯、**Google News RSS** 兜底 | `macro_credit_doc` / `industry_supply_signal` | 原生 HTTP / RSS + `omni-use` |
-| **5. X.com 实时社媒、名单监测与自账号同步** | 登录态 Harvest Recipe + 公开辅助 API | 登录态（走 `omni-use`）：`x.com/home`（For You / Following）、`x.com/search` 中英文关键词轮巡、重点监控账号 Watchlist、自有账号主页与回复流同步；免登录辅助：`api.fxtwitter.com` 单帖正文/引用与互动指标补全 | `x_social_signal` | **`omni-use` 零 Token 定时重放** + 原生 HTTP 辅助 |
-| **6. 音视频与口播转写源（Audio / Video Transcripts）** | 公开播客/YouTube RSS + 登录态分享视频 Recipe + 字幕/转写管线 | 公开播客 / YouTube 长访谈（Dwarkesh 等），以及需登录态/去重转写的抖音 / B 站分享视频（走 `omni-use` + 字幕/转写管线） | `media_transcript` | 原生 RSS / 音频转写门控 + `omni-use` |
+| **2. 一级市场 VC / 大厂战投组合与增量源（Primary Market Portfolio & Delta）** | 公开结构化 JSON / WP REST API / Sitemap（高优先自动源）+ `any-use` 渲染页 | **NVIDIA NVentures**（`companies.json` + newsroom RSS）、**Microsoft M12**（`wp-json/wp/v2/portfolio`）、**a16z**（`data-companies` / `sitemap_index.xml`）、**Sequoia**（Framer `searchIndex` JSON）、**Founders Fund**（`wp-json/wp/v2/company`）、**Lightspeed**（`company-sitemap.xml`）；以及 **GV / CapitalG / AWS / Meta / SoftBank Vision Fund**（JS 渲染走 `any-use`）/ **Coatue** 等官方组合页与新闻室（周度 `is_first_seen` 增量 diff） | `primary_investment` | 原生 HTTP / JSON / RSS / Sitemap Connector + `any-use` |
+| **3. AI 产业链与大厂 IR（Industry, Supply Chain & IR）** | 官方 IR 页面 / 月度披露 / 公开 RSS + `any-use` 兜底 | **OpenAI / Anthropic / NVIDIA IR / TSMC 月度营收与法说会 / Microsoft IR**；**SemiAnalysis / Stratechery / Fabricated Knowledge / Dwarkesh** 逐字稿与 RSS | `industry_supply_signal` | 原生 HTTP / RSS + `any-use` |
+| **4. 买方研究与宏观信用（Buy-Side Research & Credit/Macro）** | 公开研究页 / 官方公告 / RSS 聚合 | **Oaktree / Bridgewater / AQR / GMO / BVP** 买方研究；**Federal Reserve / Commerce BIS**、信用评级快讯、**Google News RSS** 兜底 | `macro_credit_doc` / `industry_supply_signal` | 原生 HTTP / RSS + `any-use` |
+| **5. X.com 实时社媒、名单监测与自账号同步** | 登录态 Harvest Recipe + 公开辅助 API | 登录态（走 `any-use`）：`x.com/home`（For You / Following）、`x.com/search` 中英文关键词轮巡、重点监控账号 Watchlist、自有账号主页与回复流同步；免登录辅助：`api.fxtwitter.com` 单帖正文/引用与互动指标补全 | `x_social_signal` | **`any-use` 零 Token 定时重放** + 原生 HTTP 辅助 |
+| **6. 音视频与口播转写源（Audio / Video Transcripts）** | 公开播客/YouTube RSS + 登录态分享视频 Recipe + 字幕/转写管线 | 公开播客 / YouTube 长访谈（Dwarkesh 等），以及需登录态/去重转写的抖音 / B 站分享视频（走 `any-use` + 字幕/转写管线） | `media_transcript` | 原生 RSS / 音频转写门控 + `any-use` |
 
 ### 统一的 L1 `RawSignal` 最小契约
 ```ts
@@ -232,7 +232,7 @@ interface MediaTranscript {
 `Stream` 不提供给人类刷屏的 Feed UI，只通过 **MCP（stdio / Streamable HTTP）** 与 **REST / Webhook** 对外提供 5 组极简原语：
 
 1. **数据源管理（Sources & Packs）**：
-   - `stream_source_import`：一键导入 OPML / Horizon `config.json` / Starter Pack / 自定义 `omni-use` Harvest Recipe。
+   - `stream_source_import`：一键导入 OPML / Horizon `config.json` / Starter Pack / 自定义 `any-use` Harvest Recipe。
    - `stream_source_health`：查看所有源的贝叶斯声誉 `Beta(α, β)`、当前轮询频率、沙盒候选源与待淘汰源。
 2. **Schema 注册（Schemas）**：
    - `stream_schema_register`：注册/更新自定义业务 Schema（或绑定默认 Graphiti 图谱模式）。
@@ -248,10 +248,10 @@ interface MediaTranscript {
 
 ## 6. 演进与瘦身路线（严守先脚手架、后中台的节奏）
 
-1. **前置里程碑（当前进行中）**：完成 `omni-use` 内置上游引擎收编 + `tab`/`eval`/`upload` 3 原语与安全门禁，打通零扩展 Browser 采集。
-2. **Stream M1（去壳 + 切 `omni-use`）**：
+1. **前置里程碑（当前进行中）**：完成 [`any-use`](https://github.com/JaggerH/any-use) 内置上游引擎收编 + `tab`/`eval`/`upload` 3 原语与安全门禁，打通零扩展 Browser 采集。
+2. **Stream M1（去壳 + 切 `any-use`）**：
    - 彻底剥离 `JaggerH/stream` 的 Web 时间线 UI、Tab 界面与旧 Chrome 扩展中继；
-   - 将现有 50+ 站点中有价值的核心 Harvest Recipes（如 `vulbox`、抖音、小红书等）的底层 `PageDriver` 切到 `omni-use`。
+   - 将现有 50+ 站点中有价值的核心 Harvest Recipes（如 `vulbox`、抖音、小红书等）的底层 `PageDriver` 切到 `any-use`。
 3. **Stream M2（L1 兼容导入器 + L3 双存储引擎）**：
    - 落地 `OPML` / `Horizon config.json` / `WorldMonitor 公开源清单` / `Substack RSS` 导入器；
    - 落地 Graphiti 风格双时态存储 + 用户自定义 JSON Schema 注册与落库引擎。

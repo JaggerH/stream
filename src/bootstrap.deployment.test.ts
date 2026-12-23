@@ -45,30 +45,64 @@ describe('deploymentFromEnv（收编后的全量键）', () => {
     expect(d.rsshub_pkg).toBe('/x/rsshub/lib/pkg.ts')
   })
 
-  it('浏览器后端 env 键：STREAM_BROWSER_BACKEND 与 STREAM_OMNI_USE_*', () => {
+  it('浏览器后端 env 键：优先 ANY_USE_* / STREAM_ANY_USE_*，并无缝回退 OMNI_USE_* / STREAM_OMNI_USE_*', () => {
     const d = deploymentFromEnv(env({
-      STREAM_BROWSER_BACKEND: 'omni-use',
-      STREAM_OMNI_USE_RELAY_URL: 'http://cortana:8766',
-      STREAM_OMNI_USE_RELAY_TOKEN: 'tok',
-      STREAM_OMNI_USE_RELAY_HOST: 'cortana',
-      STREAM_OMNI_USE_BROWSER: 'edge',
+      STREAM_BROWSER_BACKEND: 'any-use',
+      STREAM_ANY_USE_RELAY_URL: 'http://cortana:8766',
+      STREAM_ANY_USE_RELAY_TOKEN: 'tok',
+      STREAM_ANY_USE_RELAY_HOST: 'cortana',
+      STREAM_ANY_USE_RELAYS: '{"cortana":{"url":"http://cortana:8766","token":"rtok"}}',
+      STREAM_ANY_USE_BROWSER: 'edge',
+      // Legacy OMNI_USE_* present at the same time must lose to ANY_USE_*
+      OMNI_USE_RELAY_URL: 'http://legacy:8766',
+      OMNI_USE_TOKEN: 'legacy-tok',
+      OMNI_USE_RELAY_HOST: 'legacy',
+      OMNI_USE_BROWSER: 'chrome',
     }))
-    expect(d.browser_backend).toBe('omni-use')
+    expect(d.browser_backend).toBe('any-use')
+    expect(d.any_use_relay_url).toBe('http://cortana:8766')
+    expect(d.any_use_relay_token).toBe('tok')
+    expect(d.any_use_relay_host).toBe('cortana')
+    expect(d.any_use_relays).toBe('{"cortana":{"url":"http://cortana:8766","token":"rtok"}}')
+    expect(d.any_use_browser).toBe('edge')
+    // Legacy field aliases remain populated for backward compatibility
     expect(d.omni_use_relay_url).toBe('http://cortana:8766')
     expect(d.omni_use_relay_token).toBe('tok')
     expect(d.omni_use_relay_host).toBe('cortana')
     expect(d.omni_use_browser).toBe('edge')
-    // 缺省时不带这些键（默认 backend 由 resolveOmniUseLauncherOptions 选 omni-use）
+
+    // 缺省时不带这些键（默认 backend 由 resolveAnyUseLauncherOptions 选 any-use）
     expect(deploymentFromEnv(env()).browser_backend).toBeUndefined()
+    expect(deploymentFromEnv(env()).any_use_relay_url).toBeUndefined()
     expect(deploymentFromEnv(env()).omni_use_relay_url).toBeUndefined()
 
-    // 无前缀 OMNI_USE_* 别名同样映射。
+    // 无前缀 ANY_USE_* 同样映射
+    const unprefixed = deploymentFromEnv(env({
+      ANY_USE_RELAY_URL: 'http://any:8766',
+      ANY_USE_RELAY_TOKEN: 'atok',
+      ANY_USE_RELAY_HOST: 'any',
+      ANY_USE_RELAYS: '{"default":"http://any-map:8766"}',
+      ANY_USE_BROWSER: 'edge',
+    }))
+    expect(unprefixed.any_use_relay_url).toBe('http://any:8766')
+    expect(unprefixed.any_use_relay_token).toBe('atok')
+    expect(unprefixed.any_use_relay_host).toBe('any')
+    expect(unprefixed.any_use_relays).toBe('{"default":"http://any-map:8766"}')
+    expect(unprefixed.any_use_browser).toBe('edge')
+
+    // 旧 OMNI_USE_* / STREAM_OMNI_USE_* 别名同样无缝回退。
     const alias = deploymentFromEnv(env({
+      STREAM_BROWSER_BACKEND: 'omni-use',
       OMNI_USE_RELAY_URL: 'http://omni:8766',
       OMNI_USE_TOKEN: 'otok',
       OMNI_USE_RELAY_HOST: 'omni',
       OMNI_USE_BROWSER: 'edge',
     }))
+    expect(alias.browser_backend).toBe('omni-use')
+    expect(alias.any_use_relay_url).toBe('http://omni:8766')
+    expect(alias.any_use_relay_token).toBe('otok')
+    expect(alias.any_use_relay_host).toBe('omni')
+    expect(alias.any_use_browser).toBe('edge')
     expect(alias.omni_use_relay_url).toBe('http://omni:8766')
     expect(alias.omni_use_relay_token).toBe('otok')
     expect(alias.omni_use_relay_host).toBe('omni')

@@ -14,15 +14,15 @@ Agent 检索与订阅。采集路径被固化成可执行的 **recipe**——是
 
 | 层次 | 项目 | 职责 |
 |---|---|---|
-| 设备执行手脚（L0） | **`omni-use`** | Browser / Desktop / Android / iOS 原生控制——零配方、零数据 |
+| 设备执行手脚（L0） | **[`any-use`](https://github.com/JaggerH/any-use)** | Browser / Desktop / Android / iOS 原生控制——零配方、零数据 |
 | 数据中台（L1–L5） | **`Stream`**（本仓库） | Headless 采集、L0–L3 清洗与溯源漏斗、Graphiti 双时态图谱 + 用户自定义 JSON Schema 存储、L4 反茧房与盲区标注、L5 贝叶斯信源声誉与沙盒扩源，以及 MCP / HTTP CaaS API |
 | 消费层 Agent（L6） | **`StreamLine`**、**Orca 垂直 Bots**、外部 Agent | 订阅并查询 Stream 的个人 Agent 与垂直 Bot |
 
 ```mermaid
 flowchart LR
-    OU["omni-use\nBrowser / Desktop / Android / iOS"] -->|登录态采集| L1
+    AU["any-use\nBrowser / Desktop / Android / iOS"] -->|登录态采集| L1
     subgraph Stream["Stream · Headless 数据中台 (L1–L5)"]
-        L1["L1 原始采集\n公开源兼容 + omni-use Recipe"] --> L2["L2 清洗与溯源\nL0 过滤 → 72h 聚类 → 一手溯源"] --> L3["L3 双引擎存储\n双时态图谱 + 自定义 Schema"] --> L4["L4 视角标注\n阵营标签 · 桥接 · 盲区"] --> L5["L5 信源进化\nBeta(α,β) 声誉 · 沙盒扩源"] --> API["MCP Server + HTTP CaaS API"]
+        L1["L1 原始采集\n公开源兼容 + any-use Recipe"] --> L2["L2 清洗与溯源\nL0 过滤 → 72h 聚类 → 一手溯源"] --> L3["L3 双引擎存储\n双时态图谱 + 自定义 Schema"] --> L4["L4 视角标注\n阵营标签 · 桥接 · 盲区"] --> L5["L5 信源进化\nBeta(α,β) 声誉 · 沙盒扩源"] --> API["MCP Server + HTTP CaaS API"]
     end
     API --> APP["StreamLine · Orca Bots · 外部 Agent"]
     APP -.->|反馈回流| L5
@@ -37,7 +37,7 @@ flowchart LR
 |---|---|---|---|---|---|---|
 | **第一服务对象** | **AI Agents**（多 Bot / 多租户共享中台） | 个人人类读者（每日简报） | 人类分析员（3D 大屏） | 人类运营（热搜推送） | 人类 RSS 阅读器 | 开发者记忆库 SDK |
 | **交互形态** | **纯 Headless**——MCP + HTTP CaaS API，零消费前端 | 静态 Markdown / Pages / 邮件 | Tauri + WebGL 地球 + Redis | 网页 + 聊天机器人推送 | XML / Web UI | 仅 SDK |
-| **穿透登录态 / 动态站点** | **支持**——`omni-use` recipe 定时零 Token 重放 | 公开源 + 付费抓取（Apify） | 公开 RSS / OSINT API | 公开榜单接口 | 脆弱的 Cookie 路由 | 无 |
+| **穿透登录态 / 动态站点** | **支持**——`any-use` recipe 定时零 Token 重放 | 公开源 + 付费抓取（Apify） | 公开 RSS / OSINT API | 公开榜单接口 | 脆弱的 Cookie 路由 | 无 |
 | **存储模型** | **双引擎**：Graphiti 风格双时态图谱 **+** 用户自定义 Schema 表 | 无状态每日文件 | Redis 热缓存 + 固定地缘/宏观字段 | 榜单快照表 | 扁平文章列表 | 双时态图谱（无采集） |
 | **客观清洗与溯源（L2）** | L0 确定性过滤 + 72h 跨日事件聚类 + 一手溯源 / 二手回声折叠 | 当日 URL/主题去重 + LLM 打分 | Tier 1–4 标注 + 地理聚类 | 关键词匹配 | 无 | 仅实体合并 |
 | **反茧房（L4）** | 跨阵营桥接分 + 盲区雷达 | 无（按个人 Rubric） | 官媒 / 宣传标签 | 无 | 无 | 无 |
@@ -59,11 +59,11 @@ TrendRadar 类公开热榜覆盖只做**洁净室协议兼容**——不拷贝�
 | **RSSHub / 标准 OPML** | 挂载 RSSHub 路由或导入任意 `.opml` | 数千条社区路由、博客、期刊 | 原生 HTTP / RSS Connector |
 | **公开热榜**（TrendRadar 类洁净室兼容） | 公开热榜 Connector 模板 | 华尔街见闻、财联社、知乎 / B 站 / 微博等公开热榜（经 L0/L2 强降噪） | 原生 HTTP Connector |
 | **美股监管与一手披露** | SEC EDGAR 官方 API + 可选可插拔 `local-duckdb` / `warehouse` 只读 Connector | `data.sec.gov` companyfacts / submissions（10-Q、10-K、8-K、12b-25、13F-HR、13D/G、Form 4、Form D、N-PORT）、IAPD ADV、可选本地分析仓 | 原生 HTTP / JSON + 可插拔本地 / 仓库 Connector |
-| **一级市场 VC / 大厂战投组合** | 公开 JSON / WP REST / Sitemap + JS 渲染页走 `omni-use` | NVentures、M12、a16z、Sequoia、Founders Fund、Lightspeed、GV、CapitalG、AWS、Meta、SoftBank Vision Fund、Coatue（周度 `is_first_seen` 增量 diff） | 原生 HTTP / JSON / RSS + `omni-use` |
-| **AI 产业链、大厂 IR、买方研究与宏观信用** | 官方 IR / 研究页、RSS + `omni-use` 兜底 | OpenAI、Anthropic、NVIDIA IR、TSMC 月度营收与法说会、Microsoft IR；SemiAnalysis、Stratechery、Fabricated Knowledge、Dwarkesh；Oaktree、Bridgewater、AQR、GMO、BVP；Fed、Commerce BIS、评级快讯、Google News RSS 兜底 | 原生 HTTP / RSS + `omni-use` |
-| **X.com 登录态监测** | `omni-use` Harvest Recipe + 公开 `api.fxtwitter.com` 补全 | `x.com/home`、中英文关键词轮巡、Watchlist 账号、自有主页与回复流；单帖正文 / 引用 / 互动指标补全 | **`omni-use` 零 Token 重放** + 原生 HTTP 辅助 |
-| **音视频与口播转写** | 播客 / YouTube RSS + 登录态分享视频 Recipe + 字幕 / 转写管线 | 公开长访谈播客与 YouTube（Dwarkesh 等）；抖音 / B 站分享视频经 `omni-use` 接入 | 原生 RSS / 转写门控 + `omni-use` |
-| **登录态 / 动态页 / 私有站点** | **Harvest Recipe** | 小红书、抖音、微信公众号、雪球、闲鱼、Vulbox、企业内网门户 | **`omni-use` 原生执行**（AI 探路一次 → 零 Token 定时重放） |
+| **一级市场 VC / 大厂战投组合** | 公开 JSON / WP REST / Sitemap + JS 渲染页走 `any-use` | NVentures、M12、a16z、Sequoia、Founders Fund、Lightspeed、GV、CapitalG、AWS、Meta、SoftBank Vision Fund、Coatue（周度 `is_first_seen` 增量 diff） | 原生 HTTP / JSON / RSS + `any-use` |
+| **AI 产业链、大厂 IR、买方研究与宏观信用** | 官方 IR / 研究页、RSS + `any-use` 兜底 | OpenAI、Anthropic、NVIDIA IR、TSMC 月度营收与法说会、Microsoft IR；SemiAnalysis、Stratechery、Fabricated Knowledge、Dwarkesh；Oaktree、Bridgewater、AQR、GMO、BVP；Fed、Commerce BIS、评级快讯、Google News RSS 兜底 | 原生 HTTP / RSS + `any-use` |
+| **X.com 登录态监测** | `any-use` Harvest Recipe + 公开 `api.fxtwitter.com` 补全 | `x.com/home`、中英文关键词轮巡、Watchlist 账号、自有主页与回复流；单帖正文 / 引用 / 互动指标补全 | **`any-use` 零 Token 重放** + 原生 HTTP 辅助 |
+| **音视频与口播转写** | 播客 / YouTube RSS + 登录态分享视频 Recipe + 字幕 / 转写管线 | 公开长访谈播客与 YouTube（Dwarkesh 等）；抖音 / B 站分享视频经 `any-use` 接入 | 原生 RSS / 转写门控 + `any-use` |
+| **登录态 / 动态页 / 私有站点** | **Harvest Recipe** | 小红书、抖音、微信公众号、雪球、闲鱼、Vulbox、企业内网门户 | **`any-use` 原生执行**（AI 探路一次 → 零 Token 定时重放） |
 
 ## 双引擎结构化存储（L3）
 
@@ -84,7 +84,7 @@ TrendRadar 类公开热榜覆盖只做**洁净室协议兼容**——不拷贝�
 
 Stream 正在从可自托管的信息流应用演进为**纯 Headless 数据中台**。旧 Web 时间线 UI、多 Tab
 阅读器与内置 Chrome 扩展中继已在 M1-B 移除；浏览器与动态页采集统一
-移交 `omni-use`，面向人的交互与审批交由 `StreamLine` / Orca。迁移完成前，下文现有的运行时、
+移交 [`any-use`](https://github.com/JaggerH/any-use)，面向人的交互与审批交由 `StreamLine` / Orca。迁移完成前，下文现有的运行时、
 API 与上手步骤仍描述当前随包发布的行为。目标架构与里程碑见
 **[docs/design/stream-data-middleware.md](docs/design/stream-data-middleware.md)**。
 
@@ -123,12 +123,12 @@ connected (`/api/browser-capability` is not "ready"), walk me through loading it
 | 问 | 命令 | 绿的样子 |
 |---|---|---|
 | 后端活着吗 | `curl -s 127.0.0.1:8900/api/health` | `{"ok":true}` |
-| 浏览器扩展连上了吗 | `curl -s 127.0.0.1:8900/api/browser-capability` | `"state":"ready"` |
+| 浏览器后端已配置吗 | `curl -s 127.0.0.1:8900/api/health` | `"browserBackend":"any-use"` |
 | 这条流在调度里吗 | `curl -s 127.0.0.1:8900/api/streams` | 看得到你建的那个 id |
 | 它真采到东西了吗 | `POST /api/streams/<id>/refresh` | `fetched > 0` **且** `written > 0` |
 | 这个能力现在能用吗 | `curl -s 127.0.0.1:8900/api/conversion-kinds` | 那条的 `available` / `branches.*` 为 true |
 
-- **没配置 omni-use relay，要登录的站点只回游客看得见的内容——而且不报错。** 采集经 omni-use 借的是你自己浏览器的
+- **没配置 `any-use` relay，要登录的站点只回游客看得见的内容——而且不报错。** 采集经 [`any-use`](https://github.com/JaggerH/any-use) 借的是你自己浏览器的
   登录态；Stream 不自带浏览器，也不存你的密码。
 - **建流时带上 `channel_id`。** 不属于任何频道的流这次会跑，重启之后就没了。
 - **`fetched: 0` 不等于「没有新内容」**——更常见的是源解析不到、参数不对、或者缺登录态。

@@ -12,7 +12,7 @@ import type { InvokeResult } from '../../providers/executor.ts'
 const fakeInvoker = (invoke: ArticleFetchInvoker['invoke']): ArticleFetchInvoker => ({ invoke })
 
 describe('makeArticleFetchDep', () => {
-  it('两档都干净 decline → text 缺失、不抛错，并带 omni-use 提示', async () => {
+  it('两档都干净 decline → text 缺失、不抛错，并带 any-use 提示', async () => {
     const res: InvokeResult = {
       strategy: 'sequential', provider: 'article-extract', value: null, via: null,
       misses: [
@@ -24,12 +24,13 @@ describe('makeArticleFetchDep', () => {
     const fetch = makeArticleFetchDep(fakeInvoker(async () => res))
     const got = await fetch('https://example.com/a')
     expect(got.text).toBeUndefined()
-    expect(got.hint).toMatch(/omni-use/)
+    expect(got.hint).toMatch(/any-use/)
+    expect(got.hint).toContain('https://github.com/JaggerH/any-use')
   })
 
   // 付费降级档即使显式打开，额度耗尽（HTTP 402）也不能炸成未处理的 402——落成和本地
-  // decline 一样的干净结果，并提示改用 omni-use 抓登录/动态页。
-  it('Firecrawl HTTP 402 额度耗尽 → 降级成干净 decline（不抛裸 402），并带 omni-use 提示', async () => {
+  // decline 一样的干净结果，并提示改用 any-use 抓登录/动态页。
+  it('Firecrawl HTTP 402 额度耗尽 → 降级成干净 decline（不抛裸 402），并带 any-use 提示', async () => {
     const res: InvokeResult = {
       strategy: 'sequential', provider: 'article-extract', value: null, via: null,
       misses: [
@@ -45,7 +46,8 @@ describe('makeArticleFetchDep', () => {
     const fetch = makeArticleFetchDep(fakeInvoker(async () => res))
     const got = await fetch('https://example.com/a')
     expect(got.text).toBeUndefined()
-    expect(got.hint).toMatch(/omni-use/)
+    expect(got.hint).toMatch(/any-use/)
+    expect(got.hint).toContain('https://github.com/JaggerH/any-use')
     expect(got.ladder.rungs.map((r) => r.member)).toContain('article-firecrawl')
   })
 

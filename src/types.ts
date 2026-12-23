@@ -143,15 +143,25 @@ export interface AppConfig {
     docker_host?: string
     /** RSSHub 本地 checkout 的 pkg 路径（`RSSHUB_PKG`，开发档才用）。 */
     rsshub_pkg?: string
-    /** 浏览器采集后端：`omni-use`（默认，omni-use HTTP Relay）；旧 `extension` 已退役。 */
+    /** 浏览器采集后端：`any-use`（默认，any-use HTTP Relay；兼容旧值 `omni-use`）；旧 `extension` 已退役。 */
     browser_backend?: string
-    /** omni-use relay 基地址（`OMNI_USE_RELAY_URL` / `STREAM_OMNI_USE_RELAY_URL`）。 */
+    /** any-use relay 基地址（`ANY_USE_RELAY_URL` / `STREAM_ANY_USE_RELAY_URL`，兼容 `OMNI_USE_*`）。 */
+    any_use_relay_url?: string
+    /** any-use relay Bearer token（`ANY_USE_RELAY_TOKEN` / `ANY_USE_TOKEN` / `STREAM_ANY_USE_RELAY_TOKEN`，兼容 `OMNI_USE_*`）。 */
+    any_use_relay_token?: string
+    /** 按 host 从 `~/.config/any-use/relays.json`（回退 `~/.config/omni-use/relays.json`）解析 relay（`ANY_USE_RELAY_HOST` / `STREAM_ANY_USE_RELAY_HOST`）。 */
+    any_use_relay_host?: string
+    /** any-use JSON host map（`ANY_USE_RELAYS` / `STREAM_ANY_USE_RELAYS`，兼容 `OMNI_USE_RELAYS`）。 */
+    any_use_relays?: string
+    /** any-use 驱动的浏览器（`ANY_USE_BROWSER` / `STREAM_ANY_USE_BROWSER`：`chrome` 默认 | `edge`，兼容 `OMNI_USE_*`）。 */
+    any_use_browser?: string
+    /** @deprecated 兼容别名，同 `any_use_relay_url`。 */
     omni_use_relay_url?: string
-    /** omni-use relay Bearer token（`OMNI_USE_TOKEN` / `STREAM_OMNI_USE_RELAY_TOKEN` / `OMNI_USE_RELAY_TOKEN`）。 */
+    /** @deprecated 兼容别名，同 `any_use_relay_token`。 */
     omni_use_relay_token?: string
-    /** 按 host 从 `~/.config/omni-use/relays.json` 解析 relay（`OMNI_USE_RELAY_HOST` / `STREAM_OMNI_USE_RELAY_HOST`）。 */
+    /** @deprecated 兼容别名，同 `any_use_relay_host`。 */
     omni_use_relay_host?: string
-    /** omni-use 驱动的浏览器（`OMNI_USE_BROWSER` / `STREAM_OMNI_USE_BROWSER`：`chrome` 默认 | `edge`）。 */
+    /** @deprecated 兼容别名，同 `any_use_browser`。 */
     omni_use_browser?: string
   }
   /** base url of the MinerU document-parsing backend; unset → MINERU_URL env or the

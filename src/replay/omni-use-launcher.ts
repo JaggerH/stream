@@ -1,11 +1,11 @@
 /**
- * `ReplayLauncher` over an omni-use HTTP Relay — zero Chrome extension.
+ * `ReplayLauncher` over an any-use HTTP Relay (https://github.com/JaggerH/any-use) — zero Chrome extension.
  *
  * Every Harvest Recipe (legacy browser/fetch recipes and canonical browser recipes) reads its
  * page through a `ReplayLauncher` + `PageDriver`. The extension launcher drives the user's
  * Chrome via `chrome.debugger`; this launcher drives the same recipes through the six-ish
- * omni-use relay verbs (`/v1/targets`, `/v1/act`, `/v1/screenshot`) instead, so a deployment
- * can pick `STREAM_BROWSER_BACKEND=omni-use` without touching a single recipe JSON file.
+ * any-use relay verbs (`/v1/targets`, `/v1/act`, `/v1/screenshot`) instead, so a deployment
+ * can pick `STREAM_BROWSER_BACKEND=any-use` (or legacy `omni-use`) without touching a single recipe JSON file.
  *
  * The harvest-specific orchestration verbs (`openItem`, `openTarget`, `readItems`, `readState`,
  * `readViewport`, `findCard`) are NOT reimplemented here: they come from
@@ -25,20 +25,24 @@ import type { GroupTab } from '../../shared/browser-relay/relay.ts'
 import { isActionFailureCode, type ActionFailureCode, type ActionReceipt } from '../../shared/browser-relay/actionability.ts'
 import { EnvironmentUnavailableError } from '../../shared/failure/environment.ts'
 
-export type OmniUseBrowser = 'chrome' | 'edge'
+export type AnyUseBrowser = 'chrome' | 'edge'
+/** @deprecated Compatibility alias for {@link AnyUseBrowser}. */
+export type OmniUseBrowser = AnyUseBrowser
 
-export interface OmniUseLauncherOptions {
+export interface AnyUseLauncherOptions {
   /** Relay base URL, e.g. `http://cortana:8766` (trailing slash optional). */
   relayUrl: string
   /** Optional bearer token (`Authorization: Bearer <token>`). */
   relayToken?: string
   /** Which browser surface the relay drives. Default `"chrome"`. */
-  browser?: OmniUseBrowser
+  browser?: AnyUseBrowser
   /** Per-request timeout in ms. Default 30_000. */
   timeoutMs?: number
   /** Injectable fetch (offline unit tests). */
   fetchImpl?: typeof fetch
 }
+/** @deprecated Compatibility alias for {@link AnyUseLauncherOptions}. */
+export type OmniUseLauncherOptions = AnyUseLauncherOptions
 
 type SideEffectDelivered = 'no' | 'maybe' | 'yes'
 
@@ -65,7 +69,7 @@ interface OmniEnvelopeFailure {
 type OmniEnvelope<T> = OmniEnvelopeSuccess<T> | OmniEnvelopeFailure
 
 /** A relay `{ ok:false, error }` envelope, preserved with its machine-readable code. */
-export class OmniUseRelayError extends Error {
+export class AnyUseRelayError extends Error {
   readonly retryable: boolean;
   readonly sideEffectDelivered: SideEffectDelivered
   readonly hint?: string
@@ -84,16 +88,18 @@ export class OmniUseRelayError extends Error {
     } = {},
   ) {
     super(message)
-    this.name = 'OmniUseRelayError'
+    this.name = 'AnyUseRelayError'
     this.retryable = opts.retryable === true
     this.sideEffectDelivered = opts.sideEffectDelivered ?? 'no'
     if (opts.hint) this.hint = opts.hint
     if (opts.environmentUnavailable) this.environmentUnavailable = true
   }
 }
+/** @deprecated Compatibility alias for {@link AnyUseRelayError}. */
+export { AnyUseRelayError as OmniUseRelayError }
 
 /** Relay unreachable / timed out — the harvest environment is not ready, not a source failure. */
-export class OmniUseUnavailableError extends EnvironmentUnavailableError {
+export class AnyUseUnavailableError extends EnvironmentUnavailableError {
   readonly code = 'target_offline' as const
   readonly retryable = true
   readonly sideEffectDelivered: SideEffectDelivered = 'no'
@@ -101,9 +107,11 @@ export class OmniUseUnavailableError extends EnvironmentUnavailableError {
 
   constructor(message: string) {
     super(message)
-    this.name = 'OmniUseUnavailableError'
+    this.name = 'AnyUseUnavailableError'
   }
 }
+/** @deprecated Compatibility alias for {@link AnyUseUnavailableError}. */
+export { AnyUseUnavailableError as OmniUseUnavailableError }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -111,15 +119,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 function normalizeRelayUrl(raw: string): string {
   const trimmed = raw.trim()
-  if (!trimmed) throw new Error('omni-use relay URL must not be empty')
+  if (!trimmed) throw new Error('any-use relay URL must not be empty')
   let parsed: URL
   try {
     parsed = new URL(trimmed)
   } catch {
-    throw new Error(`invalid omni-use relay URL "${raw}" (expected http:// or https://)`)
+    throw new Error(`invalid any-use relay URL "${raw}" (expected http:// or https://)`)
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error(`invalid omni-use relay URL protocol "${parsed.protocol}" (expected http:// or https://)`)
+    throw new Error(`invalid any-use relay URL protocol "${parsed.protocol}" (expected http:// or https://)`)
   }
   return trimmed.replace(/\/+$/, '')
 }
@@ -144,19 +152,19 @@ function normalizeSideEffect(value: unknown): SideEffectDelivered {
   return value === 'maybe' || value === 'yes' ? value : 'no'
 }
 
-/** Turn an `OmniEnvelope` failure payload into the error classes recipe-runner understands. */
+/** Turn an envelope failure payload into the error classes recipe-runner understands. */
 function throwEnvelopeError(error: OmniErrorPayload | undefined, context: string): never {
   const code = trimmedString(error?.code) ?? 'internal_error'
-  const message = trimmedString(error?.message) ?? 'omni-use relay reported an error'
+  const message = trimmedString(error?.message) ?? 'any-use relay reported an error'
   const hint = trimmedString(error?.hint)
-  const detail = `omni-use relay (${context}): ${code}: ${message}${hint ? ` — ${hint}` : ''}`
+  const detail = `any-use relay (${context}): ${code}: ${message}${hint ? ` — ${hint}` : ''}`
   // The recipe-runner's in-page evaluate catches errors and inspects these prefixes before
   // classifying anything as drift; keep the contract by carrying the prefix in the message.
   if (code === 'challenge_detected') throw new ChallengedError(`blocked: ${detail}`)
   if (code === 'needs_login') throw new WalledError(`needs-login: ${detail}`)
-  if (code === 'target_offline') throw new OmniUseUnavailableError(detail)
+  if (code === 'target_offline') throw new AnyUseUnavailableError(detail)
   const environmentCodes = code === 'permission_denied' || code === 'unsupported_capability' || code === 'target_not_found'
-  throw new OmniUseRelayError(code, detail, {
+  throw new AnyUseRelayError(code, detail, {
     retryable: error?.retryable === true,
     sideEffectDelivered: normalizeSideEffect(error?.sideEffectDelivered),
     ...(hint ? { hint } : {}),
@@ -164,7 +172,7 @@ function throwEnvelopeError(error: OmniErrorPayload | undefined, context: string
   })
 }
 
-export interface OmniActResult {
+export interface AnyActResult {
   kind?: string
   ref?: string
   sideEffectDelivered?: SideEffectDelivered
@@ -174,9 +182,11 @@ export interface OmniActResult {
   /** Raw `data` object (the ActResult itself). */
   raw: Record<string, unknown>
 }
+/** @deprecated Compatibility alias for {@link AnyActResult}. */
+export type OmniActResult = AnyActResult
 
 /** The per-tab handle behind a `ReplayPage`; structurally satisfies `ExtRawPage`'s eval/cdp face. */
-export interface OmniUseRawPage {
+export interface AnyUseRawPage {
   /** Target URI, e.g. `browser:chrome:1`. */
   target: string
   /** Raw tab id returned by `tab-open` (without the `browser:<browser>:` prefix). */
@@ -187,20 +197,22 @@ export interface OmniUseRawPage {
   /** Relay-backed subset of CDP methods used by `Transport`. */
   cdp(method: string, params?: unknown): Promise<unknown>
   /** Run one relay act on this tab. */
-  act(req: Record<string, unknown>): Promise<OmniActResult>
+  act(req: Record<string, unknown>): Promise<AnyActResult>
   /** Viewport screenshot base64. */
   screenshot(format?: string): Promise<string>
   /** Build a `ReplayPage` from this raw handle. */
   page: ReplayPage
 }
+/** @deprecated Compatibility alias for {@link AnyUseRawPage}. */
+export type OmniUseRawPage = AnyUseRawPage
 
 interface RelayClient {
-  act(target: string, req: Record<string, unknown>): Promise<OmniActResult>
+  act(target: string, req: Record<string, unknown>): Promise<AnyActResult>
   post<T>(path: string, body: Record<string, unknown>): Promise<OmniEnvelopeSuccess<T>>
   screenshot(target: string, format: string): Promise<string>
 }
 
-function unwrapActEnvelope(env: OmniEnvelopeSuccess<unknown>): OmniActResult {
+function unwrapActEnvelope(env: OmniEnvelopeSuccess<unknown>): AnyActResult {
   const raw = isRecord(env.data) ? env.data : {}
   const data = isRecord(raw.data) ? raw.data : raw
   const side = raw.sideEffectDelivered === 'maybe' || raw.sideEffectDelivered === 'yes' || raw.sideEffectDelivered === 'no'
@@ -216,10 +228,10 @@ function unwrapActEnvelope(env: OmniEnvelopeSuccess<unknown>): OmniActResult {
   }
 }
 
-function makeRelayClient(options: OmniUseLauncherOptions): RelayClient {
+function makeRelayClient(options: AnyUseLauncherOptions): RelayClient {
   const baseUrl = normalizeRelayUrl(options.relayUrl)
   const fetchImpl = options.fetchImpl ?? globalThis.fetch
-  if (typeof fetchImpl !== 'function') throw new Error('omni-use launcher: no fetch implementation available')
+  if (typeof fetchImpl !== 'function') throw new Error('any-use launcher: no fetch implementation available')
   const timeoutMs = options.timeoutMs ?? 30_000
   const token = trimmedString(options.relayToken)
 
@@ -248,8 +260,8 @@ function makeRelayClient(options: OmniUseLauncherOptions): RelayClient {
     } catch (error) {
       const reason = describeError(error)
       const timedOut = controller.signal.aborted || /abort|timed? ?out|timeout/i.test(reason)
-      throw new OmniUseUnavailableError(
-        `omni-use relay ${url} unreachable${timedOut ? ` (timeout after ${timeoutMs}ms)` : ''}: ${reason}`,
+      throw new AnyUseUnavailableError(
+        `any-use relay ${url} unreachable${timedOut ? ` (timeout after ${timeoutMs}ms)` : ''}: ${reason}`,
       )
     } finally {
       clearTimeout(timer)
@@ -261,9 +273,9 @@ function makeRelayClient(options: OmniUseLauncherOptions): RelayClient {
         payload = JSON.parse(text) as unknown
       } catch {
         const code = response.status === 401 ? 'permission_denied' : 'internal_error'
-        throw new OmniUseRelayError(
+        throw new AnyUseRelayError(
           code,
-          `omni-use relay ${path} returned non-JSON (HTTP ${response.status}): ${text.trim().slice(0, 160)}`,
+          `any-use relay ${path} returned non-JSON (HTTP ${response.status}): ${text.trim().slice(0, 160)}`,
           { environmentUnavailable: response.status === 401 || response.status === 403 },
         )
       }
@@ -277,28 +289,28 @@ function makeRelayClient(options: OmniUseLauncherOptions): RelayClient {
         ? trimmedString((payload.error as OmniErrorPayload).message)
         : trimmedString(text)?.slice(0, 160)
       if (response.status === 401 || response.status === 403) {
-        throw new OmniUseRelayError(
+        throw new AnyUseRelayError(
           'permission_denied',
-          `omni-use relay ${path} denied the request (HTTP ${response.status})${bodyMsg ? `: ${bodyMsg}` : ''}`,
+          `any-use relay ${path} denied the request (HTTP ${response.status})${bodyMsg ? `: ${bodyMsg}` : ''}`,
           { retryable: false, sideEffectDelivered: 'no', environmentUnavailable: true },
         )
       }
-      throw new OmniUseRelayError(
+      throw new AnyUseRelayError(
         response.status >= 500 ? 'internal_error' : 'invalid_argument',
-        `omni-use relay ${path} failed with HTTP ${response.status}${bodyMsg ? `: ${bodyMsg}` : ''}`,
+        `any-use relay ${path} failed with HTTP ${response.status}${bodyMsg ? `: ${bodyMsg}` : ''}`,
         { retryable: response.status >= 500 || response.status === 429, sideEffectDelivered: 'no' },
       )
     }
     if (!isRecord(payload) || payload.ok !== true) {
-      throw new OmniUseRelayError(
+      throw new AnyUseRelayError(
         'internal_error',
-        `omni-use relay ${path} returned an unexpected response (expected OmniEnvelope {ok:true})`,
+        `any-use relay ${path} returned an unexpected response (expected envelope {ok:true})`,
       )
     }
     return payload as unknown as OmniEnvelopeSuccess<T>
   }
 
-  const act = async (target: string, req: Record<string, unknown>): Promise<OmniActResult> => {
+  const act = async (target: string, req: Record<string, unknown>): Promise<AnyActResult> => {
     const env = await post<unknown>('/v1/act', { target, ...req })
     return unwrapActEnvelope(env)
   }
@@ -311,7 +323,7 @@ function makeRelayClient(options: OmniUseLauncherOptions): RelayClient {
       : typeof result.base64 === 'string'
         ? result.base64
         : ''
-    if (!data) throw new OmniUseRelayError('internal_error', `omni-use relay screenshot returned no image data for ${target}`)
+    if (!data) throw new AnyUseRelayError('internal_error', `any-use relay screenshot returned no image data for ${target}`)
     const comma = data.indexOf(',')
     return data.startsWith('data:') && comma > 0 ? data.slice(comma + 1) : data
   }
@@ -320,14 +332,14 @@ function makeRelayClient(options: OmniUseLauncherOptions): RelayClient {
 }
 
 /** Pull the JS value out of an `eval` act result (`envelope.data.data.value`). */
-function evalValueOf(result: OmniActResult): unknown {
+function evalValueOf(result: AnyActResult): unknown {
   if (Object.prototype.hasOwnProperty.call(result.data, 'value')) return result.data.value
   if (Object.prototype.hasOwnProperty.call(result.data, 'result')) return result.data.result
   if (Object.prototype.hasOwnProperty.call(result.raw, 'value')) return result.raw.value
   return null
 }
 
-function makeOmniRawPage(client: RelayClient, target: string, rawTabId: string): OmniUseRawPage {
+function makeAnyUseRawPage(client: RelayClient, target: string, rawTabId: string): AnyUseRawPage {
   const evalExpr = async <T = unknown>(expression: string): Promise<T> => {
     const result = await client.act(target, { kind: 'eval', expression })
     return evalValueOf(result) as T
@@ -340,7 +352,7 @@ function makeOmniRawPage(client: RelayClient, target: string, rawTabId: string):
 
   const numericTabId = /^\d+$/.test(rawTabId) ? Number(rawTabId) : undefined
 
-  const rawPage: OmniUseRawPage = {
+  const rawPage: AnyUseRawPage = {
     target,
     rawTabId,
     ...(numericTabId !== undefined ? { tabId: numericTabId } : {}),
@@ -364,14 +376,14 @@ function makeOmniRawPage(client: RelayClient, target: string, rawTabId: string):
         return { currentIndex: 0, entries: [{ url: String(href ?? '') }] }
       }
       if (method === 'Page.bringToFront' || method === 'Emulation.setFocusEmulationEnabled') return {}
-      throw new OmniUseRelayError('unsupported_capability', `omni-use rawPage does not support CDP method ${method}`)
+      throw new AnyUseRelayError('unsupported_capability', `any-use rawPage does not support CDP method ${method}`)
     },
   }
   return rawPage
 }
 
 function failureReceipt(error: unknown): ActionReceipt | null {
-  if (!(error instanceof OmniUseRelayError)) return null
+  if (!(error instanceof AnyUseRelayError)) return null
   const map: Record<string, ActionFailureCode> = {
     not_found: 'not-found',
     not_visible: 'not-visible',
@@ -469,11 +481,11 @@ function readBackExpr(selector: string, text: string): string {
 }
 
 /**
- * Translation-layer `PageDriver` over an `OmniUseRawPage`, plus the shared harvest orchestration
+ * Translation-layer `PageDriver` over an `AnyUseRawPage`, plus the shared harvest orchestration
  * verbs (`withHarvestMethods`). Every selector action goes through `/v1/act`; position-based
  * actions use one in-page eval fallback because the relay's click verb takes a selector.
  */
-export function makeOmniUsePageDriver(raw: OmniUseRawPage): PageDriver {
+export function makeAnyUsePageDriver(raw: AnyUseRawPage): PageDriver {
   const clickReceipt = async (selector: string, position?: { x: number; y: number }): Promise<ActionReceipt> => {
     if (position) {
       const res = await raw.evalExpr<{
@@ -508,7 +520,7 @@ export function makeOmniUsePageDriver(raw: OmniUseRawPage): PageDriver {
       if (receipt) return receipt
       // Some relay drivers predate selector-targeted fill; the in-page path is the same
       // fill semantics (focus + replace + input/change) and keeps recipes working.
-      if (error instanceof OmniUseRelayError && (error.code === 'unsupported_capability' || error.code === 'invalid_argument')) {
+      if (error instanceof AnyUseRelayError && (error.code === 'unsupported_capability' || error.code === 'invalid_argument')) {
         const res = await raw.evalExpr<{ ok?: boolean; code?: string; reason?: string }>(
           evalFillExpr(selector, text),
         )
@@ -621,19 +633,26 @@ export function makeOmniUsePageDriver(raw: OmniUseRawPage): PageDriver {
   }
   return withHarvestMethods(base, raw)
 }
+/** @deprecated Compatibility alias for {@link makeAnyUsePageDriver}. */
+export { makeAnyUsePageDriver as makeOmniUsePageDriver }
 
-/** Environment variable holding the bearer token; STREAM_ and unprefixed OMNI_USE_* are accepted. */
+/** Environment variables holding the bearer token; `ANY_USE_*` takes precedence over legacy `OMNI_USE_*`. */
 const RELAY_TOKEN_ENV_KEYS = [
+  'STREAM_ANY_USE_RELAY_TOKEN',
+  'ANY_USE_RELAY_TOKEN',
+  'ANY_USE_TOKEN',
   'STREAM_OMNI_USE_RELAY_TOKEN',
   'OMNI_USE_RELAY_TOKEN',
   'OMNI_USE_TOKEN',
 ] as const
 
-export interface OmniUseBackendConfig {
+export interface AnyUseBackendConfig {
   backend?: string
   relayUrl?: string
   relayToken?: string
   relayHost?: string
+  /** Optional inline JSON host map (same shape as `ANY_USE_RELAYS` / `relays.json`). */
+  relays?: string
   browser?: string
   timeoutMs?: number
   fetchImpl?: typeof fetch
@@ -641,6 +660,8 @@ export interface OmniUseBackendConfig {
   /** Override `~` for the `relays.json` fallback (tests). */
   homeDir?: string
 }
+/** @deprecated Compatibility alias for {@link AnyUseBackendConfig}. */
+export type OmniUseBackendConfig = AnyUseBackendConfig
 
 function pickRelayEndpoint(entry: unknown): { url?: string; token?: string } | null {
   if (typeof entry === 'string') {
@@ -653,63 +674,124 @@ function pickRelayEndpoint(entry: unknown): { url?: string; token?: string } | n
   return url || token ? { ...(url ? { url } : {}), ...(token ? { token } : {}) } : null
 }
 
-/**
- * Read `~/.config/omni-use/relays.json`. With a host, return that host's entry; without one,
- * prefer an explicit `default` entry and otherwise accept the sole configured relay (matching
- * omni-use's relays.json convention of `{ "<host>": { url, token } }` or `{ relays: { ... } }`).
- */
-function readRelayEndpointFile(host: string | undefined, homeDir: string): { url?: string; token?: string } | null {
+function selectRelayFromParsed(parsed: unknown, host: string | undefined): { url?: string; token?: string } | null {
+  if (!isRecord(parsed)) return null
+  const map = isRecord(parsed.relays) ? parsed.relays : isRecord(parsed.hosts) ? parsed.hosts : parsed
+  if (host) return pickRelayEndpoint(map[host])
+  const def = pickRelayEndpoint(map.default)
+  if (def) return def
+  const entries = Object.values(map)
+    .map(pickRelayEndpoint)
+    .filter((e): e is { url?: string; token?: string } => !!e && !!e.url)
+  return entries.length === 1 ? entries[0]! : null
+}
+
+function parseRelayMapEnv(raw: string | undefined, host: string | undefined): { url?: string; token?: string } | null {
+  const text = trimmedString(raw)
+  if (!text) return null
   try {
-    const parsed = JSON.parse(readFileSync(join(homeDir, '.config', 'omni-use', 'relays.json'), 'utf8')) as unknown
-    if (!isRecord(parsed)) return null
-    const map = isRecord(parsed.relays) ? parsed.relays : isRecord(parsed.hosts) ? parsed.hosts : parsed
-    if (host) return pickRelayEndpoint(map[host])
-    const def = pickRelayEndpoint(map.default)
-    if (def) return def
-    const entries = Object.values(map)
-      .map(pickRelayEndpoint)
-      .filter((e): e is { url?: string; token?: string } => !!e && !!e.url)
-    return entries.length === 1 ? entries[0]! : null
+    return selectRelayFromParsed(JSON.parse(text) as unknown, host)
   } catch {
     return null
   }
 }
 
 /**
- * Resolve the browser replay backend from `STREAM_BROWSER_BACKEND` + `OMNI_USE_*` /
- * `STREAM_OMNI_USE_*` env vars (or config values). The default backend is `omni-use`; the
- * Chrome extension backend is retired. Throws a clear, actionable error when no omni-use relay
- * is configured (URL/host env or `~/.config/omni-use/relays.json`).
+ * Read `~/.config/any-use/relays.json`, falling back to legacy `~/.config/omni-use/relays.json`.
+ * With a host, return that host's entry; without one, prefer an explicit `default` entry and
+ * otherwise accept the sole configured relay (matching any-use's relays.json convention of
+ * `{ "<host>": { url, token } }` or `{ relays: { ... } }`).
  */
-export function resolveOmniUseLauncherOptions(cfg: OmniUseBackendConfig = {}): OmniUseLauncherOptions {
+function readRelayEndpointFile(host: string | undefined, homeDir: string): { url?: string; token?: string } | null {
+  const candidates = [
+    join(homeDir, '.config', 'any-use', 'relays.json'),
+    join(homeDir, '.config', 'omni-use', 'relays.json'),
+  ]
+  for (const filePath of candidates) {
+    try {
+      const parsed = JSON.parse(readFileSync(filePath, 'utf8')) as unknown
+      const found = selectRelayFromParsed(parsed, host)
+      if (found) return found
+    } catch {
+      // Try next config path
+    }
+  }
+  return null
+}
+
+/**
+ * Resolve the browser replay backend from `STREAM_BROWSER_BACKEND` + `ANY_USE_*` /
+ * `STREAM_ANY_USE_*` env vars (falling back seamlessly to legacy `OMNI_USE_*` /
+ * `STREAM_OMNI_USE_*` and `~/.config/omni-use/relays.json`). The default backend is `any-use`;
+ * the Chrome extension backend is retired. Throws a clear, actionable error when no relay
+ * is configured (URL/host/relays env or `~/.config/any-use/relays.json`).
+ */
+export function resolveAnyUseLauncherOptions(cfg: AnyUseBackendConfig = {}): AnyUseLauncherOptions {
   const env = cfg.env ?? {}
-  const backend = String(cfg.backend ?? env.STREAM_BROWSER_BACKEND ?? 'omni-use').trim().toLowerCase()
+  const backend = String(cfg.backend ?? env.STREAM_BROWSER_BACKEND ?? 'any-use').trim().toLowerCase()
   if (backend === 'extension') {
     throw new Error(
-      'the Chrome extension browser backend is retired; omni-use is the default. ' +
-      'Configure an omni-use relay via OMNI_USE_RELAY_URL / STREAM_OMNI_USE_RELAY_URL or ' +
-      'OMNI_USE_RELAY_HOST / STREAM_OMNI_USE_RELAY_HOST (or ~/.config/omni-use/relays.json).',
+      'the Chrome extension browser backend is retired; any-use is the default. ' +
+      'Configure an any-use relay via ANY_USE_RELAY_URL / STREAM_ANY_USE_RELAY_URL, ' +
+      'ANY_USE_RELAY_HOST / STREAM_ANY_USE_RELAY_HOST, or ANY_USE_RELAYS ' +
+      '(or ~/.config/any-use/relays.json; legacy OMNI_USE_* / ~/.config/omni-use/relays.json also supported).',
     )
   }
-  if (backend !== '' && backend !== 'omni-use') {
-    throw new Error(`unknown browser backend "${backend}" (expected "omni-use")`)
+  if (backend !== '' && backend !== 'any-use' && backend !== 'omni-use') {
+    throw new Error(`unknown browser backend "${backend}" (expected "any-use")`)
   }
 
   const homeDir = cfg.homeDir ?? homedir()
-  const relayHost = trimmedString(cfg.relayHost ?? env.STREAM_OMNI_USE_RELAY_HOST ?? env.OMNI_USE_RELAY_HOST)
+  const relayHost = trimmedString(
+    cfg.relayHost
+      ?? env.STREAM_ANY_USE_RELAY_HOST
+      ?? env.ANY_USE_RELAY_HOST
+      ?? env.STREAM_OMNI_USE_RELAY_HOST
+      ?? env.OMNI_USE_RELAY_HOST,
+  )
+  const anyRelaysEndpoint = parseRelayMapEnv(
+    cfg.relays ?? env.STREAM_ANY_USE_RELAYS ?? env.ANY_USE_RELAYS,
+    relayHost,
+  )
+  const omniRelaysEndpoint = parseRelayMapEnv(
+    env.STREAM_OMNI_USE_RELAYS ?? env.OMNI_USE_RELAYS,
+    relayHost,
+  )
   const fileEndpoint = readRelayEndpointFile(relayHost, homeDir)
-  let relayUrl = trimmedString(cfg.relayUrl)
-    ?? trimmedString(env.STREAM_OMNI_USE_RELAY_URL)
+
+  const explicitAnyUrl = trimmedString(cfg.relayUrl)
+    ?? trimmedString(env.STREAM_ANY_USE_RELAY_URL)
+    ?? trimmedString(env.ANY_USE_RELAY_URL)
+  const explicitOmniUrl = trimmedString(env.STREAM_OMNI_USE_RELAY_URL)
     ?? trimmedString(env.OMNI_USE_RELAY_URL)
-    ?? fileEndpoint?.url
+
+  let matchedEndpoint: { url?: string; token?: string } | null = null
+  let relayUrl: string | undefined
+  if (explicitAnyUrl) {
+    relayUrl = explicitAnyUrl
+  } else if (anyRelaysEndpoint?.url) {
+    relayUrl = anyRelaysEndpoint.url
+    matchedEndpoint = anyRelaysEndpoint
+  } else if (explicitOmniUrl) {
+    relayUrl = explicitOmniUrl
+  } else if (omniRelaysEndpoint?.url) {
+    relayUrl = omniRelaysEndpoint.url
+    matchedEndpoint = omniRelaysEndpoint
+  } else if (fileEndpoint?.url) {
+    relayUrl = fileEndpoint.url
+    matchedEndpoint = fileEndpoint
+  }
+
   if (!relayUrl && relayHost) {
     relayUrl = /^https?:\/\//i.test(relayHost) ? relayHost : `http://${relayHost}:8766`
+    matchedEndpoint = anyRelaysEndpoint ?? omniRelaysEndpoint ?? fileEndpoint
   }
   if (!relayUrl) {
     throw new Error(
-      'omni-use browser backend requires a configured relay: set OMNI_USE_RELAY_URL ' +
-      '(or STREAM_OMNI_USE_RELAY_URL), OMNI_USE_RELAY_HOST (or STREAM_OMNI_USE_RELAY_HOST), ' +
-      'or add a relay entry to ~/.config/omni-use/relays.json — the retired Chrome extension ' +
+      'any-use browser backend requires a configured relay: set ANY_USE_RELAY_URL ' +
+      '(or STREAM_ANY_USE_RELAY_URL), ANY_USE_RELAY_HOST (or STREAM_ANY_USE_RELAY_HOST), ' +
+      'ANY_USE_RELAYS, or add a relay entry to ~/.config/any-use/relays.json ' +
+      '(legacy OMNI_USE_* / ~/.config/omni-use/relays.json also supported) — the retired Chrome extension ' +
       'backend is no longer used',
     )
   }
@@ -719,13 +801,20 @@ export function resolveOmniUseLauncherOptions(cfg: OmniUseBackendConfig = {}): O
     if (token) break
     token = trimmedString(env[key])
   }
-  token ??= fileEndpoint?.token
+  token ??= matchedEndpoint?.token
 
-  const browserRaw = String(cfg.browser ?? env.STREAM_OMNI_USE_BROWSER ?? env.OMNI_USE_BROWSER ?? 'chrome').trim().toLowerCase()
+  const browserRaw = String(
+    cfg.browser
+      ?? env.STREAM_ANY_USE_BROWSER
+      ?? env.ANY_USE_BROWSER
+      ?? env.STREAM_OMNI_USE_BROWSER
+      ?? env.OMNI_USE_BROWSER
+      ?? 'chrome',
+  ).trim().toLowerCase()
   if (browserRaw !== 'chrome' && browserRaw !== 'edge') {
-    throw new Error(`unknown omni-use browser "${browserRaw}" (expected "chrome" or "edge")`)
+    throw new Error(`unknown any-use browser "${browserRaw}" (expected "chrome" or "edge")`)
   }
-  const browser: OmniUseBrowser = browserRaw
+  const browser: AnyUseBrowser = browserRaw
 
   return {
     relayUrl: normalizeRelayUrl(relayUrl),
@@ -735,15 +824,17 @@ export function resolveOmniUseLauncherOptions(cfg: OmniUseBackendConfig = {}): O
     ...(cfg.fetchImpl ? { fetchImpl: cfg.fetchImpl } : {}),
   }
 }
+/** @deprecated Compatibility alias for {@link resolveAnyUseLauncherOptions}. */
+export { resolveAnyUseLauncherOptions as resolveOmniUseLauncherOptions }
 
 /**
- * Build a `ReplayLauncher` over an omni-use HTTP relay.
+ * Build a `ReplayLauncher` over an any-use HTTP relay (https://github.com/JaggerH/any-use).
  *
  * Launch opens a tab with `{ target: "browser:<browser>", kind: "tab-open", url }`; the returned
  * raw handle addresses that tab as `browser:<browser>:<rawTabId>`. Closing sends `tab-close`.
  */
-export function makeOmniUseLauncher(options: OmniUseLauncherOptions): ReplayLauncher {
-  const browser: OmniUseBrowser = options.browser ?? 'chrome'
+export function makeAnyUseLauncher(options: AnyUseLauncherOptions): ReplayLauncher {
+  const browser: AnyUseBrowser = options.browser ?? 'chrome'
   const client = makeRelayClient(options)
 
   const listTabs = async (): Promise<GroupTab[]> => {
@@ -774,11 +865,11 @@ export function makeOmniUseLauncher(options: OmniUseLauncherOptions): ReplayLaun
   }
 
   return {
-    driverFactory: (rawPage: unknown) => makeOmniUsePageDriver(rawPage as OmniUseRawPage),
+    driverFactory: (rawPage: unknown) => makeAnyUsePageDriver(rawPage as AnyUseRawPage),
     listTabs,
     async adopt(tabId: number) {
       const rawTabId = String(tabId)
-      const rawPage = makeOmniRawPage(client, `browser:${browser}:${rawTabId}`, rawTabId)
+      const rawPage = makeAnyUseRawPage(client, `browser:${browser}:${rawTabId}`, rawTabId)
       return { page: rawPage.page, rawPage, close: async () => {} }
     },
     async launch(entryUrl: string, _waitUntil = 'domcontentloaded', _opts) {
@@ -804,10 +895,10 @@ export function makeOmniUseLauncher(options: OmniUseLauncherOptions): ReplayLaun
         ?? idString(data.id)
         ?? fromTarget
       if (!rawTabId) {
-        throw new OmniUseRelayError('internal_error', `omni-use tab-open on browser:${browser} returned no tab id`)
+        throw new AnyUseRelayError('internal_error', `any-use tab-open on browser:${browser} returned no tab id`)
       }
       const target = reportedTarget?.startsWith(prefix) ? reportedTarget : `${prefix}${rawTabId}`
-      const rawPage = makeOmniRawPage(client, target, rawTabId)
+      const rawPage = makeAnyUseRawPage(client, target, rawTabId)
       let closed = false
       return {
         page: rawPage.page,
@@ -821,3 +912,5 @@ export function makeOmniUseLauncher(options: OmniUseLauncherOptions): ReplayLaun
     },
   }
 }
+/** @deprecated Compatibility alias for {@link makeAnyUseLauncher}. */
+export { makeAnyUseLauncher as makeOmniUseLauncher }

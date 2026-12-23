@@ -36,7 +36,7 @@ export interface ExtractConverterDeps {
   stt: ExtractBranchRunner
   ocr: ExtractBranchRunner
   /** 网页正文：打 `article-extract` 行（成员即成本阶梯，产物 `text` 是 markdown-lite）。
-   *  返回 `null` = 没抓到正文；`hint` 给下一步提示（如改用 omni-use 抓动态/反爬页）。 */
+   *  返回 `null` = 没抓到正文；`hint` 给下一步提示（如改用 any-use 抓动态/反爬页）。 */
   article: {
     available: () => boolean
     fetch: (url: string, signal?: AbortSignal) => Promise<{ text?: string; hint?: string; ladder?: LadderTrace } | null>

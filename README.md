@@ -17,15 +17,15 @@ called back only when a route breaks.
 
 | Layer | Project | Role |
 |---|---|---|
-| Device execution (L0) | **`omni-use`** | Native browser / desktop / Android / iOS execution hands — zero recipes, zero data |
+| Device execution (L0) | **[`any-use`](https://github.com/JaggerH/any-use)** | Native browser / desktop / Android / iOS execution hands — zero recipes, zero data |
 | Data middleware (L1–L5) | **`Stream`** (this repo) | Headless ingestion, L0–L3 cleaning & provenance funnel, Graphiti bi-temporal graph + custom JSON Schema storage, L4 anti-bubble / blindspot tagging, L5 Bayesian source reputation & sandbox expansion, and an MCP / HTTP CaaS API |
 | Consumer agents (L6) | **`StreamLine`**, **Orca vertical Bots**, external agents | Personal agents and vertical bots that subscribe to and query Stream |
 
 ```mermaid
 flowchart LR
-    OU["omni-use\nBrowser / Desktop / Android / iOS"] -->|login-gated capture| L1
+    AU["any-use\nBrowser / Desktop / Android / iOS"] -->|login-gated capture| L1
     subgraph Stream["Stream · Headless Data Middleware (L1–L5)"]
-        L1["L1 Ingestion\nPublic compatibility + omni-use recipes"] --> L2["L2 Cleaning & Provenance\nL0 filter → 72h clustering → first-source tracing"] --> L3["L3 Dual Storage\nBi-temporal graph + custom Schema"] --> L4["L4 Perspective\nCamp tags · bridges · blindspots"] --> L5["L5 Evolution\nBeta(α,β) reputation · sandbox"] --> API["MCP Server + HTTP CaaS API"]
+        L1["L1 Ingestion\nPublic compatibility + any-use recipes"] --> L2["L2 Cleaning & Provenance\nL0 filter → 72h clustering → first-source tracing"] --> L3["L3 Dual Storage\nBi-temporal graph + custom Schema"] --> L4["L4 Perspective\nCamp tags · bridges · blindspots"] --> L5["L5 Evolution\nBeta(α,β) reputation · sandbox"] --> API["MCP Server + HTTP CaaS API"]
     end
     API --> APP["StreamLine · Orca Bots · External Agents"]
     APP -.->|feedback| L5
@@ -40,7 +40,7 @@ Full design, including the L1–L5 contracts and migration roadmap:
 |---|---|---|---|---|---|---|
 | **First-class user** | **AI agents** (shared multi-bot / multi-tenant middleware) | Human reader (daily briefing) | Human analyst (3D wallboard) | Human operator (hot-list alerts) | Human RSS reader | Developers' memory SDK |
 | **Surface** | **Headless** — MCP + HTTP CaaS API, zero consumer UI | Static Markdown / Pages / email | Tauri + WebGL globe + Redis | Web + chat-bot pushes | XML / Web UI | SDK only |
-| **Login-gated / dynamic sites** | **Yes** — `omni-use` recipes replay zero-token on a schedule | Public sources + paid scraping (Apify) | Public RSS / OSINT APIs | Public hot-list APIs | Fragile cookie routes | None |
+| **Login-gated / dynamic sites** | **Yes** — `any-use` recipes replay zero-token on a schedule | Public sources + paid scraping (Apify) | Public RSS / OSINT APIs | Public hot-list APIs | Fragile cookie routes | None |
 | **Storage model** | **Dual engine**: Graphiti-style bi-temporal graph **+** user-defined Schema tables | Stateless daily files | Redis cache + fixed geo/macro fields | Snapshot tables | Flat article list | Bi-temporal graph (no ingestion) |
 | **Cleaning & provenance (L2)** | L0 deterministic filter + 72h cross-day event clustering + first-source tracing / echo folding | Per-day URL/topic dedupe + LLM scoring | Tier 1–4 tags + geo clustering | Keyword matching | None | Entity merges only |
 | **Anti-bubble (L4)** | Cross-camp bridge score + blindspot radar | None (per-user rubric) | Official-media / propaganda tags | None | None | None |
@@ -64,11 +64,11 @@ source-agnostic.
 | **RSSHub / standard OPML** | Mount RSSHub routes or import any `.opml` | Thousands of community routes, blogs, journals | Native HTTP / RSS connectors |
 | **Public hot-lists** (TrendRadar-style clean-room) | Public hot-list connector templates | WallstreetCN, Cailianpress, Zhihu, Bilibili, Weibo public rankings (strong L0/L2 denoising) | Native HTTP connector |
 | **US regulatory & filings** | SEC EDGAR APIs + optional pluggable `local-duckdb` / `warehouse` read-only connector | `data.sec.gov` companyfacts / submissions (10-Q, 10-K, 8-K, 12b-25, 13F-HR, 13D/G, Form 4, Form D, N-PORT), IAPD ADV, optional local analytics store | Native HTTP / JSON + pluggable local/warehouse connector |
-| **Primary-market VC & corporate venture portfolios** | Public JSON / WP REST / sitemaps + `omni-use` for JS-rendered pages | NVentures, M12, a16z, Sequoia, Founders Fund, Lightspeed, GV, CapitalG, AWS, Meta, SoftBank Vision Fund, Coatue (weekly `is_first_seen` diff) | Native HTTP / JSON / RSS + `omni-use` |
-| **AI supply chain, big-tech IR & buy-side / macro credit** | Official IR / research pages, RSS + `omni-use` fallback | OpenAI, Anthropic, NVIDIA IR, TSMC monthly revenue & calls, Microsoft IR; SemiAnalysis, Stratechery, Fabricated Knowledge, Dwarkesh; Oaktree, Bridgewater, AQR, GMO, BVP; Fed, Commerce BIS, rating agencies, Google News RSS fallback | Native HTTP / RSS + `omni-use` |
-| **X.com logged-in monitoring** | Harvest Recipes via `omni-use` + public `api.fxtwitter.com` enrichment | `x.com/home`, bilingual keyword search rotation, watchlist accounts, own timeline & replies; single-post text / quote / engagement metrics via fxtwitter | **`omni-use` zero-token replay** + native HTTP helper |
-| **Audio / video transcripts** | Podcast / YouTube RSS + logged-in share-video recipes + subtitle / transcription pipeline | Public long-form podcasts and YouTube interviews (Dwarkesh, etc.); Douyin / Bilibili shared videos via `omni-use` | Native RSS / transcription gate + `omni-use` |
-| **Login-gated / dynamic / private sites** | **Harvest Recipes** | Xiaohongshu, Douyin, WeChat Official Accounts, Xueqiu, Xianyu, Vulbox, enterprise portals | **`omni-use` native execution** (AI explores once → zero-token scheduled replay) |
+| **Primary-market VC & corporate venture portfolios** | Public JSON / WP REST / sitemaps + `any-use` for JS-rendered pages | NVentures, M12, a16z, Sequoia, Founders Fund, Lightspeed, GV, CapitalG, AWS, Meta, SoftBank Vision Fund, Coatue (weekly `is_first_seen` diff) | Native HTTP / JSON / RSS + `any-use` |
+| **AI supply chain, big-tech IR & buy-side / macro credit** | Official IR / research pages, RSS + `any-use` fallback | OpenAI, Anthropic, NVIDIA IR, TSMC monthly revenue & calls, Microsoft IR; SemiAnalysis, Stratechery, Fabricated Knowledge, Dwarkesh; Oaktree, Bridgewater, AQR, GMO, BVP; Fed, Commerce BIS, rating agencies, Google News RSS fallback | Native HTTP / RSS + `any-use` |
+| **X.com logged-in monitoring** | Harvest Recipes via `any-use` + public `api.fxtwitter.com` enrichment | `x.com/home`, bilingual keyword search rotation, watchlist accounts, own timeline & replies; single-post text / quote / engagement metrics via fxtwitter | **`any-use` zero-token replay** + native HTTP helper |
+| **Audio / video transcripts** | Podcast / YouTube RSS + logged-in share-video recipes + subtitle / transcription pipeline | Public long-form podcasts and YouTube interviews (Dwarkesh, etc.); Douyin / Bilibili shared videos via `any-use` | Native RSS / transcription gate + `any-use` |
+| **Login-gated / dynamic / private sites** | **Harvest Recipes** | Xiaohongshu, Douyin, WeChat Official Accounts, Xueqiu, Xianyu, Vulbox, enterprise portals | **`any-use` native execution** (AI explores once → zero-token scheduled replay) |
 
 ## Dual storage engine (L3)
 
@@ -92,7 +92,7 @@ source-agnostic.
 
 Stream is now a **pure headless middleware**. In M1-B the legacy Web timeline UI (`app/`) and the
 built-in Chrome extension relay (`extension/`) were removed; browser and dynamic-page capture uses
-`omni-use` (the default Harvest Recipe backend), while human-facing interaction and approvals live in
+[`any-use`](https://github.com/JaggerH/any-use) (the default Harvest Recipe backend), while human-facing interaction and approvals live in
 `StreamLine` / Orca. See **[docs/design/stream-data-middleware.md](docs/design/stream-data-middleware.md)**
 for the target architecture and milestones.
 
@@ -134,13 +134,13 @@ side effect, in this order:
 | Question | Command | What green looks like |
 |---|---|---|
 | Is the backend alive? | `curl -s 127.0.0.1:8900/api/health` | `{"ok":true}` |
-| Is the browser backend configured? | `curl -s 127.0.0.1:8900/api/health` | `"browserBackend":"omni-use"` |
+| Is the browser backend configured? | `curl -s 127.0.0.1:8900/api/health` | `"browserBackend":"any-use"` |
 | Is my stream scheduled? | `curl -s 127.0.0.1:8900/api/streams` | the id you created is listed |
 | Did it actually harvest anything? | `POST /api/streams/<id>/refresh` | `fetched > 0` **and** `written > 0` |
 | Is this capability usable now? | `curl -s 127.0.0.1:8900/api/conversion-kinds` | its `available` / `branches.*` is true |
 
-- **Without a configured omni-use relay, login-gated sites return guest-level content — with no error.**
-  Harvesting borrows the login state of your own browser through `omni-use`; Stream ships no browser
+- **Without a configured `any-use` relay, login-gated sites return guest-level content — with no error.**
+  Harvesting borrows the login state of your own browser through [`any-use`](https://github.com/JaggerH/any-use); Stream ships no browser
   and stores no passwords.
 - **Create a stream with `channel_id`.** A stream that belongs to no channel runs this session and
   is gone after a restart.

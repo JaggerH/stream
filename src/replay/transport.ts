@@ -71,7 +71,7 @@ export interface TransportDeps {
   onDebug?: (entry: DebugEntry) => void
   /**
    * Optional network-observer relay override. The extension backend shares `extRelay` (CDP
-   * Network events keyed by extension tab id); the omni-use backend has no extension relay, so
+   * Network events keyed by extension tab id); the any-use backend has no extension relay, so
    * it supplies a factory returning `null` rather than silently subscribing to an unrelated tab.
    */
   relayFactory?: (rawPage: unknown) => ObserverRelay | null | undefined
@@ -86,7 +86,7 @@ export function resolveTransport(deps: TransportDeps): Transport {
   const relayFactory = deps.relayFactory ?? (() => deps.extRelay)
   return {
     launcher: deps.extLauncher,
-    // Prefer the launcher's own driver factory (the omni-use launcher builds an omni-use driver);
+    // Prefer the launcher's own driver factory (the any-use launcher builds an any-use driver);
     // the extension launcher's factory is the same makeExtPageDriver, so behavior is unchanged.
     driverFactory: (rawPage) =>
       deps.extLauncher?.driverFactory

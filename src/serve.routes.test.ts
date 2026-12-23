@@ -310,6 +310,6 @@ describe('serve.ts 真启动一次：关键路由确实挂上了', () => {
     const retired = await get('/api/extension/onboarding')
     expect(retired.status).toBe(404)
     const health = await get('/api/health')
-    expect(JSON.parse(health.body)).toMatchObject({ ok: true, browserBackend: 'omni-use' })
+    expect(JSON.parse(health.body)).toMatchObject({ ok: true, browserBackend: 'any-use' })
   })
 })
