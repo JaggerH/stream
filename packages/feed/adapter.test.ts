@@ -28,6 +28,23 @@ describe('FeedAdapter — shape', () => {
     const bad = new FeedAdapter(async () => '<html><body>hi</body></html>')
     await expect(bad.fetch({ url: 'https://example.com/' }, manifest)).rejects.toThrow(/no RSS/)
   })
+
+  it('forwards optional user_agent param to fetchDoc and keeps default when omitted', async () => {
+    const calls: Array<{ url: string; userAgent?: string }> = []
+    const a = new FeedAdapter(async (url, opts) => {
+      calls.push({ url, userAgent: opts?.userAgent })
+      return RSS
+    })
+    await a.fetch(
+      { url: 'https://data.sec.gov/rss/10-k.xml', user_agent: 'ExampleIntel/1.0 (ops@example.com)' },
+      manifest,
+    )
+    await a.fetch({ url: 'https://example.com/default.xml' }, manifest)
+    expect(calls).toEqual([
+      { url: 'https://data.sec.gov/rss/10-k.xml', userAgent: 'ExampleIntel/1.0 (ops@example.com)' },
+      { url: 'https://example.com/default.xml', userAgent: undefined },
+    ])
+  })
 })
 
 describe('FeedAdapter — 内网拒绝（与 read_url 同一套守卫）', () => {

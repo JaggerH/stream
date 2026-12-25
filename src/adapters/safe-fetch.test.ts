@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 const ownedFetch = vi.hoisted(() => vi.fn())
 vi.mock('../http/owned-outbound.ts', () => ({ ownedFetch }))
 
-import { isPrivateHost, publicHttpUrl, safeFetchResponse } from './safe-fetch.ts'
+import { buildSafeFetchHeaders, isPrivateHost, publicHttpUrl, safeFetchResponse } from './safe-fetch.ts'
 
 describe('safe-fetch SSRF 守卫（语义不变）', () => {
   it('私网 host 一律拒绝', () => {
@@ -61,5 +61,50 @@ describe('safeFetchResponse 的取消信号', () => {
     )
     const ctrl = new AbortController() // 永不 abort
     await expect(safeFetchResponse('https://e.com/a.png', { signal: ctrl.signal, timeoutMs: 20 })).resolves.toBeNull()
+  })
+})
+
+describe('safeFetchResponse 自定义 userAgent 与安全 headers', () => {
+  it('未传 userAgent / headers 时保持默认 User-Agent 与 Accept', async () => {
+    let seenHeaders: Record<string, string> | undefined
+    ownedFetch.mockImplementation(async (_u: string, init: RequestInit) => {
+      seenHeaders = init.headers as Record<string, string>
+      return new Response('ok', { status: 200 })
+    })
+    await safeFetchResponse('https://example.com/feed.xml')
+    expect(seenHeaders?.['User-Agent']).toMatch(/^Mozilla\/5\.0/)
+    expect(seenHeaders?.Accept).toBe('*/*')
+  })
+
+  it('透传自定义 userAgent 与安全 headers，并过滤 host / content-length / 含换行符 header', async () => {
+    let seenHeaders: Record<string, string> | undefined
+    ownedFetch.mockImplementation(async (_u: string, init: RequestInit) => {
+      seenHeaders = init.headers as Record<string, string>
+      return new Response('ok', { status: 200 })
+    })
+    await safeFetchResponse('https://data.sec.gov/rss/10-k.xml', {
+      userAgent: 'ExampleIntel/1.0 (ops@example.com)',
+      headers: {
+        Host: 'spoofed.example.com',
+        'content-length': '999',
+        'X-Bad-Value': 'ok\r\nX-Injected: yes',
+        'X-Bad\nName': 'nope',
+        Accept: 'application/atom+xml',
+        'X-Custom-Trace': 'trace-123',
+      },
+    })
+    expect(seenHeaders).toEqual({
+      'User-Agent': 'ExampleIntel/1.0 (ops@example.com)',
+      Accept: 'application/atom+xml',
+      'X-Custom-Trace': 'trace-123',
+    })
+  })
+
+  it('含换行符的 userAgent 会被忽略并回退到默认 UA', () => {
+    const headers = buildSafeFetchHeaders('*/*', {
+      userAgent: 'BadAgent/1.0\r\nX-Evil: 1',
+    })
+    expect(headers['User-Agent']).toMatch(/^Mozilla\/5\.0/)
+    expect(headers['X-Evil']).toBeUndefined()
   })
 })

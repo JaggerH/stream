@@ -190,6 +190,49 @@ export class SourceReputationStore {
     bootstrapIntelligenceSchema(db)
   }
 
+  /**
+   * Ensure a source has a reputation telemetry row in `intel_source_reputation` without
+   * altering its α/β counts, refreshing `updated_at`. Useful when a source is scanned in
+   * a batch cycle before any explicit human/agent feedback arrives.
+   */
+  touchSource(
+    sourceId: string,
+    opts: { basePollMinutes?: number; recordedAt?: string } = {},
+  ): SourceHealth {
+    const trimmed = typeof sourceId === 'string' ? sourceId.trim() : ''
+    if (!trimmed) throw new Error('sourceId is required')
+    const recordedAt = opts.recordedAt ?? new Date().toISOString()
+    const basePoll =
+      typeof opts.basePollMinutes === 'number' && Number.isFinite(opts.basePollMinutes) && opts.basePollMinutes > 0
+        ? Math.round(opts.basePollMinutes)
+        : DEFAULT_BASE_POLL_MINUTES
+
+    const run = this.db.transaction((): SourceHealth => {
+      const existing = this.db
+        .prepare('SELECT * FROM intel_source_reputation WHERE source_id = ?')
+        .get(trimmed) as ReputationRow | undefined
+      if (!existing) {
+        this.db
+          .prepare(
+            `INSERT INTO intel_source_reputation
+              (source_id, alpha, beta, total_feedback, base_poll_minutes, current_poll_minutes, status, updated_at)
+             VALUES (?, ?, ?, 0, ?, ?, 'active', ?)`,
+          )
+          .run(trimmed, DEFAULT_ALPHA, DEFAULT_BETA, basePoll, basePoll, recordedAt)
+      } else {
+        this.db
+          .prepare('UPDATE intel_source_reputation SET updated_at = ? WHERE source_id = ?')
+          .run(recordedAt, trimmed)
+      }
+      const row = this.db
+        .prepare('SELECT * FROM intel_source_reputation WHERE source_id = ?')
+        .get(trimmed) as ReputationRow
+      return mapSummaryRow(row)
+    })
+
+    return run()
+  }
+
   /** Record one anonymized feedback action and atomically update α/β, polling and status. */
   recordFeedback(input: RecordFeedbackInput): RecordFeedbackResult {
     const parsed = recordFeedbackSchema.parse(input)

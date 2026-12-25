@@ -16,6 +16,14 @@ import { htmlToMarkdown } from '../content/article-text.ts'
 import { guardArticleText } from '../content/boilerplate-guard.ts'
 import { extractArticleFromHtml } from '../content/extract.ts'
 import { importSources, type ImportFormat } from '../middleware/importers/index.ts'
+import {
+  runMiddlewareCycle,
+  type MiddlewareCycleReport,
+  type MonitorsConfig,
+} from '../middleware/cycle.ts'
+import type { SafeFetchResponseFn } from '../middleware/diff/poller.ts'
+import type { LlmClientConfig } from '../intelligence/index.ts'
+import type { WebhookFetch } from '../webhooks/index.ts'
 import { resolveAnyUseLauncherOptions } from '../replay/omni-use-launcher.ts'
 import {
   ALL_HOSTS,
@@ -717,6 +725,144 @@ export async function runSkillsInstallCommand(
     return 0
   } catch (err) {
     io.stderr(`stream skills install: ${(err as Error).message}`)
+    return 1
+  }
+}
+
+// ── 6. stream cycle ──────────────────────────────────────────────────────────────
+
+export interface CycleCommand {
+  kind: 'cycle'
+  monitorsFile?: string
+  sinceHours: number
+  llmBaseUrl?: string
+  llmModel?: string
+  llmApiKeyFile?: string
+  dispatchWebhooks: boolean
+  dryRun: boolean
+  json: boolean
+}
+
+export interface CycleCommandDeps extends SharedMiddlewareDeps {
+  fetchResponse?: SafeFetchResponseFn
+  webhookFetch?: WebhookFetch
+  llmFetch?: typeof globalThis.fetch
+  allowPrivateHosts?: boolean
+  now?: () => string
+}
+
+function formatCycleReport(report: MiddlewareCycleReport): string {
+  const lines = [
+    `[stream cycle] method=${report.clusterMethod} scanned=${report.scannedItems} clusters=${report.clustersFormed} folded=${report.foldedItems} (${Math.round(report.foldRate * 100)}%)`,
+    `  provenance=${report.provenanceResolved} beliefs=${report.beliefsWritten} records=${report.recordsWritten} l5_sources=${report.l5SourcesUpdated} webhooks=${report.webhooksDispatched}`,
+  ]
+  if (report.catalogMonitors.length > 0) {
+    lines.push(
+      `  catalog_monitors=${report.catalogMonitors.map((m) => `${m.id}:${m.status}(+${m.added}/-${m.removed}/~${m.modified})`).join(', ')}`,
+    )
+  }
+  if (report.pageMonitors.length > 0) {
+    lines.push(
+      `  page_monitors=${report.pageMonitors.map((m) => `${m.id}:${m.status}`).join(', ')}`,
+    )
+  }
+  for (const w of report.warnings) {
+    lines.push(`  warn: ${w}`)
+  }
+  return lines.join('\n')
+}
+
+export async function runCycleCommand(
+  cmd: CycleCommand,
+  deps: CycleCommandDeps = {},
+): Promise<number> {
+  const io = deps.io ?? defaultIo
+  const env = deps.env ?? process.env
+  const home = deps.homeDir ?? homedir()
+  const dataDir = resolve(deps.dataDir ?? defaultDataDir(env, home))
+
+  let monitorsConfig: MonitorsConfig | undefined
+  const monitorsPath = cmd.monitorsFile
+    ? resolve(cmd.monitorsFile)
+    : existsSync(join(dataDir, 'monitors.json'))
+      ? join(dataDir, 'monitors.json')
+      : undefined
+
+  if (cmd.monitorsFile && !existsSync(resolve(cmd.monitorsFile))) {
+    io.stderr(`stream cycle: monitors file not found: ${cmd.monitorsFile}`)
+    return 2
+  }
+  if (monitorsPath) {
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(monitorsPath, 'utf8'))
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        io.stderr(`stream cycle: monitors file must contain a JSON object: ${monitorsPath}`)
+        return 2
+      }
+      monitorsConfig = parsed as MonitorsConfig
+    } catch (err) {
+      io.stderr(`stream cycle: failed to parse monitors file (${monitorsPath}): ${(err as Error).message}`)
+      return 2
+    }
+  }
+
+  let llmApiKey: string | undefined
+  if (cmd.llmApiKeyFile) {
+    const keyPath = resolve(cmd.llmApiKeyFile)
+    if (!existsSync(keyPath)) {
+      io.stderr(`stream cycle: LLM API key file not found: ${cmd.llmApiKeyFile}`)
+      return 2
+    }
+    try {
+      const trimmed = readFileSync(keyPath, 'utf8').trim()
+      if (trimmed) llmApiKey = trimmed
+    } catch (err) {
+      io.stderr(`stream cycle: failed to read LLM API key file (${keyPath}): ${(err as Error).message}`)
+      return 2
+    }
+  } else {
+    const envKey = env.STREAM_LLM_API_KEY?.trim() || env.OPENAI_API_KEY?.trim()
+    if (envKey) llmApiKey = envKey
+  }
+
+  const llmBaseUrl = cmd.llmBaseUrl?.trim() || env.STREAM_LLM_BASE_URL?.trim() || undefined
+  const llmModel = cmd.llmModel?.trim() || env.STREAM_LLM_MODEL?.trim() || undefined
+
+  let llmConfig: LlmClientConfig | undefined
+  if (llmBaseUrl && llmModel) {
+    llmConfig = {
+      baseUrl: llmBaseUrl,
+      model: llmModel,
+      ...(llmApiKey ? { apiKey: llmApiKey } : {}),
+      ...(deps.llmFetch ? { fetchImpl: deps.llmFetch } : {}),
+    }
+  }
+
+  const allowPrivateHosts =
+    deps.allowPrivateHosts ?? (env.STREAM_WEBHOOK_ALLOW_PRIVATE_HOSTS === '1' || env.STREAM_WEBHOOK_ALLOW_PRIVATE_HOSTS === 'true')
+
+  try {
+    const report = await runMiddlewareCycle({
+      dataDir,
+      sinceHours: cmd.sinceHours,
+      ...(llmConfig ? { llmConfig } : {}),
+      ...(monitorsConfig ? { monitorsConfig } : {}),
+      dispatchWebhooks: cmd.dispatchWebhooks,
+      dryRun: cmd.dryRun,
+      allowPrivateHosts,
+      ...(deps.fetchResponse ? { fetchResponse: deps.fetchResponse } : {}),
+      ...(deps.webhookFetch ? { webhookFetch: deps.webhookFetch } : {}),
+      ...(deps.now ? { now: deps.now } : {}),
+    })
+
+    if (cmd.json) {
+      io.stdout(JSON.stringify(report, null, 2))
+    } else {
+      io.stdout(formatCycleReport(report))
+    }
+    return 0
+  } catch (err) {
+    io.stderr(`stream cycle: ${(err as Error).message}`)
     return 1
   }
 }

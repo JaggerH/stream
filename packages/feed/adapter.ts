@@ -15,10 +15,14 @@ import { parseFeed } from './parse.ts'
  * The fetcher is INJECTED with this same module function as the default; tests inject to
  * serve fixture documents and to observe the guard without a real network.
  */
+export interface FeedFetchOptions {
+  userAgent?: string
+}
+
 export class FeedAdapter implements Adapter {
   readonly id = 'feed'
   constructor(
-    private readonly fetchDoc: (url: string) => Promise<string> = defaultFetchDoc,
+    private readonly fetchDoc: (url: string, opts?: FeedFetchOptions) => Promise<string> = defaultFetchDoc,
   ) {}
 
   async init(_env: Record<string, string>): Promise<void> {}
@@ -26,7 +30,10 @@ export class FeedAdapter implements Adapter {
   async fetch(params: Record<string, unknown>, _manifest: SourceManifest): Promise<AdapterFetchResult> {
     const url = String(params.url ?? '').trim()
     if (!url) throw new Error('[feed] fetch needs a `url` param (the RSS/Atom feed address)')
-    const xml = await this.fetchDoc(url)
+    const rawUserAgent = params.user_agent ?? params.userAgent
+    const userAgent =
+      typeof rawUserAgent === 'string' && rawUserAgent.trim() ? rawUserAgent.trim() : undefined
+    const xml = userAgent ? await this.fetchDoc(url, { userAgent }) : await this.fetchDoc(url)
     const parsed = parseFeed(xml)
     if (parsed.items.length === 0) {
       // A document that parses to nothing is almost always not a feed (an HTML page, an
@@ -64,8 +71,12 @@ export class FeedAdapter implements Adapter {
 /** Default transport: the shared guarded server-side fetch (SSRF baseline + the caller
  *  fetch guard when active). A guard rejection propagates (it IS the answer); any other
  *  null (non-2xx, timeout, redirect to a private host, over-cap size) becomes an error. */
-const defaultFetchDoc = async (url: string): Promise<string> => {
-  const res = await safeFetchResponse(url, { maxBytes: 5_000_000, timeoutMs: 15_000 })
+const defaultFetchDoc = async (url: string, opts?: FeedFetchOptions): Promise<string> => {
+  const res = await safeFetchResponse(url, {
+    maxBytes: 5_000_000,
+    timeoutMs: 15_000,
+    ...(opts?.userAgent ? { userAgent: opts.userAgent } : {}),
+  })
   if (!res) throw new Error(`[feed] ${url}: fetch failed (not public http(s), timeout, or non-2xx)`)
   return res.text()
 }

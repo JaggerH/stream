@@ -17,6 +17,49 @@ import {
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36'
 
+const FORBIDDEN_REQUEST_HEADERS = new Set(['host', 'content-length'])
+const VALID_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/
+const UNSAFE_HEADER_CHARS_RE = /[\r\n\0]/
+
+/** Sanitize optional caller headers and User-Agent override, preserving default behavior when omitted. */
+export function buildSafeFetchHeaders(
+  defaultAccept: string,
+  opts: { userAgent?: string; headers?: Record<string, string> } = {},
+): Record<string, string> {
+  const result: Record<string, string> = { 'User-Agent': UA, Accept: defaultAccept }
+  const lowerToKey = new Map<string, string>([
+    ['user-agent', 'User-Agent'],
+    ['accept', 'Accept'],
+  ])
+
+  if (opts.headers && typeof opts.headers === 'object') {
+    for (const [rawName, rawValue] of Object.entries(opts.headers)) {
+      if (typeof rawName !== 'string' || typeof rawValue !== 'string') continue
+      const name = rawName.trim()
+      if (!name || UNSAFE_HEADER_CHARS_RE.test(name) || !VALID_HEADER_NAME_RE.test(name)) continue
+      const lower = name.toLowerCase()
+      if (FORBIDDEN_REQUEST_HEADERS.has(lower)) continue
+      if (UNSAFE_HEADER_CHARS_RE.test(rawValue)) continue
+      const existingKey = lowerToKey.get(lower)
+      if (existingKey && existingKey !== name) {
+        delete result[existingKey]
+      }
+      const canonicalName = lower === 'user-agent' ? 'User-Agent' : lower === 'accept' ? 'Accept' : name
+      result[canonicalName] = rawValue
+      lowerToKey.set(lower, canonicalName)
+    }
+  }
+
+  if (typeof opts.userAgent === 'string') {
+    const trimmed = opts.userAgent.trim()
+    if (trimmed && !UNSAFE_HEADER_CHARS_RE.test(trimmed)) {
+      result['User-Agent'] = trimmed
+    }
+  }
+
+  return result
+}
+
 /** Refuse loopback / link-local / private ranges for a ?url= param (SSRF guard). */
 export function isPrivateHost(host: string): boolean {
   const h = host.toLowerCase()
@@ -58,7 +101,13 @@ export interface FetchedPage {
  *  于是一个不返回的服务端能把请求永远挂住——症状只是"这次特别慢"，没人会想到是超时没了。 */
 export async function safeFetchResponse(
   rawUrl: string,
-  opts: { maxBytes?: number; timeoutMs?: number; signal?: AbortSignal } = {}
+  opts: {
+    maxBytes?: number
+    timeoutMs?: number
+    signal?: AbortSignal
+    userAgent?: string
+    headers?: Record<string, string>
+  } = {}
 ): Promise<Response | null> {
   const { maxBytes = 50_000_000, timeoutMs = 20_000 } = opts
   const guarded = guardedFetch()
@@ -71,7 +120,7 @@ export async function safeFetchResponse(
   let res: Response
   try {
     const init: RequestInit = {
-      headers: { 'User-Agent': UA, Accept: '*/*' },
+      headers: buildSafeFetchHeaders('*/*', opts),
       signal: opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout,
       redirect: 'follow',
     }
@@ -96,7 +145,12 @@ export async function safeFetchResponse(
  *  Returns null on any failure (private host, non-html, timeout, non-2xx). */
 export async function safeFetchText(
   rawUrl: string,
-  opts: { maxBytes?: number; timeoutMs?: number } = {}
+  opts: {
+    maxBytes?: number
+    timeoutMs?: number
+    userAgent?: string
+    headers?: Record<string, string>
+  } = {}
 ): Promise<FetchedPage | null> {
   const { maxBytes = 2_000_000, timeoutMs = 8000 } = opts
   const guarded = guardedFetch()
@@ -108,7 +162,7 @@ export async function safeFetchText(
   let res: Response
   try {
     const init: RequestInit = {
-      headers: { 'User-Agent': UA, Accept: 'text/html,application/xhtml+xml' },
+      headers: buildSafeFetchHeaders('text/html,application/xhtml+xml', opts),
       signal: AbortSignal.timeout(timeoutMs),
       redirect: 'follow',
     }

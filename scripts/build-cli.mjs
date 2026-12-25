@@ -89,6 +89,7 @@ execFileSync(
     '--platform=node',
     '--target=node22',
     '--format=esm',
+    '--external:better-sqlite3',
     `--banner:js=#!/usr/bin/env node\n${banner}`,
     `--define:__STREAM_CLI_VERSION__=${JSON.stringify(JSON.parse(readFileSync(join(cliDir, 'package.json'), 'utf8')).version)}`,
   ],

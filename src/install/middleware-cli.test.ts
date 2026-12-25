@@ -4,12 +4,14 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { HELP } from './cli.ts'
 import {
+  runCycleCommand,
   runDoctorCommand,
   runImportCommand,
   runQueryCommand,
   runReadCommand,
   runSkillsInstallCommand,
 } from './middleware-cli.ts'
+import { ItemStore } from '../item-store.ts'
 
 function captureIo() {
   const stdout: string[] = []
@@ -413,6 +415,107 @@ describe('stream skills install', () => {
     expect(body.via).toBe('local')
     expect(body.hosts[0].host).toBe('claude-code')
     expect(body.hosts[0].landings.length).toBeGreaterThan(0)
+  })
+})
+
+describe('stream cycle', () => {
+  let dir: string
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'stream-cli-cycle-')) })
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
+
+  it('runs harvest -> L2-L5 cycle with --monitors-file, --llm-api-key-file, and --json', async () => {
+    const items = new ItemStore(join(dir, 'cache.db'))
+    items.addMany(
+      [
+        {
+          id: 'cli-item-1',
+          stream_id: 'sec-10k-feed',
+          source_type: 'rsshub-bridge',
+          source_route: '/feed',
+          fetched_at: '2026-06-01T08:00:00.000Z',
+          timestamp: '2026-06-01T07:45:00.000Z',
+          title: 'Example Inc Files Annual 10-K Report',
+          url: 'https://www.sec.gov/Archives/edgar/data/0000320193/filing-10k.htm',
+          body_text: 'Annual Form 10-K filed with SEC.',
+          raw: {},
+        },
+      ],
+      'post',
+    )
+    items.close()
+
+    const monitorsFile = join(dir, 'monitors.json')
+    writeFileSync(
+      monitorsFile,
+      JSON.stringify({
+        catalogMonitors: [
+          {
+            id: 'pricing',
+            url: 'https://api.example.com/pricing.json',
+            schemaId: 'pricing_catalog',
+            idField: 'id',
+          },
+        ],
+      }),
+      'utf8',
+    )
+
+    const apiKeyFile = join(dir, 'llm.key')
+    writeFileSync(apiKeyFile, 'example-test-key\n', 'utf8')
+
+    const cap = captureIo()
+    const code = await runCycleCommand(
+      {
+        kind: 'cycle',
+        monitorsFile,
+        sinceHours: 24,
+        llmApiKeyFile: apiKeyFile,
+        dispatchWebhooks: false,
+        dryRun: false,
+        json: true,
+      },
+      {
+        dataDir: dir,
+        io: cap.io,
+        env: {},
+        now: () => '2026-06-01T09:00:00.000Z',
+        fetchResponse: async () =>
+          new Response(JSON.stringify([{ id: 'sku-1', price: 100 }]), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }),
+      },
+    )
+
+    expect(code).toBe(0)
+    const report = JSON.parse(cap.stdout.join('\n'))
+    expect(report.scannedItems).toBe(1)
+    expect(report.clustersFormed).toBe(1)
+    expect(report.foldedItems).toBe(0)
+    expect(report.clusterMethod).toBe('deterministic')
+    expect(report.provenanceResolved).toBe(1)
+    expect(report.recordsWritten).toBe(1)
+    expect(report.beliefsWritten).toBe(1)
+    expect(report.l5SourcesUpdated).toBe(2)
+    expect(report.catalogMonitors).toHaveLength(1)
+    expect(report.catalogMonitors[0].status).toBe('baseline_initialized')
+  })
+
+  it('returns exit code 2 when --monitors-file does not exist', async () => {
+    const cap = captureIo()
+    const code = await runCycleCommand(
+      {
+        kind: 'cycle',
+        monitorsFile: join(dir, 'missing-monitors.json'),
+        sinceHours: 24,
+        dispatchWebhooks: false,
+        dryRun: true,
+        json: true,
+      },
+      { dataDir: dir, io: cap.io, env: {} },
+    )
+    expect(code).toBe(2)
+    expect(cap.stderr.join('\n')).toContain('monitors file not found')
   })
 })
 

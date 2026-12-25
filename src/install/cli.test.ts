@@ -517,4 +517,48 @@ describe('统一中台子命令解析（init / serve / mcp --profile / import / 
     })
     expect(parseCliArgs(['skills']).error).toMatch(/stream skills install/)
   })
+
+  it('cycle [--data-dir] [--monitors-file] [--since-hours] [--llm-*] [--dispatch-webhooks] [--dry-run] [--json]', () => {
+    const parsed = parseCliArgs([
+      'cycle',
+      '--data-dir',
+      './var/data',
+      '--monitors-file',
+      './monitors.json',
+      '--since-hours',
+      '12',
+      '--llm-base-url',
+      'https://llm.example.com/v1',
+      '--llm-model',
+      'gpt-4o-mini',
+      '--llm-api-key-file',
+      './llm.key',
+      '--dispatch-webhooks',
+      '--dry-run',
+      '--json',
+    ])
+    expect(parsed.error).toBeUndefined()
+    expect(parsed.unknown).toEqual([])
+    expect(parsed.dataDir).toBe(resolve('./var/data'))
+    expect(parsed.command).toEqual({
+      kind: 'cycle',
+      monitorsFile: resolve('./monitors.json'),
+      sinceHours: 12,
+      llmBaseUrl: 'https://llm.example.com/v1',
+      llmModel: 'gpt-4o-mini',
+      llmApiKeyFile: resolve('./llm.key'),
+      dispatchWebhooks: true,
+      dryRun: true,
+      json: true,
+    })
+    expect(parseCliArgs(['cycle']).command).toEqual({
+      kind: 'cycle',
+      sinceHours: 24,
+      dispatchWebhooks: false,
+      dryRun: false,
+      json: false,
+    })
+    expect(parseCliArgs(['cycle', '--since-hours', '-5']).error).toMatch(/--since-hours/)
+    expect(HELP).toContain('stream cycle')
+  })
 })
