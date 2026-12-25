@@ -170,6 +170,16 @@ export interface SchedulerOpts {
     newProbe: (sourceId: string) => HarvestProbe
     onTiming: (report: HarvestTimingReport) => void
   }
+  /** Best-effort hook invoked after a source completes a tick (e.g. to register active
+   *  subscribed streams into L5 source_health). Errors are swallowed so telemetry never
+   *  blocks or fails a harvest. */
+  onSourceTick?: (info: {
+    streamId: string
+    sourceId: string
+    cadenceSeconds: number
+    fetched: number
+    written: number
+  }) => void
 }
 
 /** Structural slice of RunProbe (src/replay/recipe-probe.ts) — injected, not imported, so the
@@ -758,6 +768,18 @@ export class Scheduler {
     return { ...base, params: { ...base.params, ...overrideParams } }
   }
 
+  /** True when none of the stream's resolved member manifests require cookies/session auth,
+   *  so `beforeTick` (Chrome cookie pull) can be skipped without delaying pure-HTTP feeds. */
+  private streamNeedsAuthPrep(streamId: string): boolean {
+    const stream = this.streams.get(streamId)
+    if (!stream || stream.sources.length === 0) return true
+    for (const src of stream.sources) {
+      const manifest = this.opts.registry.get(this.getSourceId(src))
+      if (!manifest || manifest.auth.type !== 'none') return true
+    }
+    return false
+  }
+
   /** `scheduled: true` marks a cadence-timer tick — only those advance/honor the failure
    *  backoff, so a user's manual refresh always attempts every source immediately.
    *  `params` (manual backfill overrides such as `target_count`/`start_cursor`) forces `fresh: true`
@@ -765,8 +787,11 @@ export class Scheduler {
   async tick(streamId: string, tickOpts: { scheduled?: boolean; params?: Record<string, unknown> } = {}): Promise<TickResult> {
     // 动手之前给登录态一个补新鲜的机会（今天接的是 cookie-puller：快照太旧就去浏览器取一次）。
     // 位置刻意选在这里而不是取 cookie 的地方：这是**每轮采集一次**，而 `cookieString()` 是
-    // 每个请求一次。绝不因此挡住采集——它自己吞掉失败，浏览器不在是常态不是故障。
-    if (this.opts.beforeTick) await this.opts.beforeTick().catch(() => {})
+    // 每个请求一次。纯无鉴权流（如 feed-url 等 auth.type==='none'）不需要浏览器登录态，跳过
+    // 以免被远端扩展中继的 cookie 拉取拖慢。绝不因此挡住采集——它自己吞掉失败。
+    if (this.opts.beforeTick && this.streamNeedsAuthPrep(streamId)) {
+      await this.opts.beforeTick().catch(() => {})
+    }
     const run = () => this.tickInner(streamId, tickOpts)
     return this.opts.track ? this.opts.track(`harvest:${streamId}`, run) : run()
   }
@@ -883,6 +908,13 @@ export class Scheduler {
       )
       fetched += res.fetched
       written += res.written
+      this.notifySourceTick({
+        streamId: stream.id,
+        sourceId: this.getSourceId(o.src),
+        cadenceSeconds: stream.cadence_seconds,
+        fetched: res.fetched,
+        written: res.written,
+      })
       this.opts.harvestTiming?.onTiming({
         streamId: stream.id,
         sourceId: this.getSourceId(o.src),
@@ -979,6 +1011,13 @@ export class Scheduler {
           stream.id, stream, src, manifest, route, items, vaultDir, probe, authoritative, hasManualParams,
         )
         this.reportFeedTitle(stream.id, title, items)
+        this.notifySourceTick({
+          streamId: stream.id,
+          sourceId: this.getSourceId(src),
+          cadenceSeconds: stream.cadence_seconds,
+          fetched: res.fetched,
+          written: res.written,
+        })
         this.opts.harvestTiming?.onTiming({
           streamId: stream.id,
           sourceId: this.getSourceId(src),
@@ -1068,12 +1107,26 @@ export class Scheduler {
     return { ...it, type: manifest.type }
   }
 
+  private notifySourceTick(info: {
+    streamId: string
+    sourceId: string
+    cadenceSeconds: number
+    fetched: number
+    written: number
+  }): void {
+    try {
+      this.opts.onSourceTick?.(info)
+    } catch {
+      /* best-effort telemetry: never fail a harvest tick */
+    }
+  }
+
   /** Fetch a named stream's merged items without persisting (for MCP read). */
-  async readStream(streamId: string): Promise<unknown[]> {
+  async readStream(streamId: string, opts: { signal?: AbortSignal } = {}): Promise<unknown[]> {
     const stream = this.streams.get(streamId)
     if (!stream) throw new Error(`Unknown stream: ${streamId}`)
     const merged: unknown[] = []
-    for (const src of stream.sources) merged.push(...(await this.fetchSource(src)).items)
+    for (const src of stream.sources) merged.push(...(await this.fetchSource(src, { signal: opts.signal })).items)
     return merged
   }
 
@@ -1117,13 +1170,21 @@ export class Scheduler {
 
   /** Live preview of ONE source (with ad-hoc params, e.g. an unsaved config form) — the
    *  single-source twin of readStreamNormalized; wraps readNormalized's throw as an error. */
-  async readSourceNormalized(sourceId: string, params: Record<string, unknown> = {}): Promise<PreviewResult> {
+  async readSourceNormalized(
+    sourceId: string,
+    params: Record<string, unknown> = {},
+    opts: { signal?: AbortSignal } = {},
+  ): Promise<PreviewResult> {
     const parsed = parseSourceId(sourceId)
     const items: StoredItem[] = []
     const errors: PreviewError[] = []
     await this.normalizeInto(
       sourceId,
-      () => this.fetchSource({ plugin_id: parsed.plugin_id, source_template_id: parsed.source_template_id, params }, { fresh: true }),
+      () =>
+        this.fetchSource(
+          { plugin_id: parsed.plugin_id, source_template_id: parsed.source_template_id, params },
+          { fresh: true, signal: opts.signal },
+        ),
       items,
       errors,
     )

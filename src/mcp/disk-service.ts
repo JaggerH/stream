@@ -223,6 +223,8 @@ function guardKnowledge(
   // L5 intelligence: reads (source health, metabolism report, sandbox candidates) stay live;
   // feedback writes and sandbox mutations reject in disk mode.
   const reputation = Object.assign(Object.create(knowledge.intelligence.reputation) as object, {
+    ensureSource: deny('stream_source_health'),
+    touchSource: deny('stream_source_health'),
     recordFeedback: deny('stream_feedback'),
   })
   const sandbox = Object.assign(Object.create(knowledge.intelligence.sandbox) as object, {

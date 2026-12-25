@@ -512,8 +512,8 @@ export function toolCatalog(service: StreamServiceLike, extras: McpExtras): Tool
         'To get the TEXT of a returned item (a video is transcribed), call `extract` with its `id` — the items are not stored, but stay addressable there for ~30 minutes after this read. ' +
         'This is also how you read ONE work the user pasted a link to: find the platform\'s single-item source (stream_sources, the one that takes a link / work id), stream_read it, then `extract` the item it returns.',
       schema: { id: z.string(), params: z.record(z.string(), z.unknown()).optional() },
-      run: async ({ id, params }) => {
-        const items = await service.read(id as string, (params as Record<string, unknown>) ?? {})
+      run: async ({ id, params }, ctx) => {
+        const items = await service.read(id as string, (params as Record<string, unknown>) ?? {}, { signal: ctx?.signal })
         extras.rememberItems?.(items)
         return items
       },

@@ -20,8 +20,9 @@ export function makeStreamItem(streamId: string, routePath: string, rssItem: any
   const id = createHash('sha256').update(seed).digest('hex').slice(0, 16)
 
   const title = rssItem.title ?? '(untitled)'
-  const body_text = rssItem.content?.text ?? stripHtml(rssItem.description)
-  const url = rssItem.link
+  const rawPlainText = typeof rssItem.text === 'string' ? rssItem.text.trim() || undefined : undefined
+  const body_text = rssItem.content?.text ?? stripHtml(rssItem.description) ?? rawPlainText
+  const url = rssItem.link ?? rssItem.url
   const attachments = collectAttachments(rssItem)
 
   const item: StreamItem = {

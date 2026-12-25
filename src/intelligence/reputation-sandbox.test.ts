@@ -472,6 +472,27 @@ describe('IntelligenceMiddlewareStore facade', () => {
     expect(candidate.stage).toBe('candidate')
   })
 
+  it('ensureSource registers active sources idempotently without clobbering accumulated feedback', () => {
+    const db = new Database(':memory:')
+    const store = new IntelligenceMiddlewareStore(db)
+    const first = store.reputation.ensureSource('feed-url-abc', { basePollMinutes: 30, observedAt: T0 })
+    expect(first.sourceId).toBe('feed-url-abc')
+    expect(first.alpha).toBe(2)
+    expect(first.beta).toBe(2)
+    expect(first.totalFeedback).toBe(0)
+    expect(first.basePollMinutes).toBe(30)
+    expect(first.status).toBe('active')
+
+    // Accumulate real feedback, then call ensureSource again — must NOT reset α/β/status
+    store.reputation.recordFeedback({ sourceId: 'feed-url-abc', action: 'cite', recordedAt: T0 })
+    const after = store.reputation.ensureSource('feed-url-abc', { basePollMinutes: 120, observedAt: T0 })
+    expect(after.alpha).toBe(4)
+    expect(after.beta).toBe(2)
+    expect(after.totalFeedback).toBe(1)
+    expect(after.basePollMinutes).toBe(30)
+    db.close()
+  })
+
   it('re-exports the pure engines for direct import', () => {
     expect(
       attributePrimarySource([{ canonicalUrl: 'https://pytorch.org/blog/x', publishedAt: T0 }]).reason,

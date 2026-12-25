@@ -1115,3 +1115,62 @@ describe('CacheLayer', () => {
     expect(buildCacheKey('ad', 'src', { a: 1 })).toBe('ad:src:{"a":1}')
   })
 })
+
+describe('Scheduler — auth-free beforeTick skip and onSourceTick telemetry', () => {
+  it('skips beforeTick for auth:none streams, still calls it for auth:cookie streams, and notifies onSourceTick safely', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'sched-telemetry-'))
+    const dedup = new DedupStore(join(dir, 'dedup.db'))
+    try {
+      const mNone: SourceManifest = { ...mk('feed-none'), auth: { type: 'none' } }
+      const mCookie: SourceManifest = {
+        ...mk('feed-cookie'),
+        auth: { type: 'token', name: 'EXAMPLE_TOKEN' },
+      }
+      const beforeTickCalls: number[] = []
+      const ticks: Array<{ streamId: string; sourceId: string; cadenceSeconds: number }> = []
+      const sNone: Stream = {
+        id: 'stream-none',
+        description: 'None auth stream',
+        sources: [{ source_id: 'feed-none', params: {} }],
+        cadence_seconds: 1800,
+        vault_subdir: 'none',
+      }
+      const sCookie: Stream = {
+        id: 'stream-cookie',
+        description: 'Cookie auth stream',
+        sources: [{ source_id: 'feed-cookie', params: {} }],
+        cadence_seconds: 900,
+        vault_subdir: 'cookie',
+      }
+      const scheduler = new Scheduler({
+        registry: new Registry([mNone, mCookie]),
+        streams: [sNone, sCookie],
+        adapters: new Map([
+          ['fake', { id: 'fake', init: async () => {}, fetch: async () => [{ guid: 'g1', title: 'item' }] }],
+        ]),
+        resolveCreds: async () => ({}),
+        beforeTick: async () => { beforeTickCalls.push(1) },
+        onSourceTick: (info) => {
+          ticks.push({ streamId: info.streamId, sourceId: info.sourceId, cadenceSeconds: info.cadenceSeconds })
+          // Throwing inside telemetry must never fail the harvest tick
+          if (info.streamId === 'stream-cookie') throw new Error('telemetry boom')
+        },
+        vaultRoot: join(dir, 'vault'),
+        vaultEnabled: false,
+        dedup,
+      })
+
+      await scheduler.tick('stream-none')
+      expect(beforeTickCalls).toHaveLength(0)
+      await scheduler.tick('stream-cookie')
+      expect(beforeTickCalls).toHaveLength(1)
+      expect(ticks).toEqual([
+        { streamId: 'stream-none', sourceId: 'feed-none', cadenceSeconds: 1800 },
+        { streamId: 'stream-cookie', sourceId: 'feed-cookie', cadenceSeconds: 900 },
+      ])
+    } finally {
+      dedup.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+})

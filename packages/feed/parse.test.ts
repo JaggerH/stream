@@ -209,3 +209,47 @@ describe('parseFeed — degenerate inputs', () => {
     expect(f.items).toHaveLength(0)
   })
 })
+
+describe('parseFeed — CDATA masking, dc:creator, limit and large-feed speed', () => {
+  it('reads <dc:creator> as author and ignores HTML tags inside CDATA payloads', () => {
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:content="http://purl.org/rss/1.0/modules/content/">
+<channel>
+  <title><![CDATA[Security Blog]]></title>
+  <item>
+    <title><![CDATA[Real Post Title]]></title>
+    <link>https://example.com/real-post</link>
+    <guid>real-guid</guid>
+    <dc:creator><![CDATA[Security Team]]></dc:creator>
+    <content:encoded><![CDATA[<p>Mentions <title>Fake Inside CDATA</title> and <author>Wrong Author</author> and <image href="https://wrong.example/img.png"/></p>]]></content:encoded>
+  </item>
+</channel>
+</rss>`
+    const f = parseFeed(xml)
+    expect(f.title).toBe('Security Blog')
+    expect(f.items).toHaveLength(1)
+    expect(f.items[0]!.title).toBe('Real Post Title')
+    expect(f.items[0]!.author).toBe('Security Team')
+    expect(f.items[0]!.itunesImage).toBeUndefined()
+    expect(f.items[0]!.description).toContain('Fake Inside CDATA')
+  })
+
+  it('respects opts.limit and stops early on large feeds', () => {
+    const bigBody = '<p>' + 'A'.repeat(20_000) + '</p>'
+    const entries = Array.from({ length: 50 }, (_, i) =>
+      `<item><guid>g-${i}</guid><title>Item ${i}</title><content:encoded><![CDATA[${bigBody}]]></content:encoded></item>`,
+    ).join('\n')
+    const xml = `<rss><channel><title>Big Feed</title>${entries}</channel></rss>`
+
+    const t0 = performance.now()
+    const limited = parseFeed(xml, { limit: 5 })
+    const all = parseFeed(xml)
+    const elapsedMs = performance.now() - t0
+
+    expect(limited.items).toHaveLength(5)
+    expect(limited.items[4]!.guid).toBe('g-4')
+    expect(all.items).toHaveLength(50)
+    // 1MB+ feed with 50 full-text CDATA items must parse in well under a second (typically <20ms)
+    expect(elapsedMs).toBeLessThan(1000)
+  })
+})
