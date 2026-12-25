@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import type { StreamServiceLike } from './tools.ts'
+import { DEFAULT_MCP_STREAM_READ_TIMEOUT_MS, withHardDeadline } from '../scheduler.ts'
 import type { VideoSearchResult } from '../video/types.ts'
 import type { LaneAction, ActionSpec, ActionKind, ActionIntent, ActResult } from '../replay/interactive-gate.ts'
 import { fetchUrl, type FetchUrlDeps, type FetchUrlResult } from '../http/fetch-url.ts'
@@ -519,11 +520,20 @@ export function toolCatalog(service: StreamServiceLike, extras: McpExtras): Tool
         limit: z.number().int().positive().optional(),
       },
       run: async ({ id, params, fresh, limit }, ctx) => {
-        const items = await service.read(id as string, (params as Record<string, unknown>) ?? {}, {
-          signal: ctx?.signal,
-          fresh: fresh as boolean | undefined,
-          limit: limit as number | undefined,
-        })
+        const streamId = id as string
+        const boundaryTimeoutMs = ctx?.timeoutMs ?? DEFAULT_MCP_STREAM_READ_TIMEOUT_MS
+        const items = await withHardDeadline(
+          boundaryTimeoutMs,
+          `[stream_read] ${streamId}`,
+          ctx?.signal,
+          (deadlineSignal) =>
+            service.read(streamId, (params as Record<string, unknown>) ?? {}, {
+              signal: deadlineSignal,
+              fresh: fresh as boolean | undefined,
+              limit: limit as number | undefined,
+              ...(ctx?.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
+            }),
+        )
         extras.rememberItems?.(items)
         return items
       },

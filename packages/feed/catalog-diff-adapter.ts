@@ -541,33 +541,50 @@ const defaultFetchJsonText = async (
 ): Promise<string> => {
   const timeoutMs = opts.timeoutMs ?? DEFAULT_CATALOG_TIMEOUT_MS
   const maxBytes = opts.maxBytes ?? DEFAULT_CATALOG_MAX_BYTES
-  const timeout = AbortSignal.timeout(timeoutMs)
-  const combined = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout
-  const res = await safeFetchResponse(url, {
-    maxBytes,
-    timeoutMs,
-    signal: combined,
-    ...(opts.userAgent ? { userAgent: opts.userAgent } : {}),
-    headers: { Accept: CATALOG_ACCEPT_HEADER },
-  })
-  if (!res) {
-    if (timeout.aborted) {
-      throw new Error(`[catalog-diff] ${url}: fetch failed (timeout after ${timeoutMs}ms)`)
-    }
-    if (opts.signal?.aborted) {
-      throw new Error(`[catalog-diff] ${url}: fetch failed (aborted)`)
-    }
-    throw new Error(`[catalog-diff] ${url}: fetch failed (not public http(s), timeout, or non-2xx)`)
+  const controller = new AbortController()
+  let timedOut = false
+  const onCallerAbort = () => {
+    controller.abort(opts.signal?.reason ?? new Error('aborted'))
   }
+  if (opts.signal?.aborted) {
+    throw new Error(`[catalog-diff] ${url}: fetch failed (aborted)`)
+  }
+  opts.signal?.addEventListener('abort', onCallerAbort, { once: true })
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort(new Error(`timeout after ${timeoutMs}ms`))
+  }, timeoutMs)
+  timer.unref?.()
   try {
-    return await readBoundedText(res, maxBytes, combined)
-  } catch (e) {
-    if (timeout.aborted) {
-      throw new Error(`[catalog-diff] ${url}: fetch failed (body read timeout after ${timeoutMs}ms)`)
+    const res = await safeFetchResponse(url, {
+      maxBytes,
+      timeoutMs,
+      signal: controller.signal,
+      ...(opts.userAgent ? { userAgent: opts.userAgent } : {}),
+      headers: { Accept: CATALOG_ACCEPT_HEADER },
+    })
+    if (!res) {
+      if (timedOut) {
+        throw new Error(`[catalog-diff] ${url}: fetch failed (timeout after ${timeoutMs}ms)`)
+      }
+      if (opts.signal?.aborted) {
+        throw new Error(`[catalog-diff] ${url}: fetch failed (aborted)`)
+      }
+      throw new Error(`[catalog-diff] ${url}: fetch failed (not public http(s), timeout, or non-2xx)`)
     }
-    if (opts.signal?.aborted) {
-      throw new Error(`[catalog-diff] ${url}: fetch failed (aborted)`)
+    try {
+      return await readBoundedText(res, maxBytes, controller.signal)
+    } catch (e) {
+      if (timedOut) {
+        throw new Error(`[catalog-diff] ${url}: fetch failed (body read timeout after ${timeoutMs}ms)`)
+      }
+      if (opts.signal?.aborted) {
+        throw new Error(`[catalog-diff] ${url}: fetch failed (aborted)`)
+      }
+      throw new Error(`[catalog-diff] ${url}: fetch failed (${e instanceof Error ? e.message : String(e)})`)
     }
-    throw new Error(`[catalog-diff] ${url}: fetch failed (${e instanceof Error ? e.message : String(e)})`)
+  } finally {
+    clearTimeout(timer)
+    opts.signal?.removeEventListener('abort', onCallerAbort)
   }
 }

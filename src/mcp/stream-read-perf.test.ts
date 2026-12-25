@@ -1,15 +1,15 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createStreamTools } from './tool-registry.ts'
-import { StreamService } from './tools.ts'
+import { StreamService, type StreamServiceLike } from './tools.ts'
 import { Registry } from '../registry/registry.ts'
 import { Scheduler, CacheLayer } from '../scheduler.ts'
 import { DedupStore } from '../dedup-store.ts'
 import { ItemStore } from '../item-store.ts'
 import { UserStore } from '../store/user-store.ts'
-import { FeedAdapter } from '../../packages/feed/adapter.ts'
+import { FeedAdapter, readBoundedText } from '../../packages/feed/adapter.ts'
 import { BrowserAdapter } from '../../packages/browser/adapter.ts'
 import type { Adapter } from '../adapters/types.ts'
 import type { SourceManifest } from '../manifest/types.ts'
@@ -278,5 +278,294 @@ describe('MCP stream_read latency, cache reuse, timeout bounds & concurrency iso
     await new Promise((r) => setTimeout(r, 10))
     const cached = await cache.fetchOrWait('slow-key', 60_000, async () => [{ fresh: true }])
     expect(cached).toEqual([{ ok: true }])
+  })
+
+  it('serves persisted SQLite ItemStore items in <500ms after restart even when in-memory last_tick === null and adapter would hang forever', async () => {
+    const cacheDb = join(dir, 'restart-cache.db')
+    const streamDb = join(dir, 'restart-stream.db')
+    const rssXml = buildRssXml(20)
+    const manifests = [mkManifest({ id: '@streamapp/feed/feed-url', pluginId: 'feed', adapter: 'feed' })]
+    const rssStream: Stream = {
+      id: 'feed-url-restart-coldmem',
+      description: 'Restart Cold Memory RSS',
+      sources: [{ source_id: '@streamapp/feed/feed-url', params: { url: 'https://security.example.com/restart.xml' } }],
+      cadence_seconds: 1800,
+      vault_subdir: 'feed-url',
+      harvest: { backfillLimit: 1000, incrementalLimit: 50 },
+    }
+
+    // Boot 1: harvest 20 items into SQLite ItemStore + DedupStore + harvest_state
+    const dedup1 = new DedupStore(cacheDb)
+    const items1 = new ItemStore(cacheDb)
+    const store1 = new UserStore(streamDb, undefined, undefined, false)
+    try {
+      const sched1 = new Scheduler({
+        registry: new Registry(manifests),
+        streams: [rssStream],
+        adapters: new Map<string, Adapter>([['feed', new FeedAdapter(async () => rssXml)]]),
+        resolveCreds: async () => ({}),
+        vaultRoot: join(dir, 'vault'),
+        vaultEnabled: false,
+        dedup: dedup1,
+        itemStore: items1,
+        saveLastHarvest: (id, atMs) => store1.setLastHarvestAt(id, new Date(atMs).toISOString()),
+      })
+      const tickRes = await sched1.tick(rssStream.id)
+      expect(tickRes.written).toBe(20)
+    } finally {
+      dedup1.close()
+      items1.close()
+      store1.close()
+    }
+
+    // Boot 2a: cold in-memory Scheduler WITHOUT loadLastHarvest (last_tick === null) and a never-resolving adapter
+    const dedup2 = new DedupStore(cacheDb)
+    const items2 = new ItemStore(cacheDb)
+    const store2 = new UserStore(streamDb, undefined, undefined, false)
+    try {
+      let networkCalls = 0
+      const neverFeed = new FeedAdapter(async () => {
+        networkCalls++
+        return new Promise<string>(() => {})
+      })
+      const coldMemSched = new Scheduler({
+        registry: new Registry(manifests),
+        streams: [{ ...rssStream, harvest: { backfillLimit: 1000, incrementalLimit: 0 } }],
+        adapters: new Map<string, Adapter>([['feed', neverFeed]]),
+        resolveCreds: async () => ({}),
+        vaultRoot: join(dir, 'vault'),
+        vaultEnabled: false,
+        dedup: dedup2,
+        itemStore: items2,
+      })
+      const coldMemService = new StreamService({
+        registry: new Registry(manifests),
+        scheduler: coldMemSched,
+        channels: store2,
+      })
+      const coldMemTools = createStreamTools(coldMemService, { isCommunitySource: () => false })
+
+      const status = (await coldMemTools.call('stream_status', {})).value as Array<{
+        id: string
+        last_tick: string | null
+        item_count: number
+      }>
+      expect(status).toEqual([{ id: rssStream.id, last_tick: null, item_count: 20 }])
+
+      const t0 = performance.now()
+      const res = await coldMemTools.call('stream_read', { id: rssStream.id })
+      const elapsedMs = performance.now() - t0
+
+      expect(res.isError).toBeUndefined()
+      expect(Array.isArray(res.value)).toBe(true)
+      expect(res.value as unknown[]).toHaveLength(20)
+      expect(networkCalls).toBe(0)
+      expect(elapsedMs).toBeLessThan(500)
+
+      // Boot 2b: production-wired Scheduler WITH loadLastHarvest restores persisted last_tick from harvest_state
+      const restoredSched = new Scheduler({
+        registry: new Registry(manifests),
+        streams: [rssStream],
+        adapters: new Map<string, Adapter>([['feed', neverFeed]]),
+        resolveCreds: async () => ({}),
+        vaultRoot: join(dir, 'vault'),
+        vaultEnabled: false,
+        dedup: dedup2,
+        itemStore: items2,
+        loadLastHarvest: (id) => {
+          const iso = store2.getLastHarvestAt(id)
+          return iso ? Date.parse(iso) : undefined
+        },
+      })
+      const restoredService = new StreamService({
+        registry: new Registry(manifests),
+        scheduler: restoredSched,
+        channels: store2,
+      })
+      const restoredStatus = restoredService.status()
+      expect(restoredStatus[0].id).toBe(rssStream.id)
+      expect(restoredStatus[0].last_tick).toBe(store2.getLastHarvestAt(rssStream.id))
+      expect(restoredStatus[0].item_count).toBe(20)
+
+      const t1 = performance.now()
+      const restoredItems = await restoredService.read(rssStream.id)
+      expect(restoredItems).toHaveLength(20)
+      expect(networkCalls).toBe(0)
+      expect(performance.now() - t1).toBeLessThan(500)
+    } finally {
+      dedup2.close()
+      items2.close()
+      store2.close()
+    }
+  })
+
+  it('aborts never-resolving cold stream_read, fresh:true, pre-fetch hooks, CacheLayer lock & MCP boundary within hard deadline with zero leaked timers', async () => {
+    const activeTimers = new Set<ReturnType<typeof setTimeout>>()
+    const origSetTimeout = globalThis.setTimeout
+    const origClearTimeout = globalThis.clearTimeout
+    const setSpy = vi.spyOn(globalThis, 'setTimeout').mockImplementation(((...args: Parameters<typeof setTimeout>) => {
+      const handle = origSetTimeout(...args)
+      activeTimers.add(handle)
+      return handle
+    }) as typeof setTimeout)
+    const clearSpy = vi.spyOn(globalThis, 'clearTimeout').mockImplementation(((handle?: ReturnType<typeof setTimeout>) => {
+      if (handle !== undefined) activeTimers.delete(handle)
+      return origClearTimeout(handle)
+    }) as typeof clearTimeout)
+
+    try {
+      const manifests = [
+        mkManifest({ id: '@streamapp/feed/feed-url', pluginId: 'feed', adapter: 'never-fetch' }),
+        mkManifest({ id: 'slow-init-src', pluginId: 'custom', adapter: 'never-init', auth: { type: 'token', name: 'k' } }),
+      ]
+      const registry = new Registry(manifests)
+      let failInit = false
+      const neverFetchAdapter: Adapter = {
+        id: 'never-fetch',
+        init: async () => {},
+        fetch: async () => new Promise(() => {}),
+      }
+      const neverInitAdapter: Adapter = {
+        id: 'never-init',
+        init: async () => {
+          if (failInit) return new Promise(() => {})
+        },
+        fetch: async () => [{ guid: '1', title: 'ok' }],
+      }
+
+      const warmStream: Stream = {
+        id: 'warm-rss-hang',
+        description: 'Warm RSS whose fresh fetch never resolves',
+        sources: [{ source_id: '@streamapp/feed/feed-url', params: { url: 'https://hang.example.com/warm.xml' } }],
+        cadence_seconds: 1800,
+        vault_subdir: 'feed-url',
+      }
+      const coldStream: Stream = {
+        id: 'cold-rss-hang',
+        description: 'Cold RSS whose fetch never resolves',
+        sources: [{ source_id: '@streamapp/feed/feed-url', params: { url: 'https://hang.example.com/cold.xml' } }],
+        cadence_seconds: 1800,
+        vault_subdir: 'feed-url',
+      }
+      const initHangStream: Stream = {
+        id: 'init-hang-stream',
+        description: 'Stream whose resolveCreds/adapter.init never resolves',
+        sources: [{ source_id: 'slow-init-src', params: {} }],
+        cadence_seconds: 1800,
+        vault_subdir: 'init-hang',
+      }
+
+      // Seed warmStream into ItemStore so warm read succeeds while fresh:true hits never-resolving adapter
+      itemStore.add(
+        {
+          id: 'warm-1',
+          stream_id: warmStream.id,
+          source_type: 'rsshub-bridge',
+          source_route: 'feed-url',
+          fetched_at: new Date().toISOString(),
+          timestamp: new Date().toISOString(),
+          title: 'Seeded Warm Item',
+          url: 'https://hang.example.com/1',
+          raw: { guid: 'warm-1' },
+        },
+        'post',
+      )
+
+      let hangCreds = false
+      const scheduler = new Scheduler({
+        registry,
+        streams: [warmStream, coldStream, initHangStream],
+        adapters: new Map<string, Adapter>([
+          ['never-fetch', neverFetchAdapter],
+          ['never-init', neverInitAdapter],
+        ]),
+        resolveCreds: async () => (hangCreds ? new Promise(() => {}) : {}),
+        vaultRoot: join(dir, 'vault'),
+        vaultEnabled: false,
+        dedup,
+        itemStore,
+        readStreamTimeoutMs: 180,
+      })
+      const service = new StreamService({ registry, scheduler, channels: userStore })
+      const tools = createStreamTools(service, { isCommunitySource: () => false })
+
+      // 1. MCP stream_read({ id, fresh: true }) with never-resolving adapter aborts cleanly at hard deadline
+      const t0 = performance.now()
+      const freshRes = await tools.call('stream_read', { id: warmStream.id, fresh: true })
+      expect(freshRes.isError).toBe(true)
+      expect(freshRes.content[0]).toMatchObject({ type: 'text' })
+      expect((freshRes.content[0] as { text: string }).text).toMatch(/timed out after 180ms/)
+      expect(performance.now() - t0).toBeLessThan(1_000)
+
+      // 2. MCP stream_read({ id }) on cold stream with never-resolving adapter aborts cleanly at hard deadline
+      const t1 = performance.now()
+      const coldRes = await tools.call('stream_read', { id: coldStream.id })
+      expect(coldRes.isError).toBe(true)
+      expect((coldRes.content[0] as { text: string }).text).toMatch(/timed out after 180ms/)
+      expect(performance.now() - t1).toBeLessThan(1_000)
+
+      // 3. Hanging resolveCreds (pre-fetch await before CacheLayer) aborts cleanly at hard deadline
+      hangCreds = true
+      const t2 = performance.now()
+      const credsRes = await tools.call('stream_read', { id: initHangStream.id })
+      expect(credsRes.isError).toBe(true)
+      expect((credsRes.content[0] as { text: string }).text).toMatch(/timed out after 180ms/)
+      expect(performance.now() - t2).toBeLessThan(1_000)
+      hangCreds = false
+
+      // 4. Hanging adapter.init (pre-fetch await before CacheLayer) aborts cleanly at hard deadline
+      failInit = true
+      const t3 = performance.now()
+      const initRes = await tools.call('stream_read', { id: initHangStream.id })
+      expect(initRes.isError).toBe(true)
+      expect((initRes.content[0] as { text: string }).text).toMatch(/timed out after 180ms/)
+      expect(performance.now() - t3).toBeLessThan(1_000)
+      failInit = false
+
+      // 5. MCP stream_read boundary Promise.race catches even a service.read that ignores AbortSignal
+      const hungService = Object.assign(Object.create(service) as object, {
+        read: () => new Promise<unknown[]>(() => {}),
+      }) as unknown as StreamServiceLike
+      const hungTools = createStreamTools(hungService, { isCommunitySource: () => false })
+      const t4 = performance.now()
+      const boundaryRes = await hungTools.call('stream_read', { id: 'any-stream' }, { timeoutMs: 150 })
+      expect(boundaryRes.isError).toBe(true)
+      expect((boundaryRes.content[0] as { text: string }).text).toMatch(/timed out after 150ms/)
+      expect(performance.now() - t4).toBeLessThan(1_000)
+
+      // 6. CacheLayer evicts stale lock when initiating caller aborts, so next healthy caller succeeds
+      const cache = new CacheLayer({ lockTimeoutMs: 60_000 })
+      const ac = new AbortController()
+      const hungLock = cache.fetchOrWait('evict-key', 60_000, () => new Promise(() => {}), { signal: ac.signal })
+      ac.abort(new Error('deadline hit'))
+      await expect(hungLock).rejects.toThrow(/deadline hit/)
+      const recovered = await cache.fetchOrWait('evict-key', 60_000, async () => [{ recovered: true }])
+      expect(recovered).toEqual([{ recovered: true }])
+
+      // 7. readBoundedText aborts immediately even when reader.read() never settles after cancel()
+      const stalledRes = {
+        body: {
+          getReader: () => ({
+            read: () => new Promise(() => {}),
+            cancel: async () => {},
+          }),
+        },
+      } as unknown as Response
+      const bodyAc = new AbortController()
+      const abortTrigger = origSetTimeout(() => bodyAc.abort(new Error('body stalled')), 30)
+      const t5 = performance.now()
+      try {
+        await expect(readBoundedText(stalledRes, 1024, bodyAc.signal)).rejects.toThrow(/body stalled/)
+      } finally {
+        origClearTimeout(abortTrigger)
+      }
+      expect(performance.now() - t5).toBeLessThan(500)
+
+      // Every production deadline/lock timer created during all 7 checks must have been cleared
+      expect(activeTimers.size).toBe(0)
+    } finally {
+      setSpy.mockRestore()
+      clearSpy.mockRestore()
+    }
   })
 })
