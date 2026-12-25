@@ -99,10 +99,11 @@ export function makeExtractConverter(deps: ExtractConverterDeps): Converter {
         // markdown 不是 plain：投影保留了 `![alt](url)` 图片标记（逐图 OCR 靠它定位回填），
         // firecrawl 降级档原生也产 markdown——两档同一种载体，消费方不用分辨是谁抓的。
         //
-        // 逐图 OCR：**先数图，有图才建阶段**。未发生的阶段不出现在 timing 里（不是 ms:0）——
-        // 「没跑」和「跑了 0ms」必须分得开，否则一篇没有配图的文章看起来像是 OCR 跑了但一无所获。
+        // 逐图 OCR：**先看能力、再数图，两者都成立才建阶段**。未配置 OCR（如既没装 MinerU 也没配
+        // 视觉模型）时直接跳过——否则每篇带图网页都会把所有图片下下来并撞进 `parse` 梯子，触发无意义
+        // 重试与健康账污染；未发生的阶段不出现在 timing 里（不是 ms:0）。
         // 抛错就退回未批注的正文：OCR 是增量信息，它塌了不能把正文一起带走。
-        const annotated = listMarkdownImages(text).length
+        const annotated = deps.ocr.available() && listMarkdownImages(text).length
           ? await ctx.stage('article:ocr', async () => {
               try {
                 return await deps.article.ocrImages(text, ctx.signal)

@@ -75,4 +75,32 @@ describe('makeParseOcrDep', () => {
     await expect(ocr(new Uint8Array([1]), 'image/png')).resolves.toBeNull()
     expect(called).toBe(false)
   })
+
+  it('parse 梯子不可用（available() === false）→ 短路返回 null，不调 executor.invoke', async () => {
+    let called = false
+    const ocr = makeParseOcrDep(
+      fakeInvoker(async () => { called = true; return null }),
+      undefined,
+      { available: () => false },
+    )
+    await expect(ocr(new Uint8Array([1]), 'image/png')).resolves.toBeNull()
+    expect(called).toBe(false)
+  })
+
+  it('excludeMembers 透传给 executor.invoke，跳过未安装的 ocr-mineru', async () => {
+    let seenOpts: { excludeMembers?: string[] } | undefined
+    const ocr = makeParseOcrDep(
+      fakeInvoker(async (_ref, _input, opts) => {
+        seenOpts = opts
+        return {
+          strategy: 'sequential', provider: 'parse', value: { markdown: 'ok' }, via: 'ocr-vlm',
+          misses: [], timings: [],
+        }
+      }),
+      undefined,
+      { available: () => true, excludeMembers: () => ['@streamapp/builtin/ocr-mineru'] },
+    )
+    await expect(ocr(new Uint8Array([1]), 'image/png')).resolves.toBe('ok')
+    expect(seenOpts).toEqual({ excludeMembers: ['@streamapp/builtin/ocr-mineru'] })
+  })
 })

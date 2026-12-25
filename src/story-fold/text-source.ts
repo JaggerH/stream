@@ -19,6 +19,9 @@ export interface FoldTextSourceDeps {
   requestExtract: (item: StoredItem) => void
   /** 拿这条 item 的存储态（extract 要 content/url/media 才能判分支）。 */
   itemOf: (itemId: string) => StoredItem | undefined
+  /** 可选前置门：判断当前宿主机能力下能否为该 item 跑 extract（如 OCR/STT 未配置时返回 false）。
+   *  返回 false 直接回 null，避免向 ConversionRunner 排入注定 `branch_unavailable` 的任务。 */
+  canExtract?: (item: StoredItem) => boolean
   /**
    * 太长的音视频先不转。**这是成本闸门，现在只管文本路**：媒体对媒体已改走声学指纹
    * （见 fp-source.ts / 2026-08-23-audio-fingerprint-fold spec），这道门只拦"长媒体 × 文章"
@@ -49,6 +52,7 @@ export function makeFoldTextSource(deps: FoldTextSourceDeps): TextSource {
 
       const item = deps.itemOf(itemId)
       if (!item) return null
+      if (deps.canExtract && !deps.canExtract(item)) return null
       // ③ 太长的先不碰（成本闸门，只管文本路——媒体对走指纹，见 fp-source.ts）。
       const seconds = mediaSeconds(item)
       if (seconds !== undefined && seconds > maxS) return null

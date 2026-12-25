@@ -54,4 +54,17 @@ describe('makeFoldTextSource', () => {
     expect(await src.textFor('a')).toBe(null)
     expect(requested).toEqual([])
   })
+
+  it('canExtract 返回 false（宿主机未配置对应能力分支）→ 直接返回 null，不入队 extract', async () => {
+    const store = new ConversionStore(':memory:')
+    const requested: string[] = []
+    const src = makeFoldTextSource({
+      conversions: store,
+      requestExtract: (item) => requested.push(item.id),
+      itemOf: () => ({ id: 'img-1', content: { archetype: 'gallery', media: [{ kind: 'image', url: 'https://x/1.png' }] } }) as unknown as StoredItem,
+      canExtract: () => false,
+    })
+    expect(await src.textFor('img-1')).toBe(null)
+    expect(requested).toEqual([])
+  })
 })

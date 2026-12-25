@@ -28,7 +28,8 @@ import { makeVideoResolver } from '../../video/resolve-video.ts'
 
 import { videoWorkLookupIdentity, videoTmdbLookupIdentity } from '../../video/item-identity.ts'
 import { ladderTrace, LadderError } from '../../providers/ladder-trace.ts'
-import { parseLadderLit } from '../../conversions/parse-availability.ts'
+import { parseLadderLit, mineruMemberNames } from '../../conversions/parse-availability.ts'
+import { planExtract, type Content } from '../../../shared/extract/plan.ts'
 import { imageUrls, resolveSourceBytes } from '../../docparse/media.ts'
 import { resolveMineruUrl } from '../../docparse/client.ts'
 import { safeFetchResponse } from '../../adapters/safe-fetch.ts'
@@ -437,6 +438,25 @@ export const conversionsPlugin = {
         makeSummaryConverter({ store: conversionStore, summarize: summarizeText, available: () => true })
       )
     }
+    // 图片/PDF → Markdown。**不再直连 MinerU**：走 `parse` 能力行的梯子，成员顺序即成本阶梯
+    // （用户加的视觉模型排前面吃白嫖额度，MinerU 兜底）。converter 只管"跑一次"，挑谁归梯子。
+    // mineruInstalled 问的是「管不管得着 MinerU」，与 identifyReady 同一个形状：MinerU 是可选包
+    // （`stream add @streamapp/mineru`），装在用户层——用户层的包**不进** `ctx.packages.plugins`
+    // （那份只扫内置层），它的容器描述符住 BackendDirectory、由 standby 管。所以不能问
+    // `plugins.some(id === 'mineru')`（内置层里永远没有它，恒 false → OCR 梯子永远不亮）。
+    // 顺序即判据：先问 standby 管不管（管着就不去读地址），再窥视一次地址（显式 override /
+    // MINERU_URL / compose DNS）；`peek` 掐掉 host 档睡着时的「取址落空」喊声——这是探测不是消费。
+    // 必须是 thunk：host 档下装配那一刻容器多半没醒，冻结成 false 就是永远不亮，且没有一处会报错
+    // （AGENTS.md「装配期取的值 = 冻住的答案」）。
+    const mineruInstalled = () => ctx.packages.standby.managed('mineru') || resolveMineruUrl(config.mineruUrl, ctx.packages.targets, { peek: true }) !== ''
+    const parseMembers = () => (channels.getProvider('parse')?.members ?? []) as ReadonlyArray<Record<string, unknown>>
+    // 判据只有一份：src/conversions/parse-availability.ts 的 parseLadderLit（全部 OCR 消费方共用）。
+    const parseLadderAvailable = () =>
+      parseLadderLit(parseMembers(), { mineruInstalled: mineruInstalled(), token: (n) => tokenProvider.token(n) })
+    // 未安装/未配置 MinerU 时直接排除梯子里的 ocr-mineru 成员：哪怕上层 VLM 偶发失败回落，
+    // 也不会碰未安装的 ocr-mineru，彻底杜绝无意义重试与 source-health.json 污染。
+    const parseExcludedMembers = () => (mineruInstalled() ? [] : mineruMemberNames(parseMembers()))
+
     // 逐图 OCR 的两条 dep（ocr 分支多图 gallery 与 article 分支正文配图共用）：取字节走 safe-fetch
     // （SSRF 白名单/体积上限在那一层，**不能用 safeFetchText**——它只收 text/html，图片会被直接拒），
     // 认字走 `parse` 能力行的梯子（两条分支同一条行、同一个成本阶梯）。外面再包一层按图缓存：
@@ -452,25 +472,14 @@ export const conversionsPlugin = {
           },
           // `parse` 行 sequential value:null 时的两种真相（全员 decline vs 有成员真的失败）由
           // makeParseOcrDep 分开，见其头注——判据是 InvokeMiss.stack 有没有值。
-          ocr: makeParseOcrDep(ctx.provider.providerExecutor, signal),
+          ocr: makeParseOcrDep(ctx.provider.providerExecutor, signal, {
+            available: parseLadderAvailable,
+            excludeMembers: parseExcludedMembers,
+          }),
         },
         contentCache,
       )
 
-    // 图片/PDF → Markdown。**不再直连 MinerU**：走 `parse` 能力行的梯子，成员顺序即成本阶梯
-    // （用户加的视觉模型排前面吃白嫖额度，MinerU 兜底）。converter 只管"跑一次"，挑谁归梯子。
-    // mineruInstalled 问的是「管不管得着 MinerU」，与 identifyReady 同一个形状：MinerU 是可选包
-    // （`stream add @streamapp/mineru`），装在用户层——用户层的包**不进** `ctx.packages.plugins`
-    // （那份只扫内置层），它的容器描述符住 BackendDirectory、由 standby 管。所以不能问
-    // `plugins.some(id === 'mineru')`（内置层里永远没有它，恒 false → OCR 梯子永远不亮）。
-    // 顺序即判据：先问 standby 管不管（管着就不去读地址），再窥视一次地址（显式 override /
-    // MINERU_URL / compose DNS）；`peek` 掐掉 host 档睡着时的「取址落空」喊声——这是探测不是消费。
-    // 必须是 thunk：host 档下装配那一刻容器多半没醒，冻结成 false 就是永远不亮，且没有一处会报错
-    // （AGENTS.md「装配期取的值 = 冻住的答案」）。
-    const mineruInstalled = () => ctx.packages.standby.managed('mineru') || resolveMineruUrl(config.mineruUrl, ctx.packages.targets, { peek: true }) !== ''
-    // 判据只有一份：src/conversions/parse-availability.ts 的 parseLadderLit（两个消费方共用）。
-    const parseLadderAvailable = () =>
-      parseLadderLit((channels.getProvider('parse')?.members ?? []) as ReadonlyArray<Record<string, unknown>>, { mineruInstalled: mineruInstalled() })
     const resolveByLink = makeResolveByLink(
       ctx.provider.providerBindings,
       ctx.provider.providerExecutor,
@@ -481,7 +490,12 @@ export const conversionsPlugin = {
         available: parseLadderAvailable,
         parse: async (bytes, mime) => {
           // sequential 行的结果在 `value`（第一个不 decline 的成员赢），不是 `items`。
-          const res = await ctx.provider.providerExecutor.invoke('parse', { bytes, mime })
+          const excludeMembers = parseExcludedMembers()
+          const res = await ctx.provider.providerExecutor.invoke(
+            'parse',
+            { bytes, mime },
+            excludeMembers.length ? { excludeMembers } : undefined,
+          )
           const ladder = ladderTrace(res ?? null)
           const won = (res && 'value' in res ? res.value : null) as { markdown?: string } | null
           if (!won?.markdown) {
@@ -622,7 +636,10 @@ export const conversionsPlugin = {
         // 可配置能力」而排除在外——那个前提在发行安装上是假的（活体：干净装机的 Windows 上
         // 根本没有 ffmpeg），于是这句自述会在一台永远抽不出帧的机器上一直说「可以」。
         available: () => parseLadderAvailable() && mediaToolAvailable('ffmpeg'),
-        ocr: makeParseOcrDep(ctx.provider.providerExecutor),
+        ocr: makeParseOcrDep(ctx.provider.providerExecutor, undefined, {
+          available: parseLadderAvailable,
+          excludeMembers: parseExcludedMembers,
+        }),
         // 抽帧要的正是取音频那条腿扔掉的另一半：完整画面。两条腿在这里绑好，形状一致（直链 +
         // 那个 CDN 要的 headers）：网盘 AList 直链 / 带 `(provider, vid)` 的平台经 resolveVideo 的渐进式流。
         // **itemId 这层用不上**——视频源全部从上游转写记下的 media 推出来；收着这个参数是为了
@@ -655,10 +672,12 @@ export const conversionsPlugin = {
       derivations: CONVERSION_DERIVATIONS,
       costarts: CONVERSION_COSTARTS,
       onSettled: (rec) => {
-        // 播报「转成文字」的成败。**inline 那一档不播**：它不打任何后端、瞬时完成，播报纯是噪音
-        // ——通知的意义是「你等的那件慢活儿有结果了」。
+        // 播报「转成文字」的成败。**inline 与 branch_unavailable 不播**：两者都不打任何后端、
+        // 瞬时落定（前者是正文直取，后者是宿主机未配置对应能力分支），播报纯是噪音——
+        // 通知的意义是「你等的那件慢活儿有结果了」。
         if (rec.kind !== 'extract') return
         if ((rec.result as { branch?: string } | undefined)?.branch === 'inline') return
+        if (rec.status === 'error' && rec.error?.code === 'branch_unavailable') return
         const done = rec.status === 'done'
         events.emit({
           type: done ? 'transcribe.done' : 'transcribe.error',
@@ -690,6 +709,16 @@ export const conversionsPlugin = {
       texts: makeFoldTextSource({
         conversions: conversionStore,
         itemOf: (id) => itemStore.get(id) ?? undefined,
+        canExtract: (item) => {
+          if (!item.content) return false
+          const branches = conversions.kinds().find((k) => k.kind === 'extract')?.branches
+          if (!branches) return false
+          return planExtract(
+            item.content as Content,
+            { stt: !!branches.stt, ocr: !!branches.ocr, article: !!branches.article },
+            item.url,
+          ).ok
+        },
         requestExtract: (item) => {
           try {
             conversions.start('extract', item.id, {
