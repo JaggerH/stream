@@ -108,7 +108,10 @@ export interface ToolSpec {
   invoke(args: Record<string, unknown>, ctx: ToolCallContext): Promise<ToolResult>
 }
 
-const json = (data: unknown): ToolResult => ({ content: [{ type: 'text', text: JSON.stringify(data, null, 2) }], value: data })
+const json = (data: unknown, compact = false): ToolResult => ({
+  content: [{ type: 'text', text: compact ? JSON.stringify(data) : JSON.stringify(data, null, 2) }],
+  value: data,
+})
 
 const errorResult = (message: string, err?: unknown): ToolResult => {
   const structured = err === undefined ? undefined : deviceErrorOf(err)
@@ -144,7 +147,7 @@ export function toolSpecs(service: StreamServiceLike, extras: McpExtras): ToolSp
       description: entry.description,
       schema: entry.schema,
       annotations: entry.annotations,
-      invoke: async (args, ctx) => json(await entry.run(args, ctx)),
+      invoke: async (args, ctx) => json(await entry.run(args, ctx), entry.compactJson === true),
     })
   }
 

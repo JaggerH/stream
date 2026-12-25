@@ -26,6 +26,7 @@ import { BUILTIN_STRATEGY_NAMES } from '../providers/strategies/index.ts'
 import { coercePresent } from '../store/present.ts'
 import { cors } from 'hono/cors'
 import { stream } from 'hono/streaming'
+import { httpGzip } from './gzip.ts'
 import { isValidationError } from '../packages/activate.ts'
 import { GATEWAY_PREFIX } from '../plugins/gateway.ts'
 import { mergeCapabilityTools, mergePackageRuntime } from '../packages/inventory.ts'
@@ -1213,6 +1214,14 @@ export function createHttpApp(deps: HttpDeps): Hono {
       await track(`http:${c.req.method} ${c.req.path}`, next)
     })
   }
+
+  // Standard gzip compression for non-streaming JSON/text responses (> 1024 bytes) across
+  // /api/* (including later-mounted /api/mcp, /api/mcp/v1, /api/v1/*), /v1/*, and /llms.txt.
+  // SSE (text/event-stream), NDJSON streams, byte-range media, and /api/fwd/* are untouched.
+  const gzipMiddleware = httpGzip()
+  app.use('/api/*', gzipMiddleware)
+  app.use('/v1/*', gzipMiddleware)
+  app.use('/llms.txt', gzipMiddleware)
 
   /** 频道内发起的调用点带 channelId → 槽位覆盖生效;无频道语境的调用点不传,行为不变。 */
   const slotCtx = (c: Context): SlotContext => ({ channelId: c.req.query('channelId') || undefined })

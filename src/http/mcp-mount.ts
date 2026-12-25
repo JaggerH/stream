@@ -4,6 +4,7 @@ import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/
 import { createMcpServer, type McpExtras } from '../mcp/server.ts'
 import { createMiddlewareMcpServer } from '../mcp/v1-middleware-server.ts'
 import type { StreamServiceLike } from '../mcp/tools.ts'
+import { httpGzip } from './gzip.ts'
 
 async function handleStatelessMcp(
   c: Context,
@@ -12,17 +13,36 @@ async function handleStatelessMcp(
 ): Promise<Response> {
   try {
     const mcpServer = buildServer()
-    const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined })
+    // Stateless per-request MCP POST returns a single JSON-RPC response (no server push /
+    // SSE streaming needed). Using `enableJsonResponse: true` serves standard
+    // `Content-Type: application/json` for POST (allowing HTTP gzip compression), while
+    // `GET` standalone SSE continues to return uncompressed `text/event-stream`.
+    const transport = new WebStandardStreamableHTTPServerTransport({
+      sessionIdGenerator: undefined,
+      enableJsonResponse: true,
+    })
     await mcpServer.connect(transport)
     const reqSignal = c.req.raw.signal
-    if (reqSignal) {
-      const onAbort = () => {
-        void transport.close().catch(() => {})
-      }
-      if (reqSignal.aborted) onAbort()
-      else reqSignal.addEventListener('abort', onAbort, { once: true })
+    if (!reqSignal) {
+      return await transport.handleRequest(c.req.raw)
     }
-    return await transport.handleRequest(c.req.raw)
+    let onAbort: (() => void) | undefined
+    try {
+      return await new Promise<Response>((resolve, reject) => {
+        onAbort = () => {
+          void transport.close().catch(() => {})
+          resolve(new Response(null, { status: 499 }))
+        }
+        if (reqSignal.aborted) {
+          onAbort()
+          return
+        }
+        reqSignal.addEventListener('abort', onAbort, { once: true })
+        transport.handleRequest(c.req.raw).then(resolve, reject)
+      })
+    } finally {
+      if (onAbort) reqSignal.removeEventListener('abort', onAbort)
+    }
   } catch (e) {
     // **停机窗口里的调用要干净拒绝，不能变成未捕获错误。** agent 修复/探索会话的子进程在
     // 后端关停的那几分钟里还活着（它们的 kill 有宽限期），会照常打工具；而 cordis 域已经
@@ -50,6 +70,13 @@ async function handleStatelessMcp(
  * Both inherit the app's existing `/api/*` access guard and CORS middleware.
  */
 export async function mountMcp(app: Hono, service: StreamServiceLike, extras: McpExtras): Promise<void> {
+  // Also attach gzip directly on MCP endpoints so standalone `mountMcp(new Hono(), ...)`
+  // callers get compression (when mounted on `createHttpApp`, the outer `/api/*` gzip
+  // middleware sees `Content-Encoding: gzip` already present and safely no-ops).
+  const mcpGzip = httpGzip()
+  app.use('/api/mcp/v1', mcpGzip)
+  app.use('/api/mcp', mcpGzip)
+
   app.all('/api/mcp/v1', (c) =>
     handleStatelessMcp(c, '/api/mcp/v1', () => createMiddlewareMcpServer(extras)),
   )

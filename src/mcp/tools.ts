@@ -515,6 +515,10 @@ export class StreamService implements StreamServiceLike {
     // errors 只含真实失败（declined = 空结果直接成功，不落 errors），首个即抛——
     // 与旧 readSource 的 throw 行为对齐，不让 agent 拿到"空数组"伪装的成功。
     if (errors.length > 0) throw new Error(`${id}: ${errors[0].reason}`)
+    const rawLimit = opts?.limit ?? (typeof params.limit === 'number' ? params.limit : undefined)
+    if (rawLimit != null && Number.isFinite(rawLimit) && rawLimit > 0 && items.length > rawLimit) {
+      return items.slice(0, Math.floor(rawLimit))
+    }
     return items
   }
 
