@@ -61,9 +61,21 @@ function parseDuration(v: unknown): number | undefined {
   return parts.reduce((acc, n) => acc * 60 + n, 0)
 }
 
+/** Normalize plain text emitted by non-HTML adapters (e.g. browser-page innerText) without
+ *  running HTML tag stripping over literal angle brackets in code/security text. */
+function plainTextOf(raw: RawItem): string {
+  if (typeof raw.text !== 'string') return ''
+  return raw.text
+    .replace(/\r\n?/g, '\n')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
 /** Generic normalizer over RSSHub html — works for most flat sources. */
 export const defaultNormalizer: Normalizer = (raw, manifest, ctx) => {
   const desc = String(raw.description ?? '')
+  const plainFallback = plainTextOf(raw)
   const title = raw.title ? String(raw.title) : undefined
 
   // Torrent/magnet routes (nyaa, dytt, btbtla, …) carry the downloadable link in
@@ -200,7 +212,7 @@ export const defaultNormalizer: Normalizer = (raw, manifest, ctx) => {
     }
   }
 
-  return { archetype: 'text', title, text: toText(desc) }
+  return { archetype: 'text', title, text: toText(desc) || plainFallback }
 }
 
 // 具名 normalizer 一律归包：带 `stream.code` 的包在 activate 里交出，由装载器注册——名单归包，
@@ -251,7 +263,11 @@ export class Normalizers {
       return withPaid(p(raw, manifest, this.ctx), raw)
     } catch {
       // a broken normalizer must never drop the item — fall back to plain text
-      return { archetype: 'text', title: raw.title ? String(raw.title) : undefined, text: toText(String(raw.description ?? '')) }
+      return {
+        archetype: 'text',
+        title: raw.title ? String(raw.title) : undefined,
+        text: toText(String(raw.description ?? '')) || plainTextOf(raw),
+      }
     }
   }
 }

@@ -1,5 +1,7 @@
 import { describe, it, expect } from 'vitest'
 import { BrowserAdapter, normalizePageText, CAP_WINDOW_MS, type PageRenderer } from './adapter.ts'
+import { makeStreamItem } from '../../src/stream-pipeline.ts'
+import { hostNormalizers, type RawItem } from '../../src/content/normalize.ts'
 import type { SourceManifest } from '../../src/manifest/types.ts'
 
 const manifest = { id: 'browser-page', adapter: 'browser' } as unknown as SourceManifest
@@ -16,6 +18,28 @@ describe('BrowserAdapter', () => {
     expect(items[0].guid).toBe('https://example.com/feed')
     expect(items[0].title).toBe('Hello')
     expect(items[0].url).toBe('https://example.com/feed')
+    expect(items[0].link).toBe('https://example.com/feed')
+    expect(items[0].text).toBe('body text')
+  })
+
+  it('normalizes rendered page text into content.text, body_text, and url while keeping raw.text intact', async () => {
+    const longBody = 'Incident report: contract <TokenVault> drained for $12M.\n\n\n\n' + 'Details line. '.repeat(900)
+    const bigStub: PageRenderer = {
+      render: async (url) => ({ url, title: 'Hacked Feed', text: longBody, html: '<div>ignored</div>' }),
+    }
+    const a = new BrowserAdapter(bigStub)
+    const { items } = (await a.fetch({ url: 'https://example.com/incidents' }, manifest)) as { items: Array<Record<string, unknown>> }
+    const streamItem = makeStreamItem('s1', 'browser-page', items[0]!, undefined, 'browser-page')
+    streamItem.content = hostNormalizers.normalize(streamItem.raw as RawItem, manifest)
+
+    expect(streamItem.url).toBe('https://example.com/incidents')
+    expect(streamItem.body_text).toContain('contract <TokenVault> drained')
+    expect(streamItem.content.archetype).toBe('text')
+    expect(streamItem.content.text).toContain('contract <TokenVault> drained')
+    expect(streamItem.content.text!.length).toBeGreaterThan(10_000)
+    expect(streamItem.content.text).not.toContain('\n\n\n')
+    // Backward compatibility: raw.text remains verbatim
+    expect((streamItem.raw as Record<string, unknown>).text).toBe(longBody)
   })
 
   // 页面标题就在手里，报上去 = 订阅这条流时名字自动填好（scheduler → backfillLabel）。

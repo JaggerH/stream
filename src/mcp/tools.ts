@@ -9,7 +9,7 @@ import { buildSourceGroups, pluginGroupingMetadata, resolveSourceGroup } from '.
 import { validateParams } from './validate-params.ts'
 import type { UserStore } from '../store/user-store.ts'
 import type { ChannelPresent } from '../store/types.ts'
-import { streamToStreamRecord } from '../store/compat.ts'
+import { streamRecordToStream, streamToStreamRecord } from '../store/compat.ts'
 import { pluginIdForDescriptor } from '../registry/seal.ts'
 import { publicSource, publicSourceDetail, type SourceDetail, type SourceSummary } from '../registry/public.ts'
 import type { SourceSites } from '../packages/item-projection.ts'
@@ -200,7 +200,7 @@ export interface StreamServiceLike {
   ): PluginSourcesSearchResponse
   pluginSourceDetail(pluginId: string, sourceId: string): SourceDetail | undefined
   search(intent: string, k?: number, opts?: { searchable?: boolean; category?: string | string[] }): SourceCandidate[]
-  read(id: string, params?: Record<string, unknown>): Promise<unknown[]>
+  read(id: string, params?: Record<string, unknown>, opts?: { signal?: AbortSignal }): Promise<unknown[]>
   previewStream(streamId: string, opts?: { limit?: number }): Promise<PreviewResult>
   /** 同上，但**保持来源自己的顺序**、不截断——歌单导出要的是歌单顺序，不是时间序。 */
   readStreamInSourceOrder(streamId: string): Promise<PreviewResult>
@@ -490,14 +490,14 @@ export class StreamService implements StreamServiceLike {
    * **「读一个流」听起来像读库，实际是再跑一遍采集**——工具描述必须把这件事说出口，否则模型
    * 会拿它去回答「我时间线里有什么」，代价是一次全员实时拉取 + 一份和收件箱对不上的结果。
    */
-  async read(id: string, params: Record<string, unknown> = {}): Promise<unknown[]> {
+  async read(id: string, params: Record<string, unknown> = {}, opts?: { signal?: AbortSignal }): Promise<unknown[]> {
     if (this.deps.scheduler.has(id)) {
-      return this.deps.scheduler.readStream(id)
+      return this.deps.scheduler.readStream(id, opts)
     }
     const manifest = this.deps.registry.get(id)
     if (!manifest) throw new Error(`Unknown id: ${id}`)
     validateParams(manifest.params_schema, params) // throws before any fetch
-    const { items, errors } = await this.deps.scheduler.readSourceNormalized(id, params)
+    const { items, errors } = await this.deps.scheduler.readSourceNormalized(id, params, opts)
     // errors 只含真实失败（declined = 空结果直接成功，不落 errors），首个即抛——
     // 与旧 readSource 的 throw 行为对齐，不让 agent 拿到"空数组"伪装的成功。
     if (errors.length > 0) throw new Error(`${id}: ${errors[0].reason}`)
@@ -572,7 +572,7 @@ export class StreamService implements StreamServiceLike {
     // normalize sources first (bare source_id → plugin_id + source_template_id via registry),
     // otherwise a frontend subscribe would store members with plugin '' (unschedulable).
     const normalized = { ...stream, sources: stream.sources.map((s) => normalizeSource(s, this.deps.registry)) }
-    store.putStream(streamToStreamRecord(normalized))
+    const saved = store.putStream(streamToStreamRecord(normalized))
     const channel = store.getChannel(tid)
     if (channel && !channel.stream_ids.includes(stream.id)) {
       store.patchChannel(tid, { stream_ids: [...channel.stream_ids, stream.id] })
@@ -582,7 +582,9 @@ export class StreamService implements StreamServiceLike {
     // 这里不写第二份 present 判断。live present（research/search）的流入库存档但不排班：
     // 它的语义是请求到来时现读、不落库，采集这一路会把去重/入库这些有状态副作用全跑一遍。
     if (!store.isCollected(stream.id)) return
-    this.deps.scheduler.add(stream)
+    // 热加载进运行中调度器时用落盘归一后的同一份定义（与开机装载 / POST /api/streams 同源），
+    // 避免内存中残留未归一的裸 source_id 造成与库里记录分叉。
+    this.deps.scheduler.add(streamRecordToStream(saved))
     // fetch once now so the new channel isn't empty until the first cadence tick
     void this.deps.scheduler.tick(stream.id).catch(() => {})
   }

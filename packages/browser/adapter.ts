@@ -95,7 +95,9 @@ export class BrowserAdapter implements Adapter {
     const url = String(params.url ?? '').trim()
     if (!url) throw new Error('[browser] fetch needs a `url` param')
     const page = await this.renderer.render(url)
-    const item = { guid: page.url, url: page.url, title: page.title, text: page.text }
+    // Preserve raw.url + raw.text for backward compatibility AND provide link so
+    // makeStreamItem populates item.url alongside defaultNormalizer reading raw.text.
+    const item = { guid: page.url, url: page.url, link: page.url, title: page.title, text: page.text }
     if (!isTracked(params)) {
       return {
         items: [item],

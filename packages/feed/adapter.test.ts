@@ -1,7 +1,7 @@
 import { afterEach, describe, it, expect, vi } from 'vitest'
 import { createServer, type Server } from 'node:http'
 import { AddressInfo } from 'node:net'
-import { FeedAdapter } from './adapter.ts'
+import { FeedAdapter, readBoundedText } from './adapter.ts'
 import { hostNormalizers } from '../../src/content/normalize.ts'
 import { planExtract } from '../../shared/extract/plan.ts'
 import { callerFetchGuardPolicy, configureCallerFetchGuard, CallerUrlBlockedError, withCallerFetchGuard } from '../../src/net/caller-fetch-guard.ts'
@@ -207,5 +207,75 @@ describe('FeedAdapter — podcast audio reaches the normalizer + extract plan', 
     const plan = planExtract(content, caps)
     expect(plan.ok).toBe(true)
     expect(plan).not.toMatchObject({ branch: 'stt' })
+  })
+})
+
+describe('FeedAdapter — bounded latency, limit, signal & streaming caps', () => {
+  it('respects params.limit and forwards both user_agent and ctx.signal to the fetcher', async () => {
+    let receivedSignal: AbortSignal | undefined
+    let receivedUserAgent: string | undefined
+    const itemsXml = Array.from({ length: 20 }, (_, i) => `<item><guid>g-${i}</guid><title>Item ${i}</title></item>`).join('')
+    const a = new FeedAdapter(async (_url, opts) => {
+      receivedSignal = opts?.signal
+      receivedUserAgent = opts?.userAgent
+      return `<rss><channel><title>Many</title>${itemsXml}</channel></rss>`
+    })
+    const ctrl = new AbortController()
+    const res = (await a.fetch(
+      { url: 'https://feeds.example/many.xml', limit: 3, user_agent: 'CustomAgent/1.0 (ops@example.com)' },
+      manifest,
+      { runtimeConfig: {}, signal: ctrl.signal },
+    )) as { items: unknown[] }
+    expect(receivedSignal).toBe(ctrl.signal)
+    expect(receivedUserAgent).toBe('CustomAgent/1.0 (ops@example.com)')
+    expect(res.items).toHaveLength(3)
+  })
+
+  it('readBoundedText enforces maxBytes on chunked streams with no Content-Length and aborts cleanly on timeout', async () => {
+    const bigStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array(600))
+        controller.enqueue(new Uint8Array(600))
+        controller.close()
+      },
+    })
+    await expect(readBoundedText(new Response(bigStream), 1000)).rejects.toThrow(/exceeded 1000 bytes/)
+
+    const stalled = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('<rss>'))
+        // deliberately never closes
+      },
+    })
+    const t0 = performance.now()
+    await expect(readBoundedText(new Response(stalled), 10_000, AbortSignal.timeout(80))).rejects.toBeTruthy()
+    expect(performance.now() - t0).toBeLessThan(1000)
+  })
+
+  it('concurrent 7 RSS fetches: 1 slow/stalled feed fails within timeout budget without blocking the other 6', async () => {
+    const adapter = new FeedAdapter(async (url, opts) => {
+      if (url.includes('stalled')) {
+        return await new Promise<string>((_resolve, reject) => {
+          const t = setTimeout(() => reject(new Error('timeout')), 120)
+          opts?.signal?.addEventListener('abort', () => { clearTimeout(t); reject(new Error('aborted')) }, { once: true })
+        })
+      }
+      return `<rss><channel><title>${url}</title><item><guid>${url}#1</guid><title>ok</title></item></channel></rss>`
+    })
+    const urls = [
+      'https://feeds.example/1.xml',
+      'https://feeds.example/2.xml',
+      'https://feeds.example/3.xml',
+      'https://feeds.example/stalled.xml',
+      'https://feeds.example/5.xml',
+      'https://feeds.example/6.xml',
+      'https://feeds.example/7.xml',
+    ]
+    const t0 = performance.now()
+    const settled = await Promise.allSettled(urls.map((url) => adapter.fetch({ url }, manifest)))
+    const wallMs = performance.now() - t0
+    expect(settled.filter((r) => r.status === 'fulfilled')).toHaveLength(6)
+    expect(settled.filter((r) => r.status === 'rejected')).toHaveLength(1)
+    expect(wallMs).toBeLessThan(1000)
   })
 })

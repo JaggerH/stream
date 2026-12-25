@@ -744,6 +744,14 @@ export async function bootstrap(
     onDebug: opts.onDebug,
     // 归堆后台工住转换域（下面才挂）：从根 kernel 现取，同 adapters 域那条 `intervention` 的先例。
     kickStoryFold: () => (kernel.conversions as ConversionsDomain | undefined)?.storyFoldWorker.kick(),
+    // 采集 tick 完成后顺手幂等登记活跃订阅流进 L5 source_health（仅 INSERT OR IGNORE，不伪造反馈）。
+    onSourceTick: ({ streamId, cadenceSeconds }) => {
+      try {
+        kernel.knowledge?.intelligence.reputation.ensureSource(streamId, {
+          basePollMinutes: Math.max(1, Math.round(cadenceSeconds / 60)),
+        })
+      } catch { /* best-effort: L5 telemetry never blocks or fails a harvest tick */ }
+    },
   })
   // 只解下游装配还要用的那两格（搜索扇出的两个 thunk、agent 域的 service 与 readSource）。
   // 其余三格（baseAdRules / health / lastHarvestAt）只有 serve.ts 要，它直接读内核。

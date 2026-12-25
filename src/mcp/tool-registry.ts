@@ -13,6 +13,7 @@
  *   校验失败 / 工具不存在 / 工具抛错都回 `{isError:true, content:[{type:'text', text}]}`，文本与经 MCP 调用一字不差。
  *   嵌入方要判错看 `isError`，不靠 try/catch。
  */
+import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import { getParseErrorMessage, normalizeObjectSchema, objectFromShape, safeParseAsync } from '@modelcontextprotocol/sdk/server/zod-compat.js'
 import { toJsonSchemaCompat } from '@modelcontextprotocol/sdk/server/zod-json-schema-compat.js'
@@ -27,6 +28,7 @@ import { runWithToolCaller } from '../tool-caller.ts'
 // `subscribe_source` 同吃 `shared/subscribe`。复刻一份的代价是安静的：两条路建出的流会慢慢
 // 长得不一样（id 规则、backfill 深度、要不要自动改名），而没有任何测试会因此变红。
 import { buildStreamCreate, findExistingStream, DEFAULT_HARVEST } from '../../shared/subscribe/subscribe.ts'
+import { presentDescriptor } from '../providers/presents.ts'
 import type { Stream } from '../streams/types.ts'
 
 export type { ToolAnnotations } from './tool-catalog.ts'
@@ -34,6 +36,25 @@ export type { ToolAnnotations } from './tool-catalog.ts'
 /** 模型代订的流统一落这个频道——给用户留后悔药：一眼看清「AI 替我订了些什么」，不满意整批删。 */
 export const AGENT_CHANNEL_ID = 'agent-subscriptions'
 export const AGENT_CHANNEL_LABEL = '对话订的'
+
+/** 判断频道是否支持常驻采集（timeline / audio / video）；embed / tasks / search / research 均不进调度器。 */
+function isCollectedChannel(present: string): boolean {
+  const desc = presentDescriptor(present)
+  return !!desc && desc.needsStreams && desc.data === 'collected'
+}
+
+/** 按频道名铸一个确定性、URL 安全的频道 id，保证并发或重复 `create_channel: true` 幂等落到同一频道。 */
+export function channelIdForLabel(label: string): string {
+  const normalized = label.trim().replace(/\s+/g, '')
+  const hash = createHash('sha256').update(normalized).digest('hex').slice(0, 8)
+  const slug = label
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 24)
+  return slug ? `ch-${slug}-${hash}` : `ch-${hash}`
+}
 
 /** `tools.list()` 的一项：与 MCP `tools/list` 的同名四格一致（`inputSchema` 是 JSON-Schema）。 */
 export interface ToolDescriptor {
@@ -169,42 +190,68 @@ export function toolSpecs(service: StreamServiceLike, extras: McpExtras): ToolSp
   add({
     name: 'subscribe_source',
     description:
-      'Subscribe to a source: create a persisted, scheduled Stream from a source id (+ its params). The source id comes from resolve_intent or stream_search. `params` must follow the source\'s `params_schema` from the search result — pass the whole schema-shaped object, do not guess field names. Confirm with the user before subscribing.' +
-      ' Pass `channel` when the user said where it should go (the channel NAME they used is fine); omit it and the stream lands in 「对话订的」, a review bucket for assistant-made subscriptions.' +
+      'Subscribe to a source: create a persisted, scheduled Stream from a source id (+ its params) and hot-load it immediately into the running scheduler. The source id comes from resolve_intent or stream_search. `params` must follow the source\'s `params_schema` from the search result — pass the whole schema-shaped object, do not guess field names. Confirm with the user before subscribing.' +
+      ' Pass `channel` when the user said where it should go (the channel NAME they used is fine; it must be a collected channel such as timeline/audio/video); omit it and the stream lands in 「对话订的」, a review bucket for assistant-made subscriptions.' +
+      ' If the named `channel` does not exist yet, pass `create_channel: true` to idempotently create a new timeline channel with that name and subscribe into it (without `create_channel: true`, unknown channel names are rejected to prevent typos).' +
       " Do NOT invent a name: pass the candidate's own `title` as a placeholder and Stream replaces it with the real feed name after the first harvest.",
     schema: {
       source_id: z.string(),
       params: z.record(z.string(), z.unknown()).optional(),
       title: z.string().optional(),
       channel: z.string().optional(),
+      create_channel: z.boolean().optional(),
       cadence_seconds: z.number().optional(),
     },
     annotations: WRITE,
     invoke: async (a) => {
-      const { source_id, params, title, channel, cadence_seconds } = a as {
+      const { source_id, params, title, channel, create_channel, cadence_seconds } = a as {
         source_id: string
         params?: Record<string, unknown>
         title?: string
         channel?: string
+        create_channel?: boolean
         cadence_seconds?: number
       }
-      // 用户点了名的频道就进那个；没点名才落「对话订的」。找不到时**不订**：把可选频道原样
-      // 报回去让模型据实回答。悄悄改落别处 = 用户以为进了 A、其实在 B，和「说了没做」同类。
+      // 用户点了名的频道就进那个；没点名才落「对话订的」。找不到时默认**不订**（除非显式传
+      // `create_channel: true` 按需幂等建 timeline 频道）：把可选的「可采集频道」原样报回去让
+      // 模型据实回答。严禁把订阅静默塞进 embed/tasks/search/research 这类 live 频道——那会导致
+      // `UserStore.isCollected()` 返回 false、流落盘却永远不进运行中调度器（stream_list /
+      // stream_status / stream_read 全看不到、inbox_search 恒为 0）。
       const wanted = channel?.trim()
       let channelId = AGENT_CHANNEL_ID
       let channelLabel = AGENT_CHANNEL_LABEL
+      let channelCreated = false
       if (wanted) {
+        const allChannels = service.listChannels()
+        const collectedChannels = allChannels.filter((c) => isCollectedChannel(c.present))
         const hit =
-          service.listChannels().find((c) => c.id === wanted || c.label === wanted) ??
-          service.listChannels().find((c) => c.label.replace(/\s+/g, '') === wanted.replace(/\s+/g, ''))
-        if (!hit) {
+          allChannels.find((c) => c.id === wanted || c.label === wanted) ??
+          allChannels.find((c) => c.label.replace(/\s+/g, '') === wanted.replace(/\s+/g, ''))
+        if (hit && !isCollectedChannel(hit.present)) {
           return json({
-            error: `没有叫「${wanted}」的频道，没有订阅`,
-            available: service.listChannels().map((c) => ({ id: c.id, label: c.label })),
+            error: `频道「${hit.label}」的类型是 ${hit.present}，不支持定时采集订阅，没有订阅`,
+            channel: { id: hit.id, label: hit.label, present: hit.present },
+            available: collectedChannels.map((c) => ({ id: c.id, label: c.label, present: c.present })),
+            hint: 'Choose one of the collected channels above (timeline/audio/video), omit `channel` to use 「对话订的」, or pass a new `channel` name with `create_channel: true`.',
           })
         }
-        channelId = hit.id
-        channelLabel = hit.label
+        if (!hit) {
+          if (create_channel === true) {
+            channelId = channelIdForLabel(wanted)
+            channelLabel = wanted
+            service.ensureChannel({ id: channelId, label: channelLabel, present: 'timeline' })
+            channelCreated = true
+          } else {
+            return json({
+              error: `没有叫「${wanted}」的频道，没有订阅`,
+              available: collectedChannels.map((c) => ({ id: c.id, label: c.label, present: c.present })),
+              hint: 'Pass `create_channel: true` to create this timeline channel automatically, or choose one of the available collected channels.',
+            })
+          }
+        } else {
+          channelId = hit.id
+          channelLabel = hit.label
+        }
       }
 
       const body = buildStreamCreate({ sourceId: source_id, params: params ?? {}, title: title?.trim() || '' })
@@ -237,6 +284,9 @@ export function toolSpecs(service: StreamServiceLike, extras: McpExtras): ToolSp
       return json({
         subscribed: stream.id,
         channel: channelLabel,
+        channel_id: channelId,
+        ...(channelCreated ? { channel_created: true } : {}),
+        scheduled: true,
         name: stream.description,
         name_is_placeholder: !existing,
         note: existing

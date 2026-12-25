@@ -21,3 +21,7 @@
       type: string
       required: false
       description: optional custom User-Agent header for feeds that require caller identification (e.g. SEC EDGAR)
+    limit:
+      type: number
+      required: false
+      description: optional maximum number of recent feed entries to return

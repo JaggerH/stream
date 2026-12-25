@@ -233,6 +233,35 @@ export class SourceReputationStore {
     return run()
   }
 
+  /**
+   * Idempotently register an active source into `intel_source_reputation` without fabricating
+   * any feedback. Existing rows (with accumulated α/β, feedback, and status) are preserved
+   * untouched; new rows start at the Beta(2, 2) prior with the given `basePollMinutes`.
+   */
+  ensureSource(
+    sourceId: string,
+    opts: { basePollMinutes?: number; observedAt?: string } = {},
+  ): SourceHealth {
+    const id = sourceId.trim()
+    if (!id) throw new Error('sourceId must be a non-empty string')
+    const basePoll =
+      opts.basePollMinutes !== undefined && Number.isFinite(opts.basePollMinutes) && opts.basePollMinutes > 0
+        ? Math.max(1, Math.round(opts.basePollMinutes))
+        : DEFAULT_BASE_POLL_MINUTES
+    const now = opts.observedAt ?? new Date().toISOString()
+    this.db
+      .prepare(
+        `INSERT OR IGNORE INTO intel_source_reputation
+          (source_id, alpha, beta, total_feedback, base_poll_minutes, current_poll_minutes, status, updated_at)
+         VALUES (?, ?, ?, 0, ?, ?, 'active', ?)`,
+      )
+      .run(id, DEFAULT_ALPHA, DEFAULT_BETA, basePoll, basePoll, now)
+    const row = this.db
+      .prepare('SELECT * FROM intel_source_reputation WHERE source_id = ?')
+      .get(id) as ReputationRow
+    return mapSummaryRow(row)
+  }
+
   /** Record one anonymized feedback action and atomically update α/β, polling and status. */
   recordFeedback(input: RecordFeedbackInput): RecordFeedbackResult {
     const parsed = recordFeedbackSchema.parse(input)

@@ -72,6 +72,14 @@ export interface SchedulingConfig {
    * "conversions" without inject`）。缺席 → 不叫，归堆等它自己的兜底巡检。
    */
   kickStoryFold?: () => void
+  /** Best-effort hook invoked after a source completes a tick (e.g. L5 source_health registration). */
+  onSourceTick?: (info: {
+    streamId: string
+    sourceId: string
+    cadenceSeconds: number
+    fetched: number
+    written: number
+  }) => void
 }
 
 /**
@@ -172,6 +180,7 @@ export const schedulingPlugin = {
       dedup,
       itemStore,
       onItem: config.onItem,
+      onSourceTick: config.onSourceTick,
       // 同质内容归堆：跨平台搬运的收成一堆。它自己吞异常（`StoryFoldRecorder.record`），
       // 这里不兜底也不 await——归堆是呈现层的附加能力，没有资格影响一轮采集。
       // 归堆：这一跳**只记账 + 排队**，判据（要文本，可能要转写）在后台 worker 里跑。

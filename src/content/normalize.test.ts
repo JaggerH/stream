@@ -242,4 +242,14 @@ describe('registerNormalizer', () => {
   it('the host registers no named normalizer of its own (they all come from packages)', () => {
     expect(new Normalizers().has('movie')).toBe(false)
   })
+
+  it('defaultNormalizer falls back to raw.text when raw.description is absent without stripping literal angle brackets', () => {
+    const c = defaultNormalizer(
+      { title: 'Page Snapshot', text: 'Line 1 with <GenericType>\n\n\n\nLine 2' },
+      generic,
+    )
+    expect(c.archetype).toBe('text')
+    expect(c.title).toBe('Page Snapshot')
+    expect(c.text).toBe('Line 1 with <GenericType>\n\nLine 2')
+  })
 })
