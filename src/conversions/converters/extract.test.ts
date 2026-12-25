@@ -250,6 +250,22 @@ describe('extract converter — article 分支的逐图 OCR', () => {
     expect(rec.timing!.stages.map((s) => s.name)).toEqual(['article:fetch'])
     expect(ocrImages).not.toHaveBeenCalled()
   })
+
+  it('正文有图但 OCR 能力不可用 → 跳过 article:ocr，不下载图也不撞 parse 梯子', async () => {
+    const ocrImages = vi.fn(async (md: string) => md)
+    const { rec } = await run(LINK, {
+      ocr: branch({ available: () => false }),
+      article: {
+        available: () => true,
+        fetch: async () => ({ text: '前文\n![图](https://e.com/a.png)\n后文' }),
+        ocrImages,
+      },
+    })
+    expect(rec.status).toBe('done')
+    expect(result(rec).text).toBe('前文\n![图](https://e.com/a.png)\n后文')
+    expect(rec.timing!.stages.map((s) => s.name)).toEqual(['article:fetch'])
+    expect(ocrImages).not.toHaveBeenCalled()
+  })
 })
 
 describe('extract converter — 分支可用性对外可读', () => {

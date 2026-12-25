@@ -69,6 +69,18 @@ describe('makeOcrMineruFn', () => {
     expect(out).toEqual([{ markdown: 'from mineru' }])
   })
 
+  it('未安装/未配置（configured() === false）→ 干净 decline（[]），且不调用 parse', async () => {
+    const parse = vi.fn(async () => ({ markdown: 'should not run' }))
+    const fn = makeOcrMineruFn({ configured: () => false, parse })
+    await expect(fn(input, {})).resolves.toEqual([])
+    expect(parse).not.toHaveBeenCalled()
+  })
+
+  it('已配置但运行期失败（client 抛）→ 让错误冒上去，不伪装成空结果', async () => {
+    const fn = makeOcrMineruFn({ configured: () => true, parse: async () => { throw new Error('mineru 500') } })
+    await expect(fn(input, {})).rejects.toThrow('mineru 500')
+  })
+
   it('后端没配（client 抛）→ 让错误冒上去，不伪装成空结果', async () => {
     const fn = makeOcrMineruFn({ parse: async () => { throw new Error('mineru not configured') } })
     await expect(fn(input, {})).rejects.toThrow('mineru not configured')

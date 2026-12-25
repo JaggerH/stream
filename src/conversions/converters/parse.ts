@@ -47,6 +47,9 @@ export function makeParseConverter(deps: ParseConverterDeps): ExtractBranchRunne
     stages: ['fetch', 'ocr'],
     available: deps.available,
     async run(ctx) {
+      if (!deps.available()) {
+        return { ok: false, error: { code: 'branch_unavailable', message: 'OCR 未配置' } }
+      }
       const media = ctx.options.media as Media[] | undefined
       const pageUrl = typeof ctx.options.url === 'string' && ctx.options.url.trim() ? ctx.options.url.trim() : undefined
       let refreshedOnce = false

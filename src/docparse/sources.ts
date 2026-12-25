@@ -76,11 +76,17 @@ export function makeOcrVlmFn(deps: { token: (name: string) => string | null }): 
 
 /** 本地 MinerU 成员（兜底）。它自己就是一条 deterministic-first 管线（born-digital PDF 直接读
  *  文字层，只有图片区域才过视觉模型），所以它对**扫描件/长 PDF**仍有视觉模型给不了的确定性。
- *  错误照常抛：后端没配/挂了是真失败，不该伪装成空结果被当作"这一档跑过了"。 */
+ *
+ *  未安装/未配置（`client.configured?.() === false`）时干净 decline（`[]`），与 `ocr-vlm` /
+ *  `llm-openai` / `transcribe-openai` 同一条纪律：可选包缺席是宿主机常态，不应抛错刷红
+ *  `source-health.json` 或把「未安装」混进真实失败原因里。已配置时的运行期错误（HTTP 500/超时等）
+ *  照常抛出。 */
 export function makeOcrMineruFn(client: {
+  configured?: () => boolean
   parse: (bytes: Uint8Array, mime: string, itemId?: string, signal?: AbortSignal) => Promise<{ markdown: string }>
 }): BuiltinFn {
   return async (input) => {
+    if (client.configured && !client.configured()) return []
     const { bytes, mime } = asInput(input)
     const res = await client.parse(bytes, mime)
     return [{ markdown: res.markdown } satisfies OcrResult]

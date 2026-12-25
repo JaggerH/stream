@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest'
 import { resolveMineruUrl, mineruMode, MineruClient } from './client.ts'
+import { isUnavailable } from '../../shared/package-sdk/errors.ts'
 import { PluginTargets, resolvePluginTarget } from '../plugins/plugin-target.ts'
 import { StandbyHooks } from '../plugins/standby/hook.ts'
 import type { PluginDescriptor } from '../plugins/types.ts'
@@ -79,13 +80,45 @@ describe('MineruClient.parse', () => {
     expect((fetchMock.mock.calls[0][1]!.body as FormData).get('type')).toBe('image')
   })
 
-  it('MinerU 缺席（base 为空）→ 报「未安装 + 装法」，一个 fetch 都不发', async () => {
+  it('MinerU 缺席（base 为空）→ 报「未安装 + 装法」且自述 unavailable，一个 fetch 都不发', async () => {
     delete process.env.MINERU_URL
     const fetchMock = vi.fn(async () => new Response('', { status: 200 }))
     vi.stubGlobal('fetch', fetchMock)
     const c = new MineruClient()
-    await expect(c.parse(new Uint8Array([1]), 'application/pdf', 'x.pdf')).rejects.toThrow('stream add @streamapp/mineru')
+    expect(c.configured()).toBe(false)
+    let caught: unknown
+    try {
+      await c.parse(new Uint8Array([1]), 'application/pdf', 'x.pdf')
+    } catch (e) {
+      caught = e
+    }
+    expect(caught).toBeInstanceOf(Error)
+    expect((caught as Error).message).toContain('stream add @streamapp/mineru')
+    expect(isUnavailable(caught)).toBe(true)
     expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('configured()：显式 URL / compose DNS / standby 接管均返回 true，且 standby 接管时不触发取址', () => {
+    expect(new MineruClient('https://relay.example.com').configured()).toBe(true)
+
+    const descriptors: PluginDescriptor[] = [
+      { id: 'mineru', backend: { image: 'x', port: 80 } } as PluginDescriptor,
+    ]
+    const composeTargets = new PluginTargets(new StandbyHooks())
+    composeTargets.bind((service) => resolvePluginTarget(service, { descriptors, mode: 'compose' }), null)
+    expect(new MineruClient(undefined, composeTargets).configured()).toBe(true)
+
+    const standby = new StandbyHooks()
+    standby.bind({
+      withAwake: (_s: string, fn: () => Promise<unknown>) => fn(),
+      origin: () => null,
+      managed: (s: string) => s === 'mineru',
+    } as unknown as Parameters<StandbyHooks['bind']>[0])
+    const hostTargets = new PluginTargets(standby)
+    const resolver = vi.fn(() => null)
+    hostTargets.bind(resolver, null)
+    expect(new MineruClient(undefined, hostTargets).configured()).toBe(true)
+    expect(resolver).not.toHaveBeenCalled()
   })
 
   it('throws on a non-ok response', async () => {

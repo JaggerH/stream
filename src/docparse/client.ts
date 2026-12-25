@@ -1,4 +1,5 @@
 import type { PluginTargetOpts, PluginTargets } from '../plugins/plugin-target.ts'
+import { ContentUnavailableError } from '../../shared/package-sdk/errors.ts'
 
 /** Resolve the MinerU backend base url (server-side fetch base — NOT the client-facing gateway
  *  path): explicit → MINERU_URL env → the bootstrap-injected plugin target (compose mode:
@@ -58,6 +59,13 @@ export class MineruClient {
     return resolveMineruUrl(this.explicitUrl, this.targets)
   }
 
+  /** MinerU 是否已安装或已显式配置（纯探测，不触发 standby 唤醒，也不进 plugin-target 告警）。
+   *  顺序即判据（见 plugin-target.ts）：先问 standby 管不管，管着就不去取址；再 peek 显式地址或 compose DNS。 */
+  configured(): boolean {
+    return (this.targets?.standby.managed('mineru') ?? false)
+      || resolveMineruUrl(this.explicitUrl, this.targets, { peek: true }).length > 0
+  }
+
   mode(): 'local' | 'cloud' {
     return mineruMode(this.base)
   }
@@ -73,7 +81,9 @@ export class MineruClient {
       // 排查方向完全反了。MinerU 是可选包，「没装」是常态，不是故障——直接给装法。
       // **判在 withAwake 回调里**：host 档下地址只在容器醒着时存在，回调外判空会把睡着的容器误报成没装。
       const base = this.base
-      if (base === '') throw new Error('MinerU 未安装：stream add @streamapp/mineru（装完重启后端）')
+      // ContentUnavailableError（自述 unavailable: true）：缺可选组件不是上游运行故障，
+      // 即使绕过 configured() 直接进 member-pipeline，也绝不能记入 source-health.json 导致 dead。
+      if (base === '') throw new ContentUnavailableError('MinerU 未安装：stream add @streamapp/mineru（装完重启后端）')
       return fetch(`${base}/parse`, { method: 'POST', body: fd, signal })
     })
     if (!r.ok) throw new Error(`[mineru] parse HTTP ${r.status}`)
