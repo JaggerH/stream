@@ -506,14 +506,24 @@ export function toolCatalog(service: StreamServiceLike, extras: McpExtras): Tool
       name: 'stream_read',
       annotations: RO,
       description:
-        'FETCH LIVE from a Stream id (every source in that Stream is pulled again, right now) OR from a single source id with ad-hoc params. Either way this is a live network fetch: nothing is read from what Stream already collected, and nothing is stored. ' +
-        '**Do not use it to answer "what is in my timeline / what did I already collect"** — it re-runs the harvest instead of reading the inbox, so it is slow (a busy Stream means one fetch per member source) and it can return items the user has never seen while missing older ones they have. ' +
-        'Examples: stream_read({id:"reddit-sub", params:{subreddit:"selfhosted"}}) direct-fetches the reddit-sub source; stream_read({id:"my-tech"}) re-fetches every source of that subscribed Stream. Source direct-fetch returns normalized items. Params are validated against the source schema; invalid params throw before any fetch. ' +
-        'To get the TEXT of a returned item (a video is transcribed), call `extract` with its `id` — the items are not stored, but stay addressable there for ~30 minutes after this read. ' +
+        'Read items from a subscribed Stream id OR direct-fetch a single source id with ad-hoc params. ' +
+        'For a subscribed Stream id: returns already-harvested stored items immediately in milliseconds when available (use `fresh: true` to force a bounded live re-fetch, or `limit` to cap returned items); if no items are stored yet, performs a bounded concurrent live fetch. ' +
+        'For cross-stream keyword/channel/author search over your inbox, prefer `inbox_search`. ' +
+        'Examples: stream_read({id:"reddit-sub", params:{subreddit:"selfhosted"}}) direct-fetches the reddit-sub source; stream_read({id:"my-tech"}) reads recent items of that subscribed Stream (add fresh:true to bypass cache). Source direct-fetch returns normalized items. Params are validated against the source schema; invalid params throw before any fetch. ' +
+        'To get the TEXT of a returned item (a video is transcribed), call `extract` with its `id` — items stay addressable there for ~30 minutes after this read. ' +
         'This is also how you read ONE work the user pasted a link to: find the platform\'s single-item source (stream_sources, the one that takes a link / work id), stream_read it, then `extract` the item it returns.',
-      schema: { id: z.string(), params: z.record(z.string(), z.unknown()).optional() },
-      run: async ({ id, params }, ctx) => {
-        const items = await service.read(id as string, (params as Record<string, unknown>) ?? {}, { signal: ctx?.signal })
+      schema: {
+        id: z.string(),
+        params: z.record(z.string(), z.unknown()).optional(),
+        fresh: z.boolean().optional(),
+        limit: z.number().int().positive().optional(),
+      },
+      run: async ({ id, params, fresh, limit }, ctx) => {
+        const items = await service.read(id as string, (params as Record<string, unknown>) ?? {}, {
+          signal: ctx?.signal,
+          fresh: fresh as boolean | undefined,
+          limit: limit as number | undefined,
+        })
         extras.rememberItems?.(items)
         return items
       },

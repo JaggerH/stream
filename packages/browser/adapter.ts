@@ -1,5 +1,5 @@
 import { createHash } from 'crypto'
-import type { Adapter, AdapterFetchResult } from '../../src/adapters/types.ts'
+import type { Adapter, AdapterFetchResult, SourceExecutionContext } from '../../src/adapters/types.ts'
 import type { SourceManifest } from '../../src/manifest/types.ts'
 
 /** A rendered web page, the raw shape the browser adapter emits (one item per page). */
@@ -12,7 +12,7 @@ export interface RenderedPage {
 
 /** Renders a URL to its loaded DOM. Injected so tests don't launch a real browser. */
 export interface PageRenderer {
-  render(url: string): Promise<RenderedPage>
+  render(url: string, opts?: { signal?: AbortSignal }): Promise<RenderedPage>
 }
 
 /**
@@ -91,10 +91,21 @@ export class BrowserAdapter implements Adapter {
 
   async init(_env: Record<string, string>): Promise<void> {}
 
-  async fetch(params: Record<string, unknown>, _manifest: SourceManifest): Promise<AdapterFetchResult> {
+  async fetch(
+    params: Record<string, unknown>,
+    _manifest: SourceManifest,
+    ctx?: SourceExecutionContext,
+  ): Promise<AdapterFetchResult> {
     const url = String(params.url ?? '').trim()
     if (!url) throw new Error('[browser] fetch needs a `url` param')
-    const page = await this.renderer.render(url)
+    const signal = ctx?.signal
+    if (signal?.aborted) {
+      throw new Error(`[browser] ${url}: render aborted`)
+    }
+    const renderPromise = signal ? this.renderer.render(url, { signal }) : this.renderer.render(url)
+    const page = signal
+      ? await raceWithSignal(renderPromise, signal, `[browser] ${url}: render aborted`)
+      : await renderPromise
     // Preserve raw.url + raw.text for backward compatibility AND provide link so
     // makeStreamItem populates item.url alongside defaultNormalizer reading raw.text.
     const item = { guid: page.url, url: page.url, link: page.url, title: page.title, text: page.text }
@@ -142,4 +153,20 @@ export class BrowserAdapter implements Adapter {
 
 function isTracked(params: Record<string, unknown>): boolean {
   return params.track_changes === true || params.track_changes === 'true'
+}
+
+function raceWithSignal<T>(p: Promise<T>, signal: AbortSignal, fallbackMessage: string): Promise<T> {
+  if (signal.aborted) return Promise.reject(new Error(fallbackMessage))
+  p.catch(() => {})
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      const reason = signal.reason
+      reject(reason instanceof Error ? reason : new Error(typeof reason === 'string' && reason ? reason : fallbackMessage))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    p.then(
+      (v) => { signal.removeEventListener('abort', onAbort); resolve(v) },
+      (e) => { signal.removeEventListener('abort', onAbort); reject(e) },
+    )
+  })
 }

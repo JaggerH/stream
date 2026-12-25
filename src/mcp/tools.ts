@@ -200,7 +200,11 @@ export interface StreamServiceLike {
   ): PluginSourcesSearchResponse
   pluginSourceDetail(pluginId: string, sourceId: string): SourceDetail | undefined
   search(intent: string, k?: number, opts?: { searchable?: boolean; category?: string | string[] }): SourceCandidate[]
-  read(id: string, params?: Record<string, unknown>, opts?: { signal?: AbortSignal }): Promise<unknown[]>
+  read(
+    id: string,
+    params?: Record<string, unknown>,
+    opts?: { signal?: AbortSignal; fresh?: boolean; limit?: number; timeoutMs?: number },
+  ): Promise<unknown[]>
   previewStream(streamId: string, opts?: { limit?: number }): Promise<PreviewResult>
   /** 同上，但**保持来源自己的顺序**、不截断——歌单导出要的是歌单顺序，不是时间序。 */
   readStreamInSourceOrder(streamId: string): Promise<PreviewResult>
@@ -479,25 +483,35 @@ export class StreamService implements StreamServiceLike {
   }
 
   /**
-   * Invoke a named stream or source by id; JIT-validate params; return items.
+   * Read a named stream or invoke a single source by id; JIT-validate source params; return items.
    *
-   * 双语义，但**两边都是实时取，都不落库**：id 是已订阅 Stream → `readStream` 逐个成员源
-   * 现取一遍再合并（不是读 ItemStore 里已采集的那些）；id 是注册表里的 Source → 直采（绕过
-   * Provider 行）。直采走 readSourceNormalized——同款归一化输出（StoredItem），所以 agent 从
-   * 两个入口拿到的形状一致；失败不静默：errors 非空时抛首个错误（declined = 空结果不落
-   * errors，与旧 readSource 的 throw 行为对齐）。
-   *
-   * **「读一个流」听起来像读库，实际是再跑一遍采集**——工具描述必须把这件事说出口，否则模型
-   * 会拿它去回答「我时间线里有什么」，代价是一次全员实时拉取 + 一份和收件箱对不上的结果。
+   * - id 是已订阅 Stream → `readStream` 优先毫秒级读 `ItemStore` 已落库缓存条目；冷读或显式
+   *   `fresh: true` 时并发拉取成员源并受严格超时与条目上限约束，不被其它卡住的流阻塞。
+   * - id 是注册表里的 Source → 直采（绕过 Provider 行），走 `readSourceNormalized` 返回归一化
+   *   `StoredItem[]` 并带严格超时；失败不静默（errors 非空时抛首个错误）。
    */
-  async read(id: string, params: Record<string, unknown> = {}, opts?: { signal?: AbortSignal }): Promise<unknown[]> {
+  async read(
+    id: string,
+    params: Record<string, unknown> = {},
+    opts?: { signal?: AbortSignal; fresh?: boolean; limit?: number; timeoutMs?: number },
+  ): Promise<unknown[]> {
     if (this.deps.scheduler.has(id)) {
-      return this.deps.scheduler.readStream(id, opts)
+      const fresh = opts?.fresh ?? (params.fresh === true || params.refresh === true)
+      const rawLimit = opts?.limit ?? (typeof params.limit === 'number' ? params.limit : undefined)
+      return this.deps.scheduler.readStream(id, {
+        signal: opts?.signal,
+        fresh,
+        limit: rawLimit,
+        timeoutMs: opts?.timeoutMs,
+      })
     }
     const manifest = this.deps.registry.get(id)
     if (!manifest) throw new Error(`Unknown id: ${id}`)
     validateParams(manifest.params_schema, params) // throws before any fetch
-    const { items, errors } = await this.deps.scheduler.readSourceNormalized(id, params, opts)
+    const { items, errors } = await this.deps.scheduler.readSourceNormalized(id, params, {
+      signal: opts?.signal,
+      timeoutMs: opts?.timeoutMs,
+    })
     // errors 只含真实失败（declined = 空结果直接成功，不落 errors），首个即抛——
     // 与旧 readSource 的 throw 行为对齐，不让 agent 拿到"空数组"伪装的成功。
     if (errors.length > 0) throw new Error(`${id}: ${errors[0].reason}`)

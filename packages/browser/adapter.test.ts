@@ -63,6 +63,20 @@ describe('BrowserAdapter', () => {
   it('has id "browser"', () => {
     expect(new BrowserAdapter(stub).id).toBe('browser')
   })
+
+  it('aborts promptly when ctx.signal fires even if the underlying renderer hangs', async () => {
+    const hung: PageRenderer = {
+      render: () => new Promise(() => {}),
+    }
+    const a = new BrowserAdapter(hung)
+    const ctrl = new AbortController()
+    setTimeout(() => ctrl.abort(new Error('render deadline exceeded')), 25)
+    const t0 = performance.now()
+    await expect(
+      a.fetch({ url: 'https://hung.example.com' }, manifest, { runtimeConfig: {}, signal: ctrl.signal }),
+    ).rejects.toThrow(/render deadline exceeded/)
+    expect(performance.now() - t0).toBeLessThan(500)
+  })
 })
 
 describe('BrowserAdapter — track_changes', () => {

@@ -3,7 +3,7 @@ import { detectWsl, translateToWindowsPath } from '../../capabilities/desktop/sr
 import { derivePathParams } from '../replay/path-params.ts'
 
 export interface ParamSpec {
-  type?: 'string' | 'number' | 'boolean'
+  type?: 'string' | 'number' | 'boolean' | 'array'
   required?: boolean
   description?: string
   /** 可选参数缺席时的值；只有动作 recipe 的执行路线（`materializeParams`）会补它，校验这里不看。 */
@@ -46,8 +46,14 @@ export function validateParams(
     if (spec.required && (val === undefined || val === null)) {
       throw new Error(`Missing required param "${key}"`)
     }
-    if (val !== undefined && val !== null && spec.type && typeof val !== spec.type) {
-      throw new Error(`Param "${key}" must be ${spec.type}, got ${typeof val}`)
+    if (val !== undefined && val !== null && spec.type) {
+      if (spec.type === 'array') {
+        if (!Array.isArray(val)) {
+          throw new Error(`Param "${key}" must be array, got ${typeof val}`)
+        }
+      } else if (typeof val !== spec.type) {
+        throw new Error(`Param "${key}" must be ${spec.type}, got ${typeof val}`)
+      }
     }
   }
 }

@@ -25,3 +25,43 @@
       type: number
       required: false
       description: optional maximum number of recent feed entries to return
+
+- id: catalog-diff
+  adapter: catalog-diff
+  title: 通用 JSON 列表增量监控（Catalog Diff）
+  description: 定时拉取公开 JSON 列表/目录接口并做结构化增量比对。首次抓取返回按时间倒序最新的 initial_limit 条（默认 10），之后每轮仅产出新增或变更记录（自动去重、不刷屏旧历史）。不依赖浏览器与设备。
+  topics: [json, api, catalog, diff, monitor, 增量, 监控, 列表]
+  categories: [fallback, news, data]
+  example_queries: []
+  capabilities: [timeline]
+  provides: [generic-json-catalog]
+  key_param: url
+  priority: 55
+  auth:
+    type: none
+  cadence_hint_seconds: 3600
+  params_schema:
+    url:
+      type: string
+      required: true
+      description: the public HTTP(S) JSON endpoint URL returning an array or object containing a record array
+    id_field:
+      type: string
+      required: false
+      description: optional field name or dot-path used as the stable identity key for each record (e.g. id, slug, meta.id)
+    json_path:
+      type: string
+      required: false
+      description: optional JSONPath expression to locate the record array (e.g. $.data.items) or project compared fields
+    ignore_fields:
+      type: array
+      required: false
+      description: optional list of volatile field names stripped before change detection
+    user_agent:
+      type: string
+      required: false
+      description: optional custom User-Agent header
+    initial_limit:
+      type: number
+      required: false
+      description: optional maximum number of most-recent records emitted on the initial harvest (default 10)
