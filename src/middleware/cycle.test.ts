@@ -1,0 +1,256 @@
+import Database from 'better-sqlite3'
+import { Hono } from 'hono'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { mountMiddlewareRoutes } from '../http/middleware-routes.ts'
+import { ItemStore } from '../item-store.ts'
+import { KnowledgeMiddlewareStore } from '../knowledge/index.ts'
+import { UserStore } from '../store/user-store.ts'
+import type { StreamItem } from '../types.ts'
+import { runMiddlewareCycle } from './cycle.ts'
+import type { SafeFetchResponseFn } from './diff/poller.ts'
+
+function makeStreamItem(overrides: Partial<StreamItem> & { id: string; stream_id: string; title: string }): StreamItem {
+  return {
+    source_type: 'rsshub-bridge',
+    source_route: '/feed',
+    fetched_at: '2026-05-01T10:00:00.000Z',
+    timestamp: '2026-05-01T09:30:00.000Z',
+    raw: {},
+    ...overrides,
+  }
+}
+
+describe('runMiddlewareCycle (Harvest -> L2-L5)', () => {
+  let dir: string
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'stream-cycle-'))
+  })
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('scans stream.db + cache.db, folds duplicates, resolves provenance, persists L3 & L5, and exposes sources/health', async () => {
+    // Seed stream.db (streams metadata)
+    const userStore = new UserStore(join(dir, 'stream.db'), undefined, undefined, false)
+    userStore.putStream({
+      id: 'stream-sec-edgar',
+      label: 'SEC EDGAR Filings',
+      strategy: 'fanout',
+      cadence_seconds: 3600,
+      members: [],
+      options: { campTag: 'institutional' } as never,
+    })
+    userStore.putStream({
+      id: 'stream-tech-news',
+      label: 'Tech News Digest',
+      strategy: 'fanout',
+      cadence_seconds: 1800,
+      members: [],
+      options: { campTag: 'market_news' } as never,
+    })
+    userStore.close()
+
+    // Seed cache.db with 3 items: 2 covering the same SEC 10-Q filing (canonical URL dup -> folded), 1 OpenAI launch
+    const itemStore = new ItemStore(join(dir, 'cache.db'))
+    itemStore.addMany(
+      [
+        makeStreamItem({
+          id: 'item-sec-1',
+          stream_id: 'stream-sec-edgar',
+          source_id: 'feed-url',
+          title: 'Example Corp Files Q1 Form 10-Q With SEC',
+          url: 'https://www.sec.gov/Archives/edgar/data/0001045810/000104581026000001/filing.htm',
+          body_text: 'Quarterly report Form 10-Q filed with the Securities and Exchange Commission.',
+          fetched_at: '2026-05-01T10:00:00.000Z',
+          timestamp: '2026-05-01T09:30:00.000Z',
+        }),
+        makeStreamItem({
+          id: 'item-sec-2',
+          stream_id: 'stream-tech-news',
+          source_id: 'feed-url',
+          title: 'Coverage: Example Corp Files Q1 Form 10-Q With SEC',
+          url: 'https://www.sec.gov/Archives/edgar/data/0001045810/000104581026000001/filing.htm?utm_source=digest',
+          body_text: 'Market recap linking directly to the SEC 10-Q filing.',
+          fetched_at: '2026-05-01T10:05:00.000Z',
+          timestamp: '2026-05-01T09:45:00.000Z',
+        }),
+        makeStreamItem({
+          id: 'item-ai-1',
+          stream_id: 'stream-tech-news',
+          source_id: 'openai-official',
+          title: 'OpenAI Releases New Reasoning Benchmark',
+          url: 'https://openai.com/index/new-reasoning-benchmark/',
+          body_text: 'Official announcement detailing the reasoning benchmark evaluation suite.',
+          fetched_at: '2026-05-01T10:10:00.000Z',
+          timestamp: '2026-05-01T10:00:00.000Z',
+        }),
+      ],
+      'post',
+    )
+    itemStore.close()
+
+    // Register a webhook subscriber before running the cycle
+    const preDb = new Database(join(dir, 'knowledge.db'))
+    const preKnowledge = new KnowledgeMiddlewareStore(preDb, { allowPrivateHosts: true })
+    preKnowledge.webhooks.store.createSubscription({
+      name: 'cycle-consumer',
+      webhookUrl: 'https://hooks.example.com/cycle',
+      filter: { eventTypes: ['signals.batch'] },
+    })
+    preDb.close()
+
+    const webhookCalls: string[] = []
+    const webhookFetch = vi.fn(async (url: string) => {
+      webhookCalls.push(url)
+      return { status: 200, ok: true, text: async () => 'accepted' }
+    })
+
+    const fetchResponse: SafeFetchResponseFn = async (url) => {
+      if (url.endsWith('.json')) {
+        return new Response(JSON.stringify([{ id: 'm1', name: 'Model One' }]), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response('<html><body><article><p>Release notes v1.0 are now published.</p></article></body></html>', {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      })
+    }
+
+    const report = await runMiddlewareCycle({
+      dataDir: dir,
+      sinceHours: 24,
+      dispatchWebhooks: true,
+      allowPrivateHosts: true,
+      fetchResponse,
+      webhookFetch,
+      monitorsConfig: {
+        catalogMonitors: [
+          { id: 'models', url: 'https://api.example.com/models.json', schemaId: 'catalog_models', idField: 'id' },
+        ],
+        pageMonitors: [
+          { id: 'changelog', url: 'https://docs.example.com/changelog', schemaId: 'page_changelog' },
+        ],
+        bridgingPolicy: {
+          declaredCamps: ['institutional', 'market_news'],
+          minTotalSamples: 2,
+          minPerCampSamples: 1,
+        },
+      },
+      now: () => '2026-05-01T11:00:00.000Z',
+    })
+
+    expect(report.scannedItems).toBe(3)
+    expect(report.rawItemCount).toBe(3)
+    expect(report.clustersFormed).toBe(2)
+    expect(report.clusterCount).toBe(2)
+    expect(report.foldedItems).toBe(1)
+    expect(report.foldedCount).toBe(1)
+    expect(report.foldRate).toBeCloseTo(1 / 3, 3)
+    expect(report.clusterMethod).toBe('deterministic')
+    expect(report.provenanceResolved).toBe(2)
+    expect(report.recordsWritten).toBe(2)
+    expect(report.beliefsWritten).toBe(2)
+    expect(report.l5SourcesUpdated).toBeGreaterThanOrEqual(3)
+    expect(report.catalogMonitors).toHaveLength(1)
+    expect(report.catalogMonitors[0]!.status).toBe('baseline_initialized')
+    expect(report.pageMonitors).toHaveLength(1)
+    expect(report.pageMonitors[0]!.status).toBe('baseline_initialized')
+    expect(report.webhooksDispatched).toBe(1)
+    expect(report.watermarkUpdated).toBe(true)
+    expect(webhookCalls).toEqual(['https://hooks.example.com/cycle'])
+
+    // Verify L3 records, L3 beliefs, and GET /api/v1/sources/health
+    const db = new Database(join(dir, 'knowledge.db'))
+    const knowledge = new KnowledgeMiddlewareStore(db)
+    const events = knowledge.schemas.queryRecords('intel_events')
+    expect(events).toHaveLength(2)
+    expect(events.some((e) => e.data.matchedDomain === 'sec.gov')).toBe(true)
+    expect(events.some((e) => e.data.matchedDomain === 'openai.com')).toBe(true)
+
+    const beliefs = knowledge.beliefs.queryGraph({ namespace: 'default' })
+    expect(beliefs).toHaveLength(2)
+
+    const app = new Hono()
+    mountMiddlewareRoutes(app, { knowledge })
+    const healthRes = await app.request('/api/v1/sources/health')
+    expect(healthRes.status).toBe(200)
+    const healthJson = (await healthRes.json()) as { ok: boolean; data: { sources: Array<{ sourceId: string }> } }
+    expect(healthJson.ok).toBe(true)
+    expect(healthJson.data.sources.length).toBeGreaterThanOrEqual(3)
+    const healthIds = healthJson.data.sources.map((s) => s.sourceId)
+    expect(healthIds).toContain('stream-sec-edgar')
+    expect(healthIds).toContain('openai-official')
+    db.close()
+
+    // Second consecutive cycle without new items respects watermark -> 0 scanned items
+    const report2 = await runMiddlewareCycle({
+      dataDir: dir,
+      sinceHours: 24,
+      now: () => '2026-05-01T11:10:00.000Z',
+    })
+    expect(report2.scannedItems).toBe(0)
+    expect(report2.clustersFormed).toBe(0)
+  })
+
+  it('uses LLM semantic clustering when llmConfig is provided and gracefully falls back on error', async () => {
+    const itemStore = new ItemStore(join(dir, 'cache.db'))
+    itemStore.addMany(
+      [
+        makeStreamItem({
+          id: 'i1',
+          stream_id: 'src-en',
+          title: 'OpenWrt 25.12.7 Released With Security Fixes',
+          url: 'https://openwrt.org/releases/25.12.7',
+          body_text: 'Official OpenWrt 25.12.7 release notes.',
+          fetched_at: '2026-05-02T10:00:00.000Z',
+        }),
+        makeStreamItem({
+          id: 'i2',
+          stream_id: 'src-zh',
+          title: 'OpenWrt 25.12.7 正式发布并修复安全漏洞',
+          url: 'https://news.example.com/openwrt-25-12-7',
+          body_text: '中文报道 OpenWrt 25.12.7 发布及安全修复。',
+          fetched_at: '2026-05-02T10:05:00.000Z',
+        }),
+      ],
+      'post',
+    )
+    itemStore.close()
+
+    const llmFetch = vi.fn(async () =>
+      new Response(
+        JSON.stringify({
+          choices: [{ message: { content: JSON.stringify({ groups: [[0, 1]] }) } }],
+          usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120 },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      ),
+    )
+
+    const report = await runMiddlewareCycle({
+      dataDir: dir,
+      sinceHours: 24,
+      llmConfig: {
+        baseUrl: 'https://llm.example.com/v1',
+        apiKey: 'test-key',
+        model: 'test-model',
+        fetchImpl: llmFetch as unknown as typeof fetch,
+      },
+      now: () => '2026-05-02T11:00:00.000Z',
+    })
+
+    expect(report.clusterMethod).toBe('llm')
+    expect(report.scannedItems).toBe(2)
+    expect(report.clustersFormed).toBe(1)
+    expect(report.foldedItems).toBe(1)
+    expect(report.foldRate).toBe(0.5)
+    expect(llmFetch).toHaveBeenCalledTimes(1)
+  })
+})

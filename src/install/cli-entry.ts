@@ -72,6 +72,13 @@ if (opts.command && opts.command.kind !== 'serve') {
       port: opts.port,
       dataDir: opts.dataDir,
     })
+  } else if (opts.command.kind === 'cycle') {
+    const { runCycleCommand } = await import('./middleware-cli.ts')
+    process.exitCode = await runCycleCommand(opts.command, {
+      env: process.env,
+      port: opts.port,
+      dataDir: opts.dataDir,
+    })
   } else if (opts.command.kind === 'skills-install') {
     const { runSkillsInstallCommand } = await import('./middleware-cli.ts')
     process.exitCode = await runSkillsInstallCommand(opts.command, {

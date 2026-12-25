@@ -53,6 +53,17 @@ export type CliCommand =
       token?: string
     }
   | { kind: 'doctor'; url?: string; token?: string; json: boolean }
+  | {
+      kind: 'cycle'
+      monitorsFile?: string
+      sinceHours: number
+      llmBaseUrl?: string
+      llmModel?: string
+      llmApiKeyFile?: string
+      dispatchWebhooks: boolean
+      dryRun: boolean
+      json: boolean
+    }
   | { kind: 'skills-install'; url?: string; token?: string; hosts?: SkillHost[]; json: boolean }
   | { kind: 'add'; name: string; version?: string; restart?: RestartFlag }
   | { kind: 'remove'; name: string; restart?: RestartFlag }
@@ -77,6 +88,7 @@ const SUBCOMMANDS = [
   'read',
   'query',
   'doctor',
+  'cycle',
   'skills',
   'add',
   'remove',
@@ -471,6 +483,68 @@ export function parseCliArgs(argv: string[]): CliOptions {
           ...(token ? { token } : {}),
           json,
         }
+      } else if (a === 'cycle') {
+        let monitorsFile: string | undefined
+        let sinceHours = 24
+        let llmBaseUrl: string | undefined
+        let llmModel: string | undefined
+        let llmApiKeyFile: string | undefined
+        let dispatchWebhooks = false
+        let dryRun = false
+        let json = false
+        let bad = false
+        while (i + 1 < argv.length) {
+          const raw = argv[i + 1]!
+          const [f, inl] = splitFlag(raw)
+          if (f === '--dispatch-webhooks') { dispatchWebhooks = true; i++; continue }
+          if (f === '--dry-run') { dryRun = true; i++; continue }
+          if (f === '--json') { json = true; i++; continue }
+          if (
+            f === '--data'
+            || f === '--data-dir'
+            || f === '--monitors-file'
+            || f === '--since-hours'
+            || f === '--llm-base-url'
+            || f === '--llm-model'
+            || f === '--llm-api-key-file'
+          ) {
+            const val = inl ?? argv[i + 2]
+            if (!val || (inl === undefined && val.startsWith('-'))) {
+              out.error = `${f} 需要一个值`
+              bad = true
+              break
+            }
+            if (f === '--data' || f === '--data-dir') out.dataDir = resolve(val)
+            else if (f === '--monitors-file') monitorsFile = resolve(val)
+            else if (f === '--llm-base-url') llmBaseUrl = val
+            else if (f === '--llm-model') llmModel = val
+            else if (f === '--llm-api-key-file') llmApiKeyFile = resolve(val)
+            else if (f === '--since-hours') {
+              const n = Number(val)
+              if (!Number.isFinite(n) || n <= 0) {
+                out.error = '--since-hours 必须是正数'
+                bad = true
+                break
+              }
+              sinceHours = n
+            }
+            i += inl === undefined ? 2 : 1
+            continue
+          }
+          break
+        }
+        if (bad) continue
+        out.command = {
+          kind: 'cycle',
+          ...(monitorsFile ? { monitorsFile } : {}),
+          sinceHours,
+          ...(llmBaseUrl ? { llmBaseUrl } : {}),
+          ...(llmModel ? { llmModel } : {}),
+          ...(llmApiKeyFile ? { llmApiKeyFile } : {}),
+          dispatchWebhooks,
+          dryRun,
+          json,
+        }
       } else if (a === 'skills') {
         const verb = argv[i + 1]
         if (verb !== 'install') {
@@ -689,6 +763,11 @@ Usage:
   stream doctor [--url <baseUrl>] [--token <tok>] [--json]
                                             Check Node 20+, /api/health (browserBackend), knowledge.db,
                                             api-token, and any-use relay reachability
+  stream cycle [--data-dir <dir>] [--monitors-file <path>] [--since-hours <n>]
+               [--llm-base-url <url>] [--llm-model <model>] [--llm-api-key-file <path>]
+               [--dispatch-webhooks] [--dry-run] [--json]
+                                            Run one L2–L5 middleware batch cycle (harvest -> attribution/
+                                            clustering -> L3 knowledge.db + L5 health -> monitors -> webhooks)
   stream skills install [--url <baseUrl>] [--token <tok>] [--hosts claude-code,codex] [--json]
                                             Install Stream agent skills (POST /api/skills/install or local fallback)
   stream add <pkg>[@<ver>] [--restart|--no-restart]

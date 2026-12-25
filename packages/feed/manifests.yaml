@@ -17,3 +17,7 @@
       type: string
       required: true
       description: the RSS 2.0 or Atom feed URL (the feed document itself, not a page)
+    user_agent:
+      type: string
+      required: false
+      description: optional custom User-Agent header for feeds that require caller identification (e.g. SEC EDGAR)
