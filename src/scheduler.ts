@@ -229,10 +229,21 @@ interface CacheEntry {
 export const DEFAULT_CACHE_TTL_MS = 300_000   // 5 min floor
 const MAX_CACHE_TTL_MS = 86_400_000    // 24h ceiling
 const LOCK_TIMEOUT_MS = 60_000
+/** Default hard wall-clock budget for a single live `stream_read` / `readStream` / `readSourceNormalized` call. */
+export const DEFAULT_READ_STREAM_TIMEOUT_MS = 15_000
+/** Default entry cap for a cold/refresh `readStream` call when the stream has no incrementalLimit. */
+export const DEFAULT_READ_STREAM_LIMIT = 50
 
 /** Sentinel for "the in-flight fetch we were waiting on hung" — rethrown as-is, while a
  *  real fetch failure makes the waiter retry with its own fetch instead. */
 class CacheLockTimeoutError extends Error {}
+
+function abortErrorFrom(signal: AbortSignal, fallbackMessage: string): Error {
+  const reason = signal.reason
+  if (reason instanceof Error) return reason
+  if (typeof reason === 'string' && reason) return new Error(reason)
+  return new Error(fallbackMessage)
+}
 
 export class CacheLayer {
   private readonly store = new Map<string, CacheEntry>()
@@ -290,7 +301,16 @@ export class CacheLayer {
    * fake empty for the whole TTL, and every tick in the window would look like a legitimate
    * cache hit — which is exactly what the collection-replace guard must not be fed.
    */
-  async fetchOrWait(key: string, ttlMs: number, fetchFn: () => Promise<unknown[]>, opts?: { fresh?: boolean; cacheable?: () => boolean }): Promise<unknown[]> {
+  async fetchOrWait(
+    key: string,
+    ttlMs: number,
+    fetchFn: () => Promise<unknown[]>,
+    opts?: { fresh?: boolean; cacheable?: () => boolean; signal?: AbortSignal },
+  ): Promise<unknown[]> {
+    const signal = opts?.signal
+    if (signal?.aborted) {
+      throw abortErrorFrom(signal, `[cache] aborted for key ${key}`)
+    }
     if (!opts?.fresh) {
       const hit = this.get(key)
       if (hit) return hit
@@ -299,9 +319,9 @@ export class CacheLayer {
     const existing = this.locks.get(key)
     if (existing) {
       try {
-        return await this.withLockTimeout(existing, key)
+        return await this.withLockTimeout(existing, key, signal)
       } catch (e) {
-        if (e instanceof CacheLockTimeoutError) throw e
+        if (e instanceof CacheLockTimeoutError || signal?.aborted) throw e
         return this.fetchOrWait(key, ttlMs, fetchFn, opts)
       }
     }
@@ -315,17 +335,45 @@ export class CacheLayer {
       throw err
     })
     this.locks.set(key, promise)
-    return promise
+    if (!signal) return promise
+    // Prevent unhandled rejection if the initiating caller aborts before `promise` settles.
+    promise.catch(() => {})
+    return this.raceWithAbort(promise, signal, `[cache] aborted for key ${key}`)
   }
 
-  /** Bound a waiter by lockTimeoutMs so a hung upstream can't strand every joiner forever. */
-  private withLockTimeout(p: Promise<unknown[]>, key: string): Promise<unknown[]> {
+  private raceWithAbort(p: Promise<unknown[]>, signal: AbortSignal, fallbackMessage: string): Promise<unknown[]> {
+    if (signal.aborted) return Promise.reject(abortErrorFrom(signal, fallbackMessage))
     return new Promise((resolve, reject) => {
-      const t = setTimeout(() => reject(new CacheLockTimeoutError(`[cache] lock timeout for key ${key}`)), this.lockTimeoutMs)
-      t.unref?.()
+      const onAbort = () => reject(abortErrorFrom(signal, fallbackMessage))
+      signal.addEventListener('abort', onAbort, { once: true })
       p.then(
-        (v) => { clearTimeout(t); resolve(v) },
-        (e) => { clearTimeout(t); reject(e) },
+        (v) => { signal.removeEventListener('abort', onAbort); resolve(v) },
+        (e) => { signal.removeEventListener('abort', onAbort); reject(e) },
+      )
+    })
+  }
+
+  /** Bound a waiter by lockTimeoutMs and caller AbortSignal so a hung upstream can't strand joiners. */
+  private withLockTimeout(p: Promise<unknown[]>, key: string, signal?: AbortSignal): Promise<unknown[]> {
+    if (signal?.aborted) return Promise.reject(abortErrorFrom(signal, `[cache] aborted while waiting on key ${key}`))
+    return new Promise((resolve, reject) => {
+      const cleanup = () => {
+        clearTimeout(t)
+        signal?.removeEventListener('abort', onAbort)
+      }
+      const onAbort = () => {
+        cleanup()
+        reject(abortErrorFrom(signal!, `[cache] aborted while waiting on key ${key}`))
+      }
+      const t = setTimeout(() => {
+        cleanup()
+        reject(new CacheLockTimeoutError(`[cache] lock timeout for key ${key}`))
+      }, this.lockTimeoutMs)
+      t.unref?.()
+      signal?.addEventListener('abort', onAbort, { once: true })
+      p.then(
+        (v) => { cleanup(); resolve(v) },
+        (e) => { cleanup(); reject(e) },
       )
     })
   }
@@ -534,6 +582,7 @@ export class Scheduler {
           runtimeConfig: this.opts.runtimeConfigFor?.(manifest) ?? {},
           signal,
           userInitiated,
+          readOnly: !recordHealth,
         }))
         const normalized = Array.isArray(got) ? got : got.items
         if (!Array.isArray(got)) {
@@ -602,7 +651,7 @@ export class Scheduler {
     // 下一次调用者。顺带把动作闸的裂缝一起补了——闸只在 `adapter.fetch` 真的被调用时才生效
     // （见 ActionRecipeBlockedError 头注），缓存命中会绕开这次调用；不缓存动作结果 = 没有
     // 命中可言，闸永远跑得到。
-    }, { fresh: fresh || userInitiated || noCache, cacheable: () => authoritative && !userInitiated && !noCache })
+    }, { fresh: fresh || userInitiated || noCache, cacheable: () => authoritative && !userInitiated && !noCache, signal })
     probe?.mark(ranFetch ? 'fetch' : 'fetch(cache)')
     const route = manifest.route ?? (src.params.route as string | undefined) ?? manifest.id
     return { manifest, route, items, title, pagination, cacheHit: !ranFetch, authoritative }
@@ -900,6 +949,13 @@ export class Scheduler {
       }
       this.backoff.delete(key)
       const { manifest, route, items, title, pagination: memberPagination, cacheHit, authoritative } = o.ok!
+      // Mirror policy-limited tick results under the unbound member cache key so non-fresh
+      // readStream() callers (when itemStore is absent) reuse the warm tick cache instead of missing.
+      if (authoritative && !hasManualParams && limit != null && o.member.params.limit === undefined) {
+        const baseKey = buildCacheKey(manifest.adapter, this.getSourceId(o.member), o.member.params)
+        const baseTtl = Math.min(CacheLayer.ttlFromCadence(manifest.cadence_hint_seconds), ttlCapMs)
+        this.cache.set(baseKey, items, baseTtl)
+      }
       if (firstTitle === undefined && title) firstTitle = title
       else if (firstTitle === undefined) rawForInference.push(...items)
       if (memberPagination !== undefined) pagination = memberPagination
@@ -1007,6 +1063,11 @@ export class Scheduler {
           noCache: hasManualParams,
           probe,
         })
+        if (authoritative && !hasManualParams && limit != null && stream.sources[i].params.limit === undefined) {
+          const baseKey = buildCacheKey(manifest.adapter, this.getSourceId(stream.sources[i]), stream.sources[i].params)
+          const baseTtl = Math.min(CacheLayer.ttlFromCadence(manifest.cadence_hint_seconds), ttlCapMs)
+          this.cache.set(baseKey, items, baseTtl)
+        }
         const res = await this.persistHarvest(
           stream.id, stream, src, manifest, route, items, vaultDir, probe, authoritative, hasManualParams,
         )
@@ -1121,13 +1182,71 @@ export class Scheduler {
     }
   }
 
-  /** Fetch a named stream's merged items without persisting (for MCP read). */
-  async readStream(streamId: string, opts: { signal?: AbortSignal } = {}): Promise<unknown[]> {
+  /**
+   * Read a named stream's items (for MCP `stream_read`).
+   *
+   * - Fast path (default, `!opts.fresh`): when `itemStore` already has harvested items for this
+   *   stream, return them immediately in milliseconds (no external fetch, no contention with
+   *   unrelated slow/hung streams).
+   * - Cold / explicit-refresh path (`opts.fresh === true` or no stored items yet): fetch member
+   *   sources CONCURRENTLY with a strict combined deadline (`opts.timeoutMs`, default 15s) and
+   *   bounded `limit` so a cold read or hung member (e.g. `browser-page`) can never stall
+   *   unrelated streams or hang until client timeout.
+   */
+  async readStream(
+    streamId: string,
+    opts: { signal?: AbortSignal; fresh?: boolean; limit?: number; timeoutMs?: number } = {},
+  ): Promise<unknown[]> {
     const stream = this.streams.get(streamId)
     if (!stream) throw new Error(`Unknown stream: ${streamId}`)
+    const requestedLimit =
+      opts.limit != null && Number.isFinite(opts.limit) && opts.limit > 0 ? Math.floor(opts.limit) : undefined
+    const effectiveLimit = requestedLimit ?? stream.harvest?.incrementalLimit ?? DEFAULT_READ_STREAM_LIMIT
+
+    if (!opts.fresh && this.opts.itemStore) {
+      const stored = this.opts.itemStore.recent({ stream: streamId, limit: effectiveLimit })
+      if (stored.length > 0) return stored
+    }
+
+    const timeoutMs = opts.timeoutMs ?? DEFAULT_READ_STREAM_TIMEOUT_MS
+    const timeoutSignal = AbortSignal.timeout(timeoutMs)
+    const combinedSignal = opts.signal ? AbortSignal.any([opts.signal, timeoutSignal]) : timeoutSignal
+
+    const outcomes = await Promise.allSettled(
+      stream.sources.map(async (src) => {
+        if (!opts.fresh) {
+          const sourceId = this.getSourceId(src)
+          const manifest = this.opts.registry.get(sourceId)
+          if (manifest) {
+            const warm = this.cache.get(buildCacheKey(manifest.adapter, sourceId, src.params))
+            if (warm) return warm
+          }
+        }
+        const boundedSrc =
+          src.params.limit === undefined ? this.bindLimit(src, effectiveLimit) : src
+        const got = await this.fetchSource(boundedSrc, { signal: combinedSignal, fresh: opts.fresh })
+        return got.items
+      }),
+    )
+
     const merged: unknown[] = []
-    for (const src of stream.sources) merged.push(...(await this.fetchSource(src, { signal: opts.signal })).items)
-    return merged
+    let firstError: unknown
+    let succeeded = 0
+    for (const outcome of outcomes) {
+      if (outcome.status === 'fulfilled') {
+        succeeded++
+        merged.push(...outcome.value)
+      } else if (firstError === undefined) {
+        firstError = outcome.reason
+      }
+    }
+    if (succeeded === 0 && firstError !== undefined) {
+      if (timeoutSignal.aborted && !opts.signal?.aborted) {
+        throw new Error(`[stream_read] ${streamId}: timed out after ${timeoutMs}ms`)
+      }
+      throw firstError
+    }
+    return requestedLimit !== undefined ? merged.slice(0, requestedLimit) : merged
   }
 
   /**
@@ -1173,17 +1292,20 @@ export class Scheduler {
   async readSourceNormalized(
     sourceId: string,
     params: Record<string, unknown> = {},
-    opts: { signal?: AbortSignal } = {},
+    opts: { signal?: AbortSignal; timeoutMs?: number } = {},
   ): Promise<PreviewResult> {
     const parsed = parseSourceId(sourceId)
     const items: StoredItem[] = []
     const errors: PreviewError[] = []
+    const timeoutMs = opts.timeoutMs ?? DEFAULT_READ_STREAM_TIMEOUT_MS
+    const timeoutSignal = AbortSignal.timeout(timeoutMs)
+    const combinedSignal = opts.signal ? AbortSignal.any([opts.signal, timeoutSignal]) : timeoutSignal
     await this.normalizeInto(
       sourceId,
       () =>
         this.fetchSource(
           { plugin_id: parsed.plugin_id, source_template_id: parsed.source_template_id, params },
-          { fresh: true, signal: opts.signal },
+          { fresh: true, signal: combinedSignal },
         ),
       items,
       errors,

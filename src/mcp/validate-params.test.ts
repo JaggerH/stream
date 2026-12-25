@@ -19,6 +19,13 @@ describe('validateParams', () => {
   it('ignores absent optional params', () => {
     expect(() => validateParams(schema, { uid: '42' })).not.toThrow()
   })
+
+  it('validates array params via Array.isArray', () => {
+    const arrSchema = { ignore_fields: { type: 'array' } }
+    expect(() => validateParams(arrSchema, { ignore_fields: ['updatedAt', 'views'] })).not.toThrow()
+    expect(() => validateParams(arrSchema, { ignore_fields: 'updatedAt' })).toThrow(/array/)
+    expect(() => validateParams(arrSchema, { ignore_fields: { a: 1 } })).toThrow(/array/)
+  })
 })
 
 describe('materializeParams', () => {

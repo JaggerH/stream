@@ -6,6 +6,7 @@ import { BuiltinAdapter } from '../../adapters/builtin/adapter.ts'
 import { RssHubAdapter } from '../../rsshub-adapter.ts'
 import { BrowserAdapter } from '../../../packages/browser/adapter.ts'
 import { FeedAdapter } from '../../../packages/feed/adapter.ts'
+import { CatalogDiffAdapter } from '../../../packages/feed/catalog-diff-adapter.ts'
 import { ReplayAdapter, sessionOutcomeToItems, facilityOf } from '../../adapters/replay/adapter.ts'
 import { makeFileRecipeStore, makeRecipePackageStore } from '../../replay/recipe-store.ts'
 import { ledgerIdsFrom } from '../../replay/feed-ledger.ts'
@@ -128,11 +129,28 @@ export const adaptersPlugin = {
       // 通用兜底档：把一个公开 URL 渲染出来。渲染发生在用户自己的 Chrome 里（和采集同一个浏览器、
       // 同一条中继）——不另起浏览器，所以也得先确认它在。开的是后台标签，读完即关。
       ['browser', new BrowserAdapter({
-        render: async (url) => {
-          await ensureHarvestBrowser()
-          const tab = await transport.launcher.launch(url, 'domcontentloaded')
+        render: async (url, opts) => {
+          const timeout = AbortSignal.timeout(20_000)
+          const signal = opts?.signal ? AbortSignal.any([opts.signal, timeout]) : timeout
+          const race = <T,>(p: Promise<T>): Promise<T> => {
+            if (signal.aborted) {
+              p.catch(() => {})
+              return Promise.reject(new Error(`[browser] ${url}: render timed out or aborted`))
+            }
+            p.catch(() => {})
+            return new Promise<T>((resolve, reject) => {
+              const onAbort = () => reject(new Error(`[browser] ${url}: render timed out or aborted`))
+              signal.addEventListener('abort', onAbort, { once: true })
+              p.then(
+                (v) => { signal.removeEventListener('abort', onAbort); resolve(v) },
+                (e) => { signal.removeEventListener('abort', onAbort); reject(e) },
+              )
+            })
+          }
+          await race(ensureHarvestBrowser())
+          const tab = await race(transport.launcher.launch(url, 'domcontentloaded'))
           try {
-            const read = async (expr: string) => String((await transport.evaluate(tab.rawPage, expr)) ?? '')
+            const read = async (expr: string) => String((await race(transport.evaluate(tab.rawPage, expr))) ?? '')
             return {
               url,
               title: await read('document.title'),
@@ -140,13 +158,16 @@ export const adaptersPlugin = {
               html: await read('document.documentElement.outerHTML'),
             }
           } finally {
-            await tab.close()
+            await tab.close().catch(() => {})
           }
         },
       })],
       // 通用订阅档：直接订一个 RSS / Atom 地址。服务端自己拉取解析（和 favicon / 正文抽取同一
       // 条守卫通道），不依赖浏览器与设备；条目身份用 feed 自己的 per-entry guid/id，新条目即新条。
       ['feed', new FeedAdapter()],
+      // 通用 JSON 列表增量监控档：服务端直接拉取 JSON 数组端点，首轮取最新 initial_limit 条，
+      // 后续轮次仅通过 catalog-diff 产出新增/变更记录（快照落盘避免重启重刷）。
+      ['catalog-diff', new CatalogDiffAdapter({ snapshotDir: join(dataDir, 'catalog-diff-snapshots') })],
       ['replay', new ReplayAdapter({
         fetch: config.deviceFetch.send,
         // 分层查找:包内 recipe(builtin+user, user 覆盖)优先,miss 落回 legacy 平铺 <sourceId>.json。

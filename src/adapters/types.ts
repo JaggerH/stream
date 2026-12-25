@@ -23,6 +23,12 @@ export interface SourceExecutionContext {
    * 漏声明会当场报错、不会静默放行——这是刻意的，防的是"忘了标"比"标错了"更隐蔽的那种错。
    */
   userInitiated?: boolean
+  /**
+   * True for ad-hoc reads / previews (`recordHealth === false`, e.g. `stream_read` of a source,
+   * `previewSource`, or disk-mode reads) where stateful adapters must NOT advance persisted
+   * diff baselines or write to disk. False/undefined for scheduled ticks and standalone tests.
+   */
+  readOnly?: boolean
 }
 
 export interface AdapterPagination {
