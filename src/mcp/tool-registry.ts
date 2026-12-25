@@ -73,10 +73,12 @@ export interface ToolProgress {
 export interface ToolCallContext {
   /** 谁调的。记进这次调用建出的运行记录（`agent-runs.db` 的 `caller` 列）。 */
   caller?: string
-  /** 取消。能力包的工具透传给 `execute`；目录里的工具今天不看它。 */
+  /** 取消。能力包的工具透传给 `execute`；目录里的工具按需消费它。 */
   signal?: AbortSignal
   /** 进度回调。经 MCP 时接到 `notifications/progress`；今天还没有工具报进度，口先留着。 */
   onProgress?: (p: ToolProgress) => void
+  /** 可选硬墙钟截止（ms），供 `stream_read` 等边界护栏与回归测试覆盖默认截止。 */
+  timeoutMs?: number
 }
 
 /** 一次调用的结果：MCP `CallToolResult` 的形状，外加 `value`——工具返回的原值（MCP 那边只有它的 JSON 文本）。 */

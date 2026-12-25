@@ -14,6 +14,14 @@ async function handleStatelessMcp(
     const mcpServer = buildServer()
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined })
     await mcpServer.connect(transport)
+    const reqSignal = c.req.raw.signal
+    if (reqSignal) {
+      const onAbort = () => {
+        void transport.close().catch(() => {})
+      }
+      if (reqSignal.aborted) onAbort()
+      else reqSignal.addEventListener('abort', onAbort, { once: true })
+    }
     return await transport.handleRequest(c.req.raw)
   } catch (e) {
     // **停机窗口里的调用要干净拒绝，不能变成未捕获错误。** agent 修复/探索会话的子进程在

@@ -180,6 +180,9 @@ export interface SchedulerOpts {
     fetched: number
     written: number
   }) => void
+  /** Default hard wall-clock deadline (ms) for live `readStream` / `readSourceNormalized` calls
+   *  when callers do not pass an explicit `timeoutMs`. Defaults to `DEFAULT_READ_STREAM_TIMEOUT_MS`. */
+  readStreamTimeoutMs?: number
 }
 
 /** Structural slice of RunProbe (src/replay/recipe-probe.ts) — injected, not imported, so the
@@ -231,6 +234,8 @@ const MAX_CACHE_TTL_MS = 86_400_000    // 24h ceiling
 const LOCK_TIMEOUT_MS = 60_000
 /** Default hard wall-clock budget for a single live `stream_read` / `readStream` / `readSourceNormalized` call. */
 export const DEFAULT_READ_STREAM_TIMEOUT_MS = 15_000
+/** Outer MCP `stream_read` boundary hard wall-clock ceiling (safety net above `Scheduler.readStream`). */
+export const DEFAULT_MCP_STREAM_READ_TIMEOUT_MS = 20_000
 /** Default entry cap for a cold/refresh `readStream` call when the stream has no incrementalLimit. */
 export const DEFAULT_READ_STREAM_LIMIT = 50
 
@@ -243,6 +248,109 @@ function abortErrorFrom(signal: AbortSignal, fallbackMessage: string): Error {
   if (reason instanceof Error) return reason
   if (typeof reason === 'string' && reason) return new Error(reason)
   return new Error(fallbackMessage)
+}
+
+/** Race a promise against an AbortSignal so non-abortable awaits still settle immediately on abort. */
+function racePromiseWithSignal<T>(
+  p: Promise<T>,
+  signal: AbortSignal,
+  fallbackMessage: string,
+  onAbortHook?: () => void,
+): Promise<T> {
+  if (signal.aborted) {
+    p.catch(() => {})
+    onAbortHook?.()
+    return Promise.reject(abortErrorFrom(signal, fallbackMessage))
+  }
+  // Prevent unhandled rejection if the underlying promise rejects AFTER the signal race settled.
+  p.catch(() => {})
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      onAbortHook?.()
+      reject(abortErrorFrom(signal, fallbackMessage))
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    p.then(
+      (v) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(v)
+      },
+      (e) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(e)
+      },
+    )
+  })
+}
+
+/**
+ * Execute `fn(signal)` under an unbypassable wall-clock `Promise.race` deadline + optional
+ * caller `AbortSignal`.
+ *
+ * - Aborts the internal `AbortController` on deadline (or caller abort) so downstream fetches,
+ *   body readers, and locks cancel actively.
+ * - Races the outer promise directly so even a non-abortable / never-resolving downstream
+ *   `await` cannot stall past `timeoutMs`.
+ * - Always clears the timer in `finally` and marks it `.unref?.()` to prevent event-loop leaks.
+ */
+export async function withHardDeadline<T>(
+  timeoutMs: number,
+  label: string,
+  callerSignal: AbortSignal | undefined,
+  fn: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const effectiveTimeoutMs =
+    Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.floor(timeoutMs) : DEFAULT_READ_STREAM_TIMEOUT_MS
+  if (callerSignal?.aborted) {
+    throw abortErrorFrom(callerSignal, `${label}: aborted`)
+  }
+
+  const controller = new AbortController()
+  const timeoutErr = new Error(`${label}: timed out after ${effectiveTimeoutMs}ms`)
+  let timedOut = false
+  let rejectDeadline!: (err: Error) => void
+  let timer: ReturnType<typeof setTimeout> | undefined
+
+  const onCallerAbort = () => {
+    const err = abortErrorFrom(callerSignal!, `${label}: aborted`)
+    controller.abort(err)
+    rejectDeadline(err)
+  }
+
+  const deadlinePromise = new Promise<never>((_, reject) => {
+    rejectDeadline = reject
+    timer = setTimeout(() => {
+      timedOut = true
+      controller.abort(timeoutErr)
+      reject(timeoutErr)
+    }, effectiveTimeoutMs)
+    timer.unref?.()
+  })
+
+  callerSignal?.addEventListener('abort', onCallerAbort, { once: true })
+
+  let workPromise: Promise<T>
+  try {
+    workPromise = Promise.resolve().then(() => fn(controller.signal))
+  } catch (err) {
+    clearTimeout(timer)
+    callerSignal?.removeEventListener('abort', onCallerAbort)
+    throw err
+  }
+  // Prevent unhandled rejection if work settles with an error AFTER the deadline race rejected.
+  workPromise.catch(() => {})
+
+  try {
+    return await Promise.race([workPromise, deadlinePromise])
+  } catch (err) {
+    if (timedOut && !callerSignal?.aborted) {
+      throw timeoutErr
+    }
+    throw err
+  } finally {
+    clearTimeout(timer)
+    callerSignal?.removeEventListener('abort', onCallerAbort)
+  }
 }
 
 export class CacheLayer {
@@ -321,35 +429,33 @@ export class CacheLayer {
       try {
         return await this.withLockTimeout(existing, key, signal)
       } catch (e) {
-        if (e instanceof CacheLockTimeoutError || signal?.aborted) throw e
+        if (e instanceof CacheLockTimeoutError) {
+          // Evict a hung lock on lockTimeout so future callers are not permanently stranded.
+          if (this.locks.get(key) === existing) this.locks.delete(key)
+          throw e
+        }
+        if (signal?.aborted) throw e
         return this.fetchOrWait(key, ttlMs, fetchFn, opts)
       }
     }
 
-    const promise = fetchFn().then(items => {
+    let promise!: Promise<unknown[]>
+    promise = fetchFn().then(items => {
       if (opts?.cacheable?.() !== false) this.set(key, items, ttlMs)
-      this.locks.delete(key)
+      if (this.locks.get(key) === promise) this.locks.delete(key)
       return items
     }).catch(err => {
-      this.locks.delete(key)
+      if (this.locks.get(key) === promise) this.locks.delete(key)
       throw err
     })
     this.locks.set(key, promise)
     if (!signal) return promise
     // Prevent unhandled rejection if the initiating caller aborts before `promise` settles.
     promise.catch(() => {})
-    return this.raceWithAbort(promise, signal, `[cache] aborted for key ${key}`)
-  }
-
-  private raceWithAbort(p: Promise<unknown[]>, signal: AbortSignal, fallbackMessage: string): Promise<unknown[]> {
-    if (signal.aborted) return Promise.reject(abortErrorFrom(signal, fallbackMessage))
-    return new Promise((resolve, reject) => {
-      const onAbort = () => reject(abortErrorFrom(signal, fallbackMessage))
-      signal.addEventListener('abort', onAbort, { once: true })
-      p.then(
-        (v) => { signal.removeEventListener('abort', onAbort); resolve(v) },
-        (e) => { signal.removeEventListener('abort', onAbort); reject(e) },
-      )
+    return racePromiseWithSignal(promise, signal, `[cache] aborted for key ${key}`, () => {
+      // Initiating caller aborted (e.g. deadline): evict the potentially-hung lock so subsequent
+      // callers are not stranded behind a zombie fetch bound to an already-aborted signal.
+      if (this.locks.get(key) === promise) this.locks.delete(key)
     })
   }
 
@@ -476,7 +582,13 @@ export class Scheduler {
   }
 
   lastTickAt(id: string): string | undefined {
-    return this.lastTick.get(id)
+    const inMem = this.lastTick.get(id)
+    if (inMem) return inMem
+    const persistedMs = this.opts.loadLastHarvest?.(id)
+    if (persistedMs !== undefined && Number.isFinite(persistedMs)) {
+      return new Date(persistedMs).toISOString()
+    }
+    return undefined
   }
 
   /** Registration only installs the cadence timer. StreamService owns the explicit first tick
@@ -544,11 +656,17 @@ export class Scheduler {
     const adapter = this.opts.adapters.get(manifest.adapter)
     if (!adapter) throw new Error(`No adapter registered for "${manifest.adapter}"`)
 
-    const env = await this.opts.resolveCreds(manifest.auth)
-    await adapter.init(env)
+    if (signal?.aborted) {
+      throw abortErrorFrom(signal, `[scheduler] ${sourceId}: aborted`)
+    }
+    const race = <T,>(p: Promise<T>, step: string): Promise<T> =>
+      signal ? racePromiseWithSignal(p, signal, `[scheduler] ${sourceId}: ${step} aborted`) : p
+
+    const env = await race(this.opts.resolveCreds(manifest.auth), 'resolveCreds')
+    await race(adapter.init(env), 'adapter.init')
     if (adapter.sidecar) {
-      await adapter.sidecar.start(env)
-      if (!(await adapter.sidecar.health())) {
+      await race(adapter.sidecar.start(env), 'sidecar.start')
+      if (!(await race(adapter.sidecar.health(), 'sidecar.health'))) {
         throw new Error(`[scheduler] sidecar for adapter "${manifest.adapter}" is unhealthy`)
       }
     }
@@ -1185,13 +1303,13 @@ export class Scheduler {
   /**
    * Read a named stream's items (for MCP `stream_read`).
    *
-   * - Fast path (default, `!opts.fresh`): when `itemStore` already has harvested items for this
-   *   stream, return them immediately in milliseconds (no external fetch, no contention with
-   *   unrelated slow/hung streams).
+   * - Fast path (default, `!opts.fresh`): whenever `itemStore` already has persisted items for
+   *   this stream (regardless of in-memory `last_tick`), return them immediately in milliseconds
+   *   with zero network fetches and zero contention with unrelated slow/hung streams.
    * - Cold / explicit-refresh path (`opts.fresh === true` or no stored items yet): fetch member
-   *   sources CONCURRENTLY with a strict combined deadline (`opts.timeoutMs`, default 15s) and
-   *   bounded `limit` so a cold read or hung member (e.g. `browser-page`) can never stall
-   *   unrelated streams or hang until client timeout.
+   *   sources CONCURRENTLY under an unbypassable wall-clock `Promise.race` deadline
+   *   (`opts.timeoutMs`, default 15s) and bounded `limit` so a cold read or hung member/lock/
+   *   adapter can never stall unrelated streams or hang until client timeout.
    */
   async readStream(
     streamId: string,
@@ -1201,52 +1319,99 @@ export class Scheduler {
     if (!stream) throw new Error(`Unknown stream: ${streamId}`)
     const requestedLimit =
       opts.limit != null && Number.isFinite(opts.limit) && opts.limit > 0 ? Math.floor(opts.limit) : undefined
-    const effectiveLimit = requestedLimit ?? stream.harvest?.incrementalLimit ?? DEFAULT_READ_STREAM_LIMIT
+    const harvestLimit =
+      stream.harvest?.incrementalLimit != null &&
+      Number.isFinite(stream.harvest.incrementalLimit) &&
+      stream.harvest.incrementalLimit > 0
+        ? Math.floor(stream.harvest.incrementalLimit)
+        : undefined
+    const effectiveLimit = requestedLimit ?? harvestLimit ?? DEFAULT_READ_STREAM_LIMIT
 
     if (!opts.fresh && this.opts.itemStore) {
       const stored = this.opts.itemStore.recent({ stream: streamId, limit: effectiveLimit })
       if (stored.length > 0) return stored
     }
 
-    const timeoutMs = opts.timeoutMs ?? DEFAULT_READ_STREAM_TIMEOUT_MS
-    const timeoutSignal = AbortSignal.timeout(timeoutMs)
-    const combinedSignal = opts.signal ? AbortSignal.any([opts.signal, timeoutSignal]) : timeoutSignal
+    const rawTimeout = opts.timeoutMs ?? this.opts.readStreamTimeoutMs ?? DEFAULT_READ_STREAM_TIMEOUT_MS
+    const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? Math.floor(rawTimeout) : DEFAULT_READ_STREAM_TIMEOUT_MS
+    const label = `[stream_read] ${streamId}`
+    if (opts.signal?.aborted) {
+      throw abortErrorFrom(opts.signal, `${label}: aborted`)
+    }
 
-    const outcomes = await Promise.allSettled(
-      stream.sources.map(async (src) => {
-        if (!opts.fresh) {
-          const sourceId = this.getSourceId(src)
-          const manifest = this.opts.registry.get(sourceId)
-          if (manifest) {
-            const warm = this.cache.get(buildCacheKey(manifest.adapter, sourceId, src.params))
-            if (warm) return warm
-          }
+    const controller = new AbortController()
+    const timeoutErr = new Error(`${label}: timed out after ${timeoutMs}ms`)
+    let timedOut = false
+    let rejectOuter!: (err: Error) => void
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let fallbackTimer: ReturnType<typeof setTimeout> | undefined
+
+    const onCallerAbort = () => {
+      const err = abortErrorFrom(opts.signal!, `${label}: aborted`)
+      controller.abort(err)
+      rejectOuter(err)
+    }
+    const outerDeadline = new Promise<never>((_, reject) => {
+      rejectOuter = reject
+      timer = setTimeout(() => {
+        timedOut = true
+        controller.abort(timeoutErr)
+        // Per-member `racePromiseWithSignal` settles `Promise.allSettled` on the very next
+        // microtask (preserving any already-fulfilled sibling members). Keep a belt-and-suspenders
+        // fallback timer so even a broken runtime cannot stall the outer race.
+        fallbackTimer = setTimeout(() => reject(timeoutErr), 20)
+        fallbackTimer.unref?.()
+      }, timeoutMs)
+      timer.unref?.()
+    })
+    opts.signal?.addEventListener('abort', onCallerAbort, { once: true })
+
+    try {
+      const allMembers = Promise.allSettled(
+        stream.sources.map((src) => {
+          const memberWork = (async () => {
+            if (!opts.fresh) {
+              const sourceId = this.getSourceId(src)
+              const manifest = this.opts.registry.get(sourceId)
+              if (manifest) {
+                const warm = this.cache.get(buildCacheKey(manifest.adapter, sourceId, src.params))
+                if (warm) return warm
+              }
+            }
+            const boundedSrc =
+              src.params.limit === undefined ? this.bindLimit(src, effectiveLimit) : src
+            const got = await this.fetchSource(boundedSrc, { signal: controller.signal, fresh: opts.fresh })
+            return got.items
+          })()
+          return racePromiseWithSignal(memberWork, controller.signal, `${label}: aborted`)
+        }),
+      )
+      allMembers.catch(() => {})
+      const outcomes = await Promise.race([allMembers, outerDeadline])
+
+      const merged: unknown[] = []
+      let firstError: unknown
+      let succeeded = 0
+      for (const outcome of outcomes) {
+        if (outcome.status === 'fulfilled') {
+          succeeded++
+          merged.push(...outcome.value)
+        } else if (firstError === undefined) {
+          firstError = outcome.reason
         }
-        const boundedSrc =
-          src.params.limit === undefined ? this.bindLimit(src, effectiveLimit) : src
-        const got = await this.fetchSource(boundedSrc, { signal: combinedSignal, fresh: opts.fresh })
-        return got.items
-      }),
-    )
-
-    const merged: unknown[] = []
-    let firstError: unknown
-    let succeeded = 0
-    for (const outcome of outcomes) {
-      if (outcome.status === 'fulfilled') {
-        succeeded++
-        merged.push(...outcome.value)
-      } else if (firstError === undefined) {
-        firstError = outcome.reason
       }
-    }
-    if (succeeded === 0 && firstError !== undefined) {
-      if (timeoutSignal.aborted && !opts.signal?.aborted) {
-        throw new Error(`[stream_read] ${streamId}: timed out after ${timeoutMs}ms`)
+      if (succeeded === 0 && firstError !== undefined) {
+        if (timedOut && !opts.signal?.aborted) {
+          throw timeoutErr
+        }
+        throw firstError
       }
-      throw firstError
+      return requestedLimit !== undefined ? merged.slice(0, requestedLimit) : merged
+    } finally {
+      clearTimeout(timer)
+      clearTimeout(fallbackTimer)
+      opts.signal?.removeEventListener('abort', onCallerAbort)
     }
-    return requestedLimit !== undefined ? merged.slice(0, requestedLimit) : merged
   }
 
   /**
@@ -1297,15 +1462,15 @@ export class Scheduler {
     const parsed = parseSourceId(sourceId)
     const items: StoredItem[] = []
     const errors: PreviewError[] = []
-    const timeoutMs = opts.timeoutMs ?? DEFAULT_READ_STREAM_TIMEOUT_MS
-    const timeoutSignal = AbortSignal.timeout(timeoutMs)
-    const combinedSignal = opts.signal ? AbortSignal.any([opts.signal, timeoutSignal]) : timeoutSignal
+    const timeoutMs = opts.timeoutMs ?? this.opts.readStreamTimeoutMs ?? DEFAULT_READ_STREAM_TIMEOUT_MS
     await this.normalizeInto(
       sourceId,
       () =>
-        this.fetchSource(
-          { plugin_id: parsed.plugin_id, source_template_id: parsed.source_template_id, params },
-          { fresh: true, signal: combinedSignal },
+        withHardDeadline(timeoutMs, `[stream_read] ${sourceId}`, opts.signal, (deadlineSignal) =>
+          this.fetchSource(
+            { plugin_id: parsed.plugin_id, source_template_id: parsed.source_template_id, params },
+            { fresh: true, signal: deadlineSignal },
+          ),
         ),
       items,
       errors,

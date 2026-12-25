@@ -95,6 +95,29 @@ export class FeedAdapter implements Adapter {
   }
 }
 
+function raceWithSignal<T>(p: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return p
+  if (signal.aborted) {
+    p.catch(() => {})
+    return Promise.reject(signal.reason ?? new Error('aborted'))
+  }
+  p.catch(() => {})
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new Error('aborted'))
+    signal.addEventListener('abort', onAbort, { once: true })
+    p.then(
+      (v) => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(v)
+      },
+      (e) => {
+        signal.removeEventListener('abort', onAbort)
+        reject(e)
+      },
+    )
+  })
+}
+
 /** Stream-read a response body with a hard byte ceiling and abort signal (guards chunked feeds
  *  with no Content-Length against unbounded memory/latency). */
 export async function readBoundedText(
@@ -102,8 +125,11 @@ export async function readBoundedText(
   maxBytes: number,
   signal?: AbortSignal,
 ): Promise<string> {
+  if (signal?.aborted) {
+    throw signal.reason ?? new Error('aborted')
+  }
   if (!res.body) {
-    const text = await res.text()
+    const text = await raceWithSignal(res.text(), signal)
     if (Buffer.byteLength(text, 'utf8') > maxBytes) {
       throw new Error(`response exceeded ${maxBytes} bytes`)
     }
@@ -122,7 +148,7 @@ export async function readBoundedText(
   }
   try {
     for (;;) {
-      const { done, value } = await reader.read()
+      const { done, value } = await raceWithSignal(reader.read(), signal)
       if (signal?.aborted) throw signal.reason ?? new Error('aborted')
       if (done) break
       if (value) {
@@ -156,33 +182,50 @@ const defaultFetchDoc = async (
 ): Promise<string> => {
   const timeoutMs = opts.timeoutMs ?? DEFAULT_FEED_TIMEOUT_MS
   const maxBytes = opts.maxBytes ?? DEFAULT_FEED_MAX_BYTES
-  const timeout = AbortSignal.timeout(timeoutMs)
-  const combined = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout
-  const res = await safeFetchResponse(url, {
-    maxBytes,
-    timeoutMs,
-    signal: combined,
-    ...(opts.userAgent ? { userAgent: opts.userAgent } : {}),
-    headers: { Accept: FEED_ACCEPT_HEADER },
-  })
-  if (!res) {
-    if (timeout.aborted) {
-      throw new Error(`[feed] ${url}: fetch failed (timeout after ${timeoutMs}ms)`)
-    }
-    if (opts.signal?.aborted) {
-      throw new Error(`[feed] ${url}: fetch failed (aborted)`)
-    }
-    throw new Error(`[feed] ${url}: fetch failed (not public http(s), timeout, or non-2xx)`)
+  const controller = new AbortController()
+  let timedOut = false
+  const onCallerAbort = () => {
+    controller.abort(opts.signal?.reason ?? new Error('aborted'))
   }
+  if (opts.signal?.aborted) {
+    throw new Error(`[feed] ${url}: fetch failed (aborted)`)
+  }
+  opts.signal?.addEventListener('abort', onCallerAbort, { once: true })
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort(new Error(`timeout after ${timeoutMs}ms`))
+  }, timeoutMs)
+  timer.unref?.()
   try {
-    return await readBoundedText(res, maxBytes, combined)
-  } catch (e) {
-    if (timeout.aborted) {
-      throw new Error(`[feed] ${url}: fetch failed (body read timeout after ${timeoutMs}ms)`)
+    const res = await safeFetchResponse(url, {
+      maxBytes,
+      timeoutMs,
+      signal: controller.signal,
+      ...(opts.userAgent ? { userAgent: opts.userAgent } : {}),
+      headers: { Accept: FEED_ACCEPT_HEADER },
+    })
+    if (!res) {
+      if (timedOut) {
+        throw new Error(`[feed] ${url}: fetch failed (timeout after ${timeoutMs}ms)`)
+      }
+      if (opts.signal?.aborted) {
+        throw new Error(`[feed] ${url}: fetch failed (aborted)`)
+      }
+      throw new Error(`[feed] ${url}: fetch failed (not public http(s), timeout, or non-2xx)`)
     }
-    if (opts.signal?.aborted) {
-      throw new Error(`[feed] ${url}: fetch failed (aborted)`)
+    try {
+      return await readBoundedText(res, maxBytes, controller.signal)
+    } catch (e) {
+      if (timedOut) {
+        throw new Error(`[feed] ${url}: fetch failed (body read timeout after ${timeoutMs}ms)`)
+      }
+      if (opts.signal?.aborted) {
+        throw new Error(`[feed] ${url}: fetch failed (aborted)`)
+      }
+      throw new Error(`[feed] ${url}: fetch failed (${e instanceof Error ? e.message : String(e)})`)
     }
-    throw new Error(`[feed] ${url}: fetch failed (${e instanceof Error ? e.message : String(e)})`)
+  } finally {
+    clearTimeout(timer)
+    opts.signal?.removeEventListener('abort', onCallerAbort)
   }
 }
