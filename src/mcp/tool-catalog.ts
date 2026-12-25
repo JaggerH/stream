@@ -18,6 +18,7 @@ import type { IntentService } from '../intent/service.ts'
 import { readContent } from '../conversions/read-content.ts'
 import type { StoredItem } from '../item-store.ts'
 import { slimContentSearchResults, CONTENT_SEARCH_MAX_ITEMS } from './content-search-slim.ts'
+import { normalizeStreamReadLimit, slimStreamReadItems } from './stream-read-slim.ts'
 import { cdpToolSpec, type CdpParamSpec } from '../../shared/browser-relay/tool-specs.ts'
 import { ACTION_RUN_DOMAIN, projectActionRun } from './action-run.ts'
 import { middlewareToolEntries } from './middleware-tools.ts'
@@ -323,6 +324,8 @@ export interface ToolEntry {
   schema: z.ZodRawShape
   /** MCP 标准风险提示。**必填**——嵌入方据 `readOnlyHint` 决定哪些工具能交给无人值守的调用方。 */
   annotations: ToolAnnotations
+  /** When true, serialize the JSON text payload compactly without 2-space pretty indentation. */
+  compactJson?: boolean
   run: (args: Record<string, unknown>, ctx?: import('./tool-registry.ts').ToolCallContext) => unknown | Promise<unknown>
 }
 
@@ -506,9 +509,11 @@ export function toolCatalog(service: StreamServiceLike, extras: McpExtras): Tool
     {
       name: 'stream_read',
       annotations: RO,
+      compactJson: true,
       description:
         'Read items from a subscribed Stream id OR direct-fetch a single source id with ad-hoc params. ' +
-        'For a subscribed Stream id: returns already-harvested stored items immediately in milliseconds when available (use `fresh: true` to force a bounded live re-fetch, or `limit` to cap returned items); if no items are stored yet, performs a bounded concurrent live fetch. ' +
+        'For a subscribed Stream id: returns already-harvested stored items immediately in milliseconds when available (use `fresh: true` to force a bounded live re-fetch, or `limit` default 20 / max 100 to cap returned items); if no items are stored yet, performs a bounded concurrent live fetch. ' +
+        'By default (`include_full_body` false/omitted), returns slimmed items with redundant large `body_html`/`body_text`/`raw` text blobs stripped, short structured `raw` metadata preserved, and `content.text` capped at 2000 chars (`content_truncated: true` + `full_length` when truncated). Pass `include_full_body: true` for untruncated raw fields, or call `extract({ item: <id> })` to fetch full text on demand. ' +
         'For cross-stream keyword/channel/author search over your inbox, prefer `inbox_search`. ' +
         'Examples: stream_read({id:"reddit-sub", params:{subreddit:"selfhosted"}}) direct-fetches the reddit-sub source; stream_read({id:"my-tech"}) reads recent items of that subscribed Stream (add fresh:true to bypass cache). Source direct-fetch returns normalized items. Params are validated against the source schema; invalid params throw before any fetch. ' +
         'To get the TEXT of a returned item (a video is transcribed), call `extract` with its `id` — items stay addressable there for ~30 minutes after this read. ' +
@@ -518,9 +523,11 @@ export function toolCatalog(service: StreamServiceLike, extras: McpExtras): Tool
         params: z.record(z.string(), z.unknown()).optional(),
         fresh: z.boolean().optional(),
         limit: z.number().int().positive().optional(),
+        include_full_body: z.boolean().optional(),
       },
-      run: async ({ id, params, fresh, limit }, ctx) => {
+      run: async ({ id, params, fresh, limit, include_full_body }, ctx) => {
         const streamId = id as string
+        const effectiveLimit = normalizeStreamReadLimit(limit as number | undefined)
         const boundaryTimeoutMs = ctx?.timeoutMs ?? DEFAULT_MCP_STREAM_READ_TIMEOUT_MS
         const items = await withHardDeadline(
           boundaryTimeoutMs,
@@ -530,12 +537,13 @@ export function toolCatalog(service: StreamServiceLike, extras: McpExtras): Tool
             service.read(streamId, (params as Record<string, unknown>) ?? {}, {
               signal: deadlineSignal,
               fresh: fresh as boolean | undefined,
-              limit: limit as number | undefined,
+              limit: effectiveLimit,
               ...(ctx?.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
             }),
         )
-        extras.rememberItems?.(items)
-        return items
+        const limited = items.length > effectiveLimit ? items.slice(0, effectiveLimit) : items
+        extras.rememberItems?.(limited)
+        return slimStreamReadItems(limited, { includeFullBody: include_full_body === true })
       },
     },
     {
