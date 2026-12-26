@@ -67,6 +67,24 @@ export type CliCommand =
       dryRun: boolean
       json: boolean
     }
+  | {
+      kind: 'digest'
+      hours: number
+      limit: number
+      namespace?: string
+      format: 'json' | 'markdown'
+    }
+  | {
+      kind: 'export-pack'
+      days: number
+      hours: number
+      limit: number
+      channel: string
+      namespace?: string
+      format: 'json' | 'markdown' | 'opml'
+      outDir?: string
+      json: boolean
+    }
   | { kind: 'skills-install'; url?: string; token?: string; hosts?: SkillHost[]; json: boolean }
   | { kind: 'add'; name: string; version?: string; restart?: RestartFlag }
   | { kind: 'remove'; name: string; restart?: RestartFlag }
@@ -92,6 +110,8 @@ const SUBCOMMANDS = [
   'query',
   'doctor',
   'cycle',
+  'digest',
+  'export-pack',
   'skills',
   'add',
   'remove',
@@ -562,6 +582,153 @@ export function parseCliArgs(argv: string[]): CliOptions {
           dryRun,
           json,
         }
+      } else if (a === 'digest') {
+        let hours = 24
+        let limit = 8
+        let namespace: string | undefined
+        let format: 'json' | 'markdown' = 'json'
+        let bad = false
+        while (i + 1 < argv.length) {
+          const raw = argv[i + 1]!
+          const [f, inl] = splitFlag(raw)
+          if (f === '--json') { format = 'json'; i++; continue }
+          if (
+            f === '--data'
+            || f === '--data-dir'
+            || f === '--hours'
+            || f === '--limit'
+            || f === '--namespace'
+            || f === '--format'
+          ) {
+            const val = inl ?? argv[i + 2]
+            if (!val || (inl === undefined && val.startsWith('-'))) {
+              out.error = `${f} 需要一个值`
+              bad = true
+              break
+            }
+            if (f === '--data' || f === '--data-dir') out.dataDir = resolve(val)
+            else if (f === '--namespace') namespace = val.trim()
+            else if (f === '--hours') {
+              const n = Number(val)
+              if (!Number.isFinite(n) || n <= 0) {
+                out.error = '--hours 必须是正数'
+                bad = true
+                break
+              }
+              hours = n
+            } else if (f === '--limit') {
+              const n = Number(val)
+              if (!Number.isInteger(n) || n < 1 || n > 12) {
+                out.error = '--limit 必须是 1..12 的整数'
+                bad = true
+                break
+              }
+              limit = n
+            } else if (f === '--format') {
+              if (val !== 'json' && val !== 'markdown') {
+                out.error = '--format 只支持 json 或 markdown'
+                bad = true
+                break
+              }
+              format = val
+            }
+            i += inl === undefined ? 2 : 1
+            continue
+          }
+          break
+        }
+        if (bad) continue
+        out.command = {
+          kind: 'digest',
+          hours,
+          limit,
+          ...(namespace ? { namespace } : {}),
+          format,
+        }
+      } else if (a === 'export-pack') {
+        let days = 30
+        let hours = 24
+        let limit = 8
+        let channel = 'default-timeline'
+        let namespace: string | undefined
+        let format: 'json' | 'markdown' | 'opml' = 'json'
+        let outDir: string | undefined
+        let json = false
+        let bad = false
+        while (i + 1 < argv.length) {
+          const raw = argv[i + 1]!
+          const [f, inl] = splitFlag(raw)
+          if (f === '--json') { json = true; format = 'json'; i++; continue }
+          if (
+            f === '--data'
+            || f === '--data-dir'
+            || f === '--days'
+            || f === '--hours'
+            || f === '--limit'
+            || f === '--channel'
+            || f === '--namespace'
+            || f === '--format'
+            || f === '--out-dir'
+          ) {
+            const val = inl ?? argv[i + 2]
+            if (!val || (inl === undefined && val.startsWith('-'))) {
+              out.error = `${f} 需要一个值`
+              bad = true
+              break
+            }
+            if (f === '--data' || f === '--data-dir') out.dataDir = resolve(val)
+            else if (f === '--channel') channel = val.trim()
+            else if (f === '--namespace') namespace = val.trim()
+            else if (f === '--out-dir') outDir = resolve(val)
+            else if (f === '--days') {
+              const n = Number(val)
+              if (!Number.isInteger(n) || n < 1) {
+                out.error = '--days 必须是正整数'
+                bad = true
+                break
+              }
+              days = n
+            } else if (f === '--hours') {
+              const n = Number(val)
+              if (!Number.isFinite(n) || n <= 0) {
+                out.error = '--hours 必须是正数'
+                bad = true
+                break
+              }
+              hours = n
+            } else if (f === '--limit') {
+              const n = Number(val)
+              if (!Number.isInteger(n) || n < 1 || n > 12) {
+                out.error = '--limit 必须是 1..12 的整数'
+                bad = true
+                break
+              }
+              limit = n
+            } else if (f === '--format') {
+              if (val !== 'json' && val !== 'markdown' && val !== 'opml') {
+                out.error = '--format 只支持 json、markdown 或 opml'
+                bad = true
+                break
+              }
+              format = val
+            }
+            i += inl === undefined ? 2 : 1
+            continue
+          }
+          break
+        }
+        if (bad) continue
+        out.command = {
+          kind: 'export-pack',
+          days,
+          hours,
+          limit,
+          channel,
+          ...(namespace ? { namespace } : {}),
+          format,
+          ...(outDir ? { outDir } : {}),
+          json,
+        }
       } else if (a === 'skills') {
         const verb = argv[i + 1]
         if (verb !== 'install') {
@@ -786,6 +953,13 @@ Usage:
                [--dispatch-webhooks] [--dry-run] [--json]
                                             Run one L2–L5 middleware batch cycle (harvest -> attribution/
                                             clustering -> L3 knowledge.db + L5 health -> monitors -> webhooks)
+  stream digest [--data-dir <dir>] [--hours <n>] [--limit <1..12>] [--namespace <ns>]
+                [--format json|markdown] [--json]
+                                            Build compressed daily top 5–8 digest + L4 blindspot + L3 contradictions
+  stream export-pack [--data-dir <dir>] [--days <n>] [--hours <n>] [--limit <1..12>]
+                     [--channel <id-or-label>] [--namespace <ns>] [--format json|markdown|opml]
+                     [--out-dir <dir>] [--json]
+                                            Export sanitized pinned-post pack (30-day table, 24h digest, OPML 2.0)
   stream skills install [--url <baseUrl>] [--token <tok>] [--hosts claude-code,codex] [--json]
                                             Install Stream agent skills (POST /api/skills/install or local fallback)
   stream add <pkg>[@<ver>] [--restart|--no-restart]

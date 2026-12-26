@@ -85,6 +85,8 @@ export interface SupersedeResult {
 export interface ReinforceOptions {
   verifiedAt?: string
   signalId?: string
+  /** Optional camp tag backfilled when the existing belief has NULL camp_tag (or updated when non-null). */
+  campTag?: string | null
   /** Confidence delta to add (clamped to 1); `true` adds the default 0.05. */
   boostConfidence?: number | boolean
 }
@@ -248,6 +250,82 @@ export class BeliefGraphStore {
     return this.insertInternal(input)
   }
 
+  /**
+   * Insert or update a belief by `id`. On conflict, increments `reuse_count`, refreshes
+   * `last_verified_at` / `confidence` / `source_signal_ids` / `metadata_json`, and backfills
+   * `camp_tag = COALESCE(excluded.camp_tag, knowledge_beliefs.camp_tag)` so re-verified
+   * beliefs inherit newly mapped camp tags instead of remaining NULL.
+   */
+  upsert(input: BeliefInsertInput): Belief {
+    const now = new Date().toISOString()
+    const tier: BeliefTier = input.tier ?? 'tactical'
+    const halfLifeDays = input.halfLifeDays ?? TIER_DEFAULTS[tier].halfLifeDays
+    const recordedAt = input.recordedAt ?? now
+    const validFrom = input.validFrom ?? recordedAt
+    const lastVerifiedAt = input.lastVerifiedAt ?? recordedAt
+    const id = input.id ?? randomUUID()
+    const existing = this.get(id)
+    const mergedSignalIds = [
+      ...new Set([...(existing?.sourceSignalIds ?? []), ...(input.sourceSignalIds ?? [])]),
+    ]
+    const mergedMetadata = existing
+      ? { ...existing.metadata, ...(input.metadata ?? {}) }
+      : (input.metadata ?? {})
+
+    this.db
+      .prepare(
+        `INSERT INTO knowledge_beliefs (
+          id, namespace, entity_id, entity_name, relation, claim_text, tier, half_life_days,
+          base_weight, confidence, reuse_count, lifecycle, valid_from, valid_to, session_date,
+          event_date, recorded_at, last_verified_at, superseded_by, source_signal_ids, camp_tag,
+          metadata_json
+        ) VALUES (
+          @id, @namespace, @entityId, @entityName, @relation, @claimText, @tier, @halfLifeDays,
+          @baseWeight, @confidence, @reuseCount, @lifecycle, @validFrom, @validTo, @sessionDate,
+          @eventDate, @recordedAt, @lastVerifiedAt, @supersededBy, @sourceSignalIds, @campTag,
+          @metadataJson
+        )
+        ON CONFLICT(id) DO UPDATE SET
+          reuse_count = knowledge_beliefs.reuse_count + 1,
+          last_verified_at = excluded.last_verified_at,
+          confidence = MAX(knowledge_beliefs.confidence, excluded.confidence),
+          lifecycle = CASE WHEN knowledge_beliefs.lifecycle = 'stale' THEN 'active' ELSE knowledge_beliefs.lifecycle END,
+          source_signal_ids = excluded.source_signal_ids,
+          camp_tag = COALESCE(excluded.camp_tag, knowledge_beliefs.camp_tag),
+          metadata_json = excluded.metadata_json`,
+      )
+      .run({
+        id,
+        namespace: input.namespace ?? 'default',
+        entityId: input.entityId,
+        entityName: input.entityName,
+        relation: input.relation ?? 'claim',
+        claimText: input.claimText,
+        tier,
+        halfLifeDays,
+        baseWeight: input.baseWeight ?? 1.0,
+        confidence: input.confidence ?? 0.7,
+        reuseCount: input.reuseCount ?? 0,
+        lifecycle: input.lifecycle ?? 'active',
+        validFrom,
+        validTo: input.validTo ?? null,
+        sessionDate: input.sessionDate ?? null,
+        eventDate: input.eventDate ?? null,
+        recordedAt,
+        lastVerifiedAt,
+        supersededBy: input.supersededBy ?? null,
+        sourceSignalIds: JSON.stringify(mergedSignalIds),
+        campTag: input.campTag ?? null,
+        metadataJson: JSON.stringify(mergedMetadata),
+      })
+    return this.get(id)!
+  }
+
+  /** Alias for `upsert` matching L3 storage naming conventions. */
+  upsertBelief(input: BeliefInsertInput): Belief {
+    return this.upsert(input)
+  }
+
   private insertInternal(input: BeliefInsertInput): Belief {
     const now = new Date().toISOString()
     const tier: BeliefTier = input.tier ?? 'tactical'
@@ -343,6 +421,7 @@ export class BeliefGraphStore {
           : 0
     const confidence = Math.min(1, Math.max(0, existing.confidence + boost))
     const lifecycle: BeliefLifecycle = existing.lifecycle === 'stale' ? 'active' : existing.lifecycle
+    const nextCampTag = opts.campTag !== undefined && opts.campTag !== null ? opts.campTag : null
     this.db
       .prepare(
         `UPDATE knowledge_beliefs
@@ -350,7 +429,8 @@ export class BeliefGraphStore {
                 last_verified_at = @verifiedAt,
                 confidence = @confidence,
                 lifecycle = @lifecycle,
-                source_signal_ids = @sourceSignalIds
+                source_signal_ids = @sourceSignalIds,
+                camp_tag = COALESCE(@campTag, camp_tag)
           WHERE id = @id`,
       )
       .run({
@@ -359,7 +439,35 @@ export class BeliefGraphStore {
         confidence,
         lifecycle,
         sourceSignalIds: JSON.stringify(signalIds),
+        campTag: nextCampTag,
       })
+    return this.get(id)
+  }
+
+  /** Mark an existing belief as superseded by another already-inserted belief. */
+  markSuperseded(oldId: string, supersededById: string, validTo: string): Belief | null {
+    const existing = this.get(oldId)
+    if (!existing) return null
+    this.db
+      .prepare(
+        `UPDATE knowledge_beliefs
+            SET valid_to = @validTo,
+                superseded_by = @supersededById,
+                lifecycle = 'superseded'
+          WHERE id = @oldId`,
+      )
+      .run({ oldId, supersededById, validTo })
+    return this.get(oldId)
+  }
+
+  /** Shallow-merge fields into a belief's `metadata_json`. */
+  updateMetadata(id: string, patch: Record<string, unknown>): Belief | null {
+    const existing = this.get(id)
+    if (!existing) return null
+    const merged = { ...existing.metadata, ...patch }
+    this.db
+      .prepare(`UPDATE knowledge_beliefs SET metadata_json = @metadataJson WHERE id = @id`)
+      .run({ id, metadataJson: JSON.stringify(merged) })
     return this.get(id)
   }
 

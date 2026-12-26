@@ -10,6 +10,16 @@ import {
   diffCatalogRecords,
   type CatalogDiffUpdate,
 } from '../../src/middleware/diff/catalog-diff.ts'
+import {
+  CATALOG_EXTRACT_MODES,
+  CATALOG_NORMALIZE_KEY_MODES,
+  extractCatalogRecordsFromText,
+  normalizeCatalogKey,
+  readDotPath,
+  type CatalogExtractConfig,
+  type CatalogExtractMode,
+  type CatalogNormalizeKeyMode,
+} from '../../src/middleware/diff/extract.ts'
 import { evaluateJsonPath, normalizeJsonPath } from '../../src/middleware/diff/jsonpath.ts'
 import { readBoundedText } from './adapter.ts'
 
@@ -18,6 +28,7 @@ export const DEFAULT_CATALOG_MAX_BYTES = 10_000_000
 export const DEFAULT_CATALOG_INITIAL_LIMIT = 10
 export const MAX_CATALOG_INITIAL_LIMIT = 200
 export const CATALOG_ACCEPT_HEADER = 'application/json, */*;q=0.8'
+export const CATALOG_HTML_ACCEPT_HEADER = 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8'
 
 export interface CatalogDiffAdapterOptions {
   timeoutMs?: number
@@ -28,6 +39,7 @@ export interface CatalogDiffAdapterOptions {
 
 export interface CatalogFetchOptions {
   userAgent?: string
+  accept?: string
   signal?: AbortSignal
 }
 
@@ -131,8 +143,12 @@ function parseTimestampMs(raw: unknown): number | undefined {
   return undefined
 }
 
-function extractRecordTimestampMs(record: unknown): number | undefined {
+function extractRecordTimestampMs(record: unknown, publishedField?: string): number | undefined {
   if (!isPlainObject(record)) return undefined
+  if (publishedField) {
+    const customMs = parseTimestampMs(readDotPath(record, publishedField))
+    if (customMs !== undefined) return customMs
+  }
   for (const field of TIMESTAMP_FIELDS) {
     const ms = parseTimestampMs(record[field])
     if (ms !== undefined) return ms
@@ -244,18 +260,45 @@ function defaultRecordKey(record: unknown): string {
   return catalogRecordKey(record)
 }
 
-function makeKeyFn(idField: string | undefined): (record: unknown) => string {
+function makeKeyFn(
+  idField: string | undefined,
+  normalizeKey: CatalogNormalizeKeyMode = 'exact',
+): (record: unknown) => string {
   const field = nonEmptyString(idField)
-  if (!field) return defaultRecordKey
   return (record: unknown): string => {
-    const val = readNestedField(record, field)
-    if (typeof val === 'string' && val.trim()) return val.trim()
-    if (typeof val === 'number' && Number.isFinite(val)) return String(val)
-    return defaultRecordKey(record)
+    let raw: string | undefined
+    if (field) {
+      const val = readNestedField(record, field)
+      if (typeof val === 'string' && val.trim()) raw = val.trim()
+      else if (typeof val === 'number' && Number.isFinite(val)) raw = String(val)
+    }
+    return normalizeCatalogKey(raw ?? defaultRecordKey(record), normalizeKey)
   }
 }
 
-function parseIgnoreFields(raw: unknown): string[] | undefined {
+function parseExtractMode(raw: unknown): CatalogExtractMode {
+  const value = nonEmptyString(raw)
+  if (!value) return 'json'
+  if ((CATALOG_EXTRACT_MODES as readonly string[]).includes(value)) {
+    return value as CatalogExtractMode
+  }
+  throw new Error(
+    `[catalog-diff] unsupported extract_mode "${value}" (expected one of: ${CATALOG_EXTRACT_MODES.join(', ')})`,
+  )
+}
+
+function parseNormalizeKey(raw: unknown): CatalogNormalizeKeyMode {
+  const value = nonEmptyString(raw)
+  if (!value) return 'exact'
+  if ((CATALOG_NORMALIZE_KEY_MODES as readonly string[]).includes(value)) {
+    return value as CatalogNormalizeKeyMode
+  }
+  throw new Error(
+    `[catalog-diff] unsupported normalize_key "${value}" (expected one of: ${CATALOG_NORMALIZE_KEY_MODES.join(', ')})`,
+  )
+}
+
+function parseStringList(raw: unknown): string[] | undefined {
   if (Array.isArray(raw)) {
     const list = raw.map((v) => String(v ?? '').trim()).filter(Boolean)
     return list.length > 0 ? list : undefined
@@ -268,6 +311,10 @@ function parseIgnoreFields(raw: unknown): string[] | undefined {
     return list.length > 0 ? list : undefined
   }
   return undefined
+}
+
+function parseIgnoreFields(raw: unknown): string[] | undefined {
+  return parseStringList(raw)
 }
 
 function parseInitialLimit(raw: unknown): number {
@@ -314,11 +361,11 @@ export function extractCatalogRecords(
   return { records: [] }
 }
 
-function selectRecentRecords(records: unknown[], limit: number): unknown[] {
+function selectRecentRecords(records: unknown[], limit: number, publishedField?: string): unknown[] {
   const decorated = records.map((record, index) => ({
     record,
     index,
-    ts: extractRecordTimestampMs(record),
+    ts: extractRecordTimestampMs(record, publishedField),
   }))
   const hasAnyTimestamp = decorated.some((d) => d.ts !== undefined)
   if (hasAnyTimestamp) {
@@ -337,14 +384,25 @@ function toCatalogItem(
   record: unknown,
   key: string,
   action: 'initial' | 'added' | 'updated',
-  opts: { changedFields?: string[]; ignoreFields?: string[] } = {},
+  opts: {
+    changedFields?: string[]
+    ignoreFields?: string[]
+    publishedField?: string
+    summaryField?: string
+  } = {},
 ): Record<string, unknown> {
   const baseTitle = extractRecordTitle(record, key)
   const title = action === 'updated' ? `[Updated] ${baseTitle}` : baseTitle
   const url = extractRecordUrl(record)
-  const tsMs = extractRecordTimestampMs(record)
+  const tsMs = extractRecordTimestampMs(record, opts.publishedField)
   const publishedAt = tsMs !== undefined ? new Date(tsMs).toISOString() : undefined
   const author = extractRecordAuthor(record)
+  const explicitSummary =
+    opts.summaryField && isPlainObject(record)
+      ? formatFieldValue(readDotPath(record, opts.summaryField))
+      : isPlainObject(record)
+        ? nonEmptyString(record.summary)
+        : undefined
   const stateHash =
     action === 'updated'
       ? createHash('sha256')
@@ -353,12 +411,17 @@ function toCatalogItem(
           .slice(0, 12)
       : undefined
   const identity = stateHash ? `${key}#${stateHash}` : key
-  const text = formatRecordBody(record, baseTitle, action, opts.changedFields)
+  const text = explicitSummary
+    ? action === 'updated' && opts.changedFields && opts.changedFields.length > 0
+      ? `Updated fields: ${opts.changedFields.join(', ')}\n${explicitSummary}`
+      : explicitSummary
+    : formatRecordBody(record, baseTitle, action, opts.changedFields)
   return {
     guid: identity,
     external_id: identity,
     title,
     text,
+    ...(explicitSummary ? { summary: explicitSummary } : {}),
     ...(url ? { link: url, url } : {}),
     ...(publishedAt ? { pubDate: publishedAt, publishedAt } : {}),
     ...(author ? { author } : {}),
@@ -369,8 +432,34 @@ function toCatalogItem(
   }
 }
 
-function monitorSnapshotKey(url: string, jsonPath?: string, idField?: string): string {
-  const seed = JSON.stringify({ url, jsonPath: jsonPath ?? '', idField: idField ?? '' })
+function monitorSnapshotKey(
+  url: string,
+  jsonPath?: string,
+  idField?: string,
+  extractConfig?: CatalogExtractConfig,
+): string {
+  const isDefaultJson =
+    (!extractConfig?.extractMode || extractConfig.extractMode === 'json') &&
+    !extractConfig?.itemsPath &&
+    !extractConfig?.attrName &&
+    !extractConfig?.itemRegex &&
+    !extractConfig?.hrefPrefix &&
+    !extractConfig?.pathPrefix &&
+    (!extractConfig?.normalizeKey || extractConfig.normalizeKey === 'exact')
+  const seed = isDefaultJson
+    ? JSON.stringify({ url, jsonPath: jsonPath ?? '', idField: idField ?? '' })
+    : JSON.stringify({
+        url,
+        jsonPath: jsonPath ?? '',
+        idField: idField ?? '',
+        extractMode: extractConfig?.extractMode ?? 'json',
+        itemsPath: extractConfig?.itemsPath ?? '',
+        attrName: extractConfig?.attrName ?? '',
+        itemRegex: extractConfig?.itemRegex ?? '',
+        hrefPrefix: extractConfig?.hrefPrefix ?? '',
+        pathPrefix: extractConfig?.pathPrefix ?? '',
+        normalizeKey: extractConfig?.normalizeKey ?? 'exact',
+      })
   return createHash('sha256').update(seed).digest('hex').slice(0, 24)
 }
 
@@ -424,47 +513,97 @@ export class CatalogDiffAdapter implements Adapter {
 
     const idField = nonEmptyString(params.id_field ?? params.idField)
     const jsonPath = nonEmptyString(params.json_path ?? params.jsonPath)
+    const extractMode = parseExtractMode(params.extract_mode ?? params.extractMode)
+    const itemsPath = nonEmptyString(params.items_path ?? params.itemsPath)
+    const attrName = nonEmptyString(params.attr_name ?? params.attrName)
+    const itemRegex = nonEmptyString(params.item_regex ?? params.itemRegex)
+    const hrefPrefix = nonEmptyString(params.href_prefix ?? params.hrefPrefix)
+    const pathPrefix = nonEmptyString(params.path_prefix ?? params.pathPrefix)
+    const titleSuffixRegex = nonEmptyString(params.title_suffix_regex ?? params.titleSuffixRegex)
+    const normalizeKey = parseNormalizeKey(params.normalize_key ?? params.normalizeKey)
+    const excludeValues = parseStringList(params.exclude_values ?? params.excludeValues)
+    const urlTemplate = nonEmptyString(params.url_template ?? params.urlTemplate)
+    const publishedField = nonEmptyString(params.published_field ?? params.publishedField)
+    const summaryField = nonEmptyString(params.summary_field ?? params.summaryField)
     const ignoreFields = parseIgnoreFields(params.ignore_fields ?? params.ignoreFields)
     const userAgent = nonEmptyString(params.user_agent ?? params.userAgent)
     const initialLimit = parseInitialLimit(params.initial_limit ?? params.initialLimit)
 
+    const extractConfig: CatalogExtractConfig = {
+      extractMode,
+      ...(itemsPath ? { itemsPath } : {}),
+      ...(jsonPath ? { jsonPath } : {}),
+      ...(idField ? { idField } : {}),
+      ...(attrName ? { attrName } : {}),
+      ...(itemRegex ? { itemRegex } : {}),
+      ...(hrefPrefix ? { hrefPrefix } : {}),
+      ...(pathPrefix ? { pathPrefix } : {}),
+      ...(titleSuffixRegex ? { titleSuffixRegex } : {}),
+      normalizeKey,
+      ...(excludeValues ? { excludeValues } : {}),
+      ...(urlTemplate ? { urlTemplate } : {}),
+      ...(publishedField ? { publishedField } : {}),
+      ...(summaryField ? { summaryField } : {}),
+    }
+
     const fetchOpts: CatalogFetchOptions = {
       ...(userAgent ? { userAgent } : {}),
+      ...(extractMode !== 'json' ? { accept: CATALOG_HTML_ACCEPT_HEADER } : {}),
       ...(ctx?.signal ? { signal: ctx.signal } : {}),
     }
     const rawText =
       Object.keys(fetchOpts).length > 0 ? await this.fetchDoc(url, fetchOpts) : await this.fetchDoc(url)
 
-    let payload: unknown
+    let records: unknown[]
+    let perRecordJsonPath: string | undefined
     try {
-      payload = JSON.parse(rawText)
+      const extracted = await extractCatalogRecordsFromText(rawText, extractConfig, {
+        baseUrl: url,
+        fetchText: async (secondaryUrl) => {
+          const secondaryOpts: CatalogFetchOptions = {
+            ...(userAgent ? { userAgent } : {}),
+            ...(ctx?.signal ? { signal: ctx.signal } : {}),
+          }
+          return Object.keys(secondaryOpts).length > 0
+            ? await this.fetchDoc(secondaryUrl, secondaryOpts)
+            : await this.fetchDoc(secondaryUrl)
+        },
+        ...(userAgent ? { userAgent } : {}),
+        ...(ctx?.signal ? { signal: ctx.signal } : {}),
+      })
+      records = extracted.records
+      perRecordJsonPath = extracted.perRecordJsonPath
     } catch (e) {
       throw new Error(
-        `[catalog-diff] ${url}: invalid JSON response (${e instanceof Error ? e.message : String(e)})`,
+        `[catalog-diff] ${url}: ${extractMode === 'json' ? 'invalid JSON response' : `extract(${extractMode}) failed`} (${e instanceof Error ? e.message : String(e)})`,
       )
     }
 
-    const { records, perRecordJsonPath } = extractCatalogRecords(payload, jsonPath)
-    const keyFn = makeKeyFn(idField)
+    const keyFn = makeKeyFn(idField, normalizeKey)
     const title = deriveFeedTitle(url)
+    const itemMapOpts = {
+      ...(ignoreFields ? { ignoreFields } : {}),
+      ...(publishedField ? { publishedField } : {}),
+      ...(summaryField ? { summaryField } : {}),
+    }
 
     // Ad-hoc previews / disk-mode reads must never mutate the scheduled diff baseline or write disk.
     if (ctx?.readOnly === true) {
-      const recent = selectRecentRecords(records, initialLimit)
+      const recent = selectRecentRecords(records, initialLimit, publishedField)
       return {
-        items: recent.map((rec) => toCatalogItem(rec, keyFn(rec), 'initial', { ignoreFields })),
+        items: recent.map((rec) => toCatalogItem(rec, keyFn(rec), 'initial', itemMapOpts)),
         title,
       }
     }
 
-    const snapKey = monitorSnapshotKey(url, jsonPath, idField)
+    const snapKey = monitorSnapshotKey(url, jsonPath, idField, extractConfig)
     const previous = this.loadSnapshot(snapKey)
 
     if (previous === null) {
       this.saveSnapshot(snapKey, records)
-      const recent = selectRecentRecords(records, initialLimit)
+      const recent = selectRecentRecords(records, initialLimit, publishedField)
       return {
-        items: recent.map((rec) => toCatalogItem(rec, keyFn(rec), 'initial', { ignoreFields })),
+        items: recent.map((rec) => toCatalogItem(rec, keyFn(rec), 'initial', itemMapOpts)),
         title,
       }
     }
@@ -479,17 +618,17 @@ export class CatalogDiffAdapter implements Adapter {
     const emitted: Array<{ item: Record<string, unknown>; ts: number }> = []
     for (const rec of diff.added) {
       emitted.push({
-        item: toCatalogItem(rec, keyFn(rec), 'added', { ignoreFields }),
-        ts: extractRecordTimestampMs(rec) ?? 0,
+        item: toCatalogItem(rec, keyFn(rec), 'added', itemMapOpts),
+        ts: extractRecordTimestampMs(rec, publishedField) ?? 0,
       })
     }
     for (const upd of diff.updated as CatalogDiffUpdate[]) {
       emitted.push({
         item: toCatalogItem(upd.after, upd.key, 'updated', {
+          ...itemMapOpts,
           changedFields: upd.changedFields,
-          ignoreFields,
         }),
-        ts: extractRecordTimestampMs(upd.after) ?? 0,
+        ts: extractRecordTimestampMs(upd.after, publishedField) ?? 0,
       })
     }
     emitted.sort((a, b) => b.ts - a.ts)
@@ -562,7 +701,7 @@ const defaultFetchJsonText = async (
       timeoutMs,
       signal: controller.signal,
       ...(opts.userAgent ? { userAgent: opts.userAgent } : {}),
-      headers: { Accept: CATALOG_ACCEPT_HEADER },
+      headers: { Accept: opts.accept ?? CATALOG_ACCEPT_HEADER },
     })
     if (!res) {
       if (timedOut) {

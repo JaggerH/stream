@@ -1,0 +1,299 @@
+import Database from 'better-sqlite3'
+import { Hono } from 'hono'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { mountMiddlewareRoutes } from '../http/middleware-routes.ts'
+import { parseCliArgs } from '../install/cli.ts'
+import { runExportPackCommand } from '../install/middleware-cli.ts'
+import { KnowledgeMiddlewareStore } from '../knowledge/index.ts'
+import { UserStore } from '../store/user-store.ts'
+import {
+  PRIMARY_EVENT_CARDS_JSON_SCHEMA,
+  PRIMARY_EVENT_CARDS_SCHEMA_ID,
+} from './enrich.ts'
+import {
+  buildPinnedExportPack,
+  sanitizePublicText,
+  sanitizeUrl,
+} from './export-pack.ts'
+
+describe('sanitized pinned-post export pack (30d table, 24h digest, OPML 2.0)', () => {
+  let dir: string
+  let db: Database.Database
+  let store: KnowledgeMiddlewareStore
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'stream-export-pack-'))
+    db = new Database(join(dir, 'knowledge.db'))
+    store = new KnowledgeMiddlewareStore(db)
+    store.schemas.registerSchema({
+      schemaId: PRIMARY_EVENT_CARDS_SCHEMA_ID,
+      name: 'Primary Event Cards',
+      primaryKey: 'cardId',
+      updatePolicy: 'upsert',
+      jsonSchema: PRIMARY_EVENT_CARDS_JSON_SCHEMA,
+    })
+    store.schemas.registerSchema({
+      schemaId: 'primary_sec_filings',
+      name: 'Primary SEC Filings',
+      primaryKey: 'filingId',
+      updatePolicy: 'upsert',
+      jsonSchema: { type: 'object', additionalProperties: true },
+    })
+    store.schemas.registerSchema({
+      schemaId: 'intel_events',
+      name: 'Intel Events',
+      primaryKey: 'clusterId',
+      updatePolicy: 'upsert',
+      jsonSchema: { type: 'object', additionalProperties: true },
+    })
+  })
+
+  afterEach(() => {
+    db.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('sanitizeUrl strips query tokens/credentials and rejects private/loopback/Tailscale/IPv6 ULA URLs', () => {
+    expect(
+      sanitizeUrl('https://user:pass@feeds.example.com/rss.xml?category=ai&token=secret123&api_key=abc&auth=xyz&secret=999&key=k1'),
+    ).toBe('https://feeds.example.com/rss.xml?category=ai')
+
+    expect(sanitizeUrl('http://127.0.0.1:8900/feed')).toBeNull()
+    expect(sanitizeUrl('http://10.0.0.5/internal.xml')).toBeNull()
+    expect(sanitizeUrl('http://192.168.1.20/rss')).toBeNull()
+    expect(sanitizeUrl('http://100.64.12.34:8080/feed')).toBeNull()
+    expect(sanitizeUrl('http://100.127.0.1/feed')).toBeNull()
+    expect(sanitizeUrl('http://[fd7a:115c:a1e0::1]/feed')).toBeNull()
+    expect(sanitizeUrl('https://node.tailnet.ts.net/rss')).toBeNull()
+    expect(sanitizeUrl('file:///etc/passwd')).toBeNull()
+  })
+
+  it('sanitizePublicText redacts tokens, API keys, private/Tailscale IPs, and local filesystem paths', () => {
+    const dirty = [
+      'Fetched from https://news.example.com/feed?api_key=SUPERSECRET&topic=chips',
+      'internal mirror http://100.88.10.2:8900/rss and 192.168.1.10 and 127.0.0.1:3000',
+      'using Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig and sk-proj-abcdef1234567890',
+      'stored at /home/alice/project/secret.json and C:\\Users\\Alice\\keys.txt and fd7a:115c::1',
+    ].join(' | ')
+
+    const clean = sanitizePublicText(dirty)
+    expect(clean).toContain('https://news.example.com/feed?topic=chips')
+    expect(clean).not.toContain('SUPERSECRET')
+    expect(clean).not.toContain('100.88.10.2')
+    expect(clean).not.toContain('192.168.1.10')
+    expect(clean).not.toContain('127.0.0.1')
+    expect(clean).not.toContain('eyJhbGciOiJIUzI1NiJ9')
+    expect(clean).not.toContain('sk-proj-abcdef1234567890')
+    expect(clean).not.toContain('/home/alice')
+    expect(clean).not.toContain('C:\\Users\\Alice')
+    expect(clean).not.toContain('fd7a:115c::1')
+  })
+
+  it('builds 30-day table, 24h digest, and sanitized OPML 2.0 XML while excluding error/dead/private streams, and serves HTTP + CLI', async () => {
+    const nowIso = '2026-05-10T12:00:00.000Z'
+
+    // Seed primary capital records (one inside 30d with dirty URL/text, one older than 30d excluded)
+    store.schemas.writeRecords(
+      PRIMARY_EVENT_CARDS_SCHEMA_ID,
+      [
+        {
+          cardId: 'pec:recent-1',
+          investor: 'Beacon Capital',
+          company: 'Lattice Optical',
+          roundAndAmount: 'Series A $60M',
+          instrumentType: 'equity',
+          plainSummaryZh: '做硅光交换芯片，证据来自 /home/alice/notes.md 与 100.64.2.5。',
+          supplyChainLayer: 'chip_infra',
+          firstSeenAt: '2026-05-08T10:00:00.000Z',
+          sourceMonitorId: 'mon-beacon',
+          companyUrl: 'https://lattice.example.com/?token=leakme&ref=portfolio',
+          evidence: 'Series A $60M',
+        },
+        {
+          cardId: 'pec:old-1',
+          investor: 'Beacon Capital',
+          company: 'Ancient Co',
+          roundAndAmount: 'Seed $2M',
+          instrumentType: 'equity',
+          plainSummaryZh: '超过30天的旧记录。',
+          supplyChainLayer: 'other',
+          firstSeenAt: '2026-03-01T10:00:00.000Z',
+          sourceMonitorId: 'mon-beacon',
+          evidence: 'Old record',
+        },
+      ],
+      { observedAt: '2026-05-08T10:00:00.000Z' },
+    )
+    // Manually backdate old record's observed_at/updated_at so it falls outside 30-day window
+    db.prepare(`UPDATE knowledge_records SET observed_at = ?, updated_at = ? WHERE record_key = ?`).run(
+      '2026-03-01T10:00:00.000Z',
+      '2026-03-01T10:00:00.000Z',
+      'pec:old-1',
+    )
+
+    store.schemas.writeRecords(
+      'primary_sec_filings',
+      [
+        {
+          filingId: 'sec-formd-1',
+          company: 'Helios Power Systems',
+          form: 'Form D',
+          amount: '$85M',
+          summary: 'Form D notice for datacenter power expansion.',
+          url: 'https://www.sec.gov/Archives/edgar/data/123456/formd.xml',
+          filedAt: '2026-05-09T14:00:00.000Z',
+        },
+      ],
+      { observedAt: '2026-05-09T14:00:00.000Z' },
+    )
+
+    // Seed stream.db with healthy public feed, dead feed, private IP feed, and disabled feed
+    const userStore = new UserStore(join(dir, 'stream.db'), undefined, undefined, false)
+    userStore.putStream({
+      id: 'stream-healthy-public',
+      label: 'Semiconductor Engineering Feed',
+      strategy: 'fanout',
+      cadence_seconds: 3600,
+      members: [
+        {
+          source_id: '@streamapp/feed/feed-url',
+          params: {
+            url: 'https://semi.example.com/rss.xml?token=secret_tok&section=chips',
+            headers: { Authorization: 'Bearer super-secret-header', Cookie: 'sid=12345' },
+          },
+        },
+      ] as never,
+      options: { campTag: 'hardware' } as never,
+    })
+    userStore.putStream({
+      id: 'stream-dead-feed',
+      label: 'Broken Dead Feed',
+      strategy: 'fanout',
+      cadence_seconds: 3600,
+      members: [{ source_id: 'dead-source-id', params: { url: 'https://dead.example.com/feed.xml' } }] as never,
+      options: {} as never,
+    })
+    userStore.putStream({
+      id: 'stream-private-tailscale',
+      label: 'Internal Tailscale Feed',
+      strategy: 'fanout',
+      cadence_seconds: 3600,
+      members: [{ source_id: '@streamapp/feed/feed-url', params: { url: 'http://100.77.5.12:8900/internal.rss' } }] as never,
+      options: {} as never,
+    })
+    userStore.putStream({
+      id: 'stream-disabled',
+      label: 'Disabled Feed',
+      strategy: 'fanout',
+      cadence_seconds: 3600,
+      members: [{ source_id: '@streamapp/feed/feed-url', params: { url: 'https://disabled.example.com/rss.xml' } }] as never,
+      options: { enabled: false } as never,
+    })
+    userStore.putChannel({
+      id: 'default-timeline',
+      label: 'Timeline',
+      present: 'timeline',
+      stream_ids: ['stream-healthy-public', 'stream-dead-feed', 'stream-private-tailscale', 'stream-disabled'],
+      options: {},
+    })
+    userStore.close()
+
+    // Mark dead-source-id as dead in source-health.json
+    writeFileSync(
+      join(dir, 'source-health.json'),
+      JSON.stringify({
+        'dead-source-id': { state: 'dead', lastOutcome: 'error', consecutiveError: 5 },
+      }),
+      'utf8',
+    )
+
+    const pack = buildPinnedExportPack({
+      knowledge: store,
+      dataDir: dir,
+      days: 30,
+      hours: 24,
+      channel: 'default-timeline',
+      nowIso,
+    })
+
+    // 30-day table excludes >30d record and sanitizes dirty fields
+    expect(pack.primaryCapitalTable).toHaveLength(2)
+    const lattice = pack.primaryCapitalTable.find((r) => r.company === 'Lattice Optical')!
+    expect(lattice).toBeDefined()
+    expect(lattice.url).toBe('https://lattice.example.com/?ref=portfolio')
+    expect(lattice.plainSummaryZh).not.toContain('/home/alice')
+    expect(lattice.plainSummaryZh).not.toContain('100.64.2.5')
+
+    // Curated sources include ONLY the healthy public stream with stripped token & zero auth headers
+    expect(pack.curatedSources).toHaveLength(1)
+    expect(pack.curatedSources[0]!.xmlUrl).toBe('https://semi.example.com/rss.xml?section=chips')
+
+    // Valid OPML 2.0 XML with zero leaked secrets/private IPs
+    expect(pack.opml).toContain('<?xml version="1.0" encoding="UTF-8"?>')
+    expect(pack.opml).toContain('<opml version="2.0">')
+    expect(pack.opml).toContain('xmlUrl="https://semi.example.com/rss.xml?section=chips"')
+    expect(pack.opml).not.toContain('secret_tok')
+    expect(pack.opml).not.toContain('super-secret-header')
+    expect(pack.opml).not.toContain('100.77.5.12')
+    expect(pack.opml).not.toContain('dead.example.com')
+    expect(pack.opml).not.toContain('disabled.example.com')
+
+    // Markdown table present and sanitized
+    expect(pack.markdown).toContain('## 30-Day Primary Capital New-Bets Table')
+    expect(pack.markdown).toContain('| Date | Investor | Company |')
+    expect(pack.markdown).not.toContain('leakme')
+
+    // Verify HTTP route GET /api/v1/export/pinned-pack (json, markdown, opml)
+    const app = new Hono()
+    mountMiddlewareRoutes(app, { knowledge: store, dataDir: dir })
+
+    const jsonRes = await app.request('/api/v1/export/pinned-pack?days=30&hours=24&channel=default-timeline&format=json')
+    expect(jsonRes.status).toBe(200)
+    const jsonBody = (await jsonRes.json()) as { ok: boolean; data: { curatedSources: unknown[] } }
+    expect(jsonBody.ok).toBe(true)
+    expect(jsonBody.data.curatedSources).toHaveLength(1)
+
+    const mdRes = await app.request('/api/v1/export/pinned-pack?format=markdown')
+    expect(mdRes.status).toBe(200)
+    expect(mdRes.headers.get('content-type')).toContain('text/markdown')
+    expect(await mdRes.text()).toContain('# Stream Pinned-Post Intelligence Pack')
+
+    const opmlRes = await app.request('/api/v1/export/pinned-pack?format=opml')
+    expect(opmlRes.status).toBe(200)
+    expect(opmlRes.headers.get('content-type')).toContain('application/xml')
+    expect(await opmlRes.text()).toContain('<opml version="2.0">')
+
+    // Verify CLI `stream export-pack --out-dir` writes all 3 files
+    const outDir = join(dir, 'exported')
+    const parsed = parseCliArgs([
+      'export-pack',
+      '--data-dir',
+      dir,
+      '--days',
+      '30',
+      '--channel',
+      'default-timeline',
+      '--out-dir',
+      outDir,
+    ])
+    expect(parsed.error).toBeUndefined()
+    expect(parsed.command?.kind).toBe('export-pack')
+    const outLines: string[] = []
+    const exitCode = await runExportPackCommand(
+      parsed.command as Extract<NonNullable<typeof parsed.command>, { kind: 'export-pack' }>,
+      {
+        dataDir: dir,
+        nowIso,
+        io: { stdout: (l) => outLines.push(l), stderr: () => {} },
+      },
+    )
+    expect(exitCode).toBe(0)
+    expect(existsSync(join(outDir, 'pinned-pack.json'))).toBe(true)
+    expect(existsSync(join(outDir, 'pinned-pack.md'))).toBe(true)
+    expect(existsSync(join(outDir, 'curated-sources.opml'))).toBe(true)
+    expect(readFileSync(join(outDir, 'curated-sources.opml'), 'utf8')).toContain('<opml version="2.0">')
+  })
+})

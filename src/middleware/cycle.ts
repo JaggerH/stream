@@ -24,9 +24,16 @@ import {
   DEFAULT_AGGREGATOR_DOMAINS,
   detectAggregatorKind,
 } from '../intelligence/attribution.ts'
-import { KnowledgeMiddlewareStore } from '../knowledge/index.ts'
+import { KnowledgeMiddlewareStore, type Belief } from '../knowledge/index.ts'
 import type { JsonSchema } from '../knowledge/schema-validator.ts'
 import type { WebhookFetch } from '../webhooks/index.ts'
+import { detectCrossDayContradictions } from './contradiction.ts'
+import {
+  enrichCatalogAdditions,
+  PRIMARY_EVENT_CARDS_JSON_SCHEMA,
+  PRIMARY_EVENT_CARDS_SCHEMA_ID,
+  type CatalogAdditionInput,
+} from './enrich.ts'
 import {
   isPlainObject,
   nonEmptyString,
@@ -110,6 +117,8 @@ export interface MiddlewareCycleReport {
   fallbackReason: string | null
   provenanceResolved: number
   blindspotsDetected: number
+  contradictionsDetected: number
+  enrichedPrimaryEvents: number
   beliefsWritten: number
   recordsWritten: number
   l5SourcesUpdated: number
@@ -968,16 +977,19 @@ function writeClusterBelief(
   namespace: string,
   firstSeenAt: string,
   nowIso: string,
-): void {
+): Belief {
   const primary = cluster.primary
   const beliefId = `belief:cycle:${shortHash(cluster.clusterId, 16)}`
+  const campTag = primary.campTag ?? cluster.signals.find((s) => s.campTag)?.campTag ?? null
   const existing = knowledge.beliefs.get(beliefId)
   if (existing) {
-    knowledge.beliefs.reinforce(beliefId, {
-      verifiedAt: nowIso,
-      signalId: primary.signalId,
-    })
-    return
+    return (
+      knowledge.beliefs.reinforce(beliefId, {
+        verifiedAt: nowIso,
+        signalId: primary.signalId,
+        ...(campTag ? { campTag } : {}),
+      }) ?? existing
+    )
   }
 
   const domainOrSource = cluster.attribution.resolvedPrimaryDomain ?? primary.sourceId
@@ -995,11 +1007,10 @@ function writeClusterBelief(
         ? 0.75
         : 0.65
   const confidence = Math.min(0.98, Math.max(0.25, Math.round(baseConfidence * cluster.bridging.multiplier * 100) / 100))
-  const campTag = primary.campTag ?? cluster.signals.find((s) => s.campTag)?.campTag ?? null
   const credibilityTier =
     primary.credibilityTier ?? cluster.signals.find((s) => s.credibilityTier !== undefined)?.credibilityTier
 
-  knowledge.beliefs.insert({
+  return knowledge.beliefs.upsert({
     id: beliefId,
     namespace,
     entityId,
@@ -1223,9 +1234,12 @@ export async function runMiddlewareCycle(
   let beliefsWritten = 0
   let recordsWritten = 0
   let webhooksDispatched = 0
+  let contradictionsDetected = 0
+  let enrichedPrimaryEvents = 0
   const updatedL5Sources = new Set<string>()
   const catalogMonitors: CatalogDiffMonitorResult[] = []
   const pageMonitors: PageDiffMonitorResult[] = []
+  const writtenBeliefs: Belief[] = []
 
   try {
     const existingFirstSeenByClusterId = new Map<string, string>()
@@ -1268,8 +1282,18 @@ export async function runMiddlewareCycle(
 
       for (const cluster of clusters) {
         const firstSeenAt = clusterFirstSeenMap.get(cluster.clusterId) ?? startedAt
-        writeClusterBelief(knowledge, cluster, blindspotClusterIds, namespace, firstSeenAt, startedAt)
+        const belief = writeClusterBelief(knowledge, cluster, blindspotClusterIds, namespace, firstSeenAt, startedAt)
+        writtenBeliefs.push(belief)
         beliefsWritten += 1
+      }
+
+      // L3: cross-day contradiction detection against active prior beliefs
+      if (writtenBeliefs.length > 0) {
+        const contradictionRes = await detectCrossDayContradictions(knowledge, writtenBeliefs, {
+          ...(options.llmConfig ? { llm: options.llmConfig } : {}),
+        })
+        contradictionsDetected += contradictionRes.contradictions.length
+        for (const w of contradictionRes.warnings) warnings.push(w)
       }
     }
 
@@ -1325,6 +1349,61 @@ export async function runMiddlewareCycle(
             action: 'engage',
             recordedAt: startedAt,
           })
+
+          // 5-field primary-event enrichment on newly added catalog entries (never on baseline init)
+          if (res.isBaseline !== true && res.added > 0) {
+            const addedSignals = (res.signals ?? []).filter((s) => {
+              const p = s.rawPayload as Record<string, unknown> | undefined
+              return p?.action === 'added'
+            })
+            const additions: CatalogAdditionInput[] =
+              addedSignals.length > 0
+                ? addedSignals.map((sig) => ({
+                    investor: nonEmptyString(mon.label) ?? mon.id,
+                    company: sig.title,
+                    sourceMonitorId: mon.id,
+                    firstSeenAt: startedAt,
+                    ...(sig.canonicalUrl ? { companyUrl: sig.canonicalUrl } : {}),
+                    evidence: sig.bodyText,
+                    record: (sig.rawPayload as Record<string, unknown> | undefined)?.after,
+                  }))
+                : (res.addedRecords ?? []).map((rec) => ({
+                    investor: nonEmptyString(mon.label) ?? mon.id,
+                    sourceMonitorId: mon.id,
+                    firstSeenAt: startedAt,
+                    record: rec,
+                  }))
+
+            if (additions.length > 0) {
+              const enriched = await enrichCatalogAdditions(additions, {
+                ...(options.llmConfig ? { llm: options.llmConfig } : {}),
+                now: startedAt,
+              })
+              for (const w of enriched.warnings) warnings.push(w)
+              if (enriched.cards.length > 0) {
+                if (!knowledge.schemas.getSchema(PRIMARY_EVENT_CARDS_SCHEMA_ID)) {
+                  knowledge.schemas.registerSchema({
+                    schemaId: PRIMARY_EVENT_CARDS_SCHEMA_ID,
+                    name: 'Primary Event Cards',
+                    description: '5-field plain-Chinese enriched primary-market event cards.',
+                    primaryKey: 'cardId',
+                    updatePolicy: 'upsert',
+                    jsonSchema: PRIMARY_EVENT_CARDS_JSON_SCHEMA,
+                  })
+                }
+                const cardWrite = knowledge.schemas.writeRecords(
+                  PRIMARY_EVENT_CARDS_SCHEMA_ID,
+                  enriched.cards as unknown as Array<Record<string, unknown>>,
+                  {
+                    sourceId: res.sourceId,
+                    observedAt: startedAt,
+                  },
+                )
+                enrichedPrimaryEvents += enriched.cards.length
+                recordsWritten += cardWrite.inserted + cardWrite.updated + cardWrite.versioned
+              }
+            }
+          }
         } else {
           knowledge.intelligence.reputation.touchSource(res.sourceId, { recordedAt: startedAt })
         }
@@ -1426,6 +1505,8 @@ export async function runMiddlewareCycle(
     fallbackReason: clusterResult.fallbackReason,
     provenanceResolved,
     blindspotsDetected: blindspots.length,
+    contradictionsDetected,
+    enrichedPrimaryEvents,
     beliefsWritten,
     recordsWritten,
     l5SourcesUpdated: updatedL5Sources.size,

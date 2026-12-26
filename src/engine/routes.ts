@@ -387,7 +387,7 @@ export async function routes(io: RouteIo): Promise<Hono> {
   // research present 一个 stream 只绑一个 research-runs 源。
   mountResearchRoutes(app, { dirForStream: researchArtifactsDirFor(stream) })
   // Stream M2 Wave 2：L1 importers + L3 dual-engine structured store over `/api/v1/*`.
-  mountMiddlewareRoutes(app, { knowledge: kernel.knowledge })
+  mountMiddlewareRoutes(app, { knowledge: kernel.knowledge, dataDir: resolveDataDir(config) })
   // 「我自己写的 recipe 放哪 / 它装载了吗」。`mounted` 是**独立的那一端**——问活着的 registry，
   // 不是让这条路由自己再解析一遍盘上的文件（那样只能证明"我又读了一次"）。
   mountLocalRecipeRoutes(app, {
