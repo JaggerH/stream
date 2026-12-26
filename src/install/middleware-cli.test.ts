@@ -517,6 +517,121 @@ describe('stream cycle', () => {
     expect(code).toBe(2)
     expect(cap.stderr.join('\n')).toContain('monitors file not found')
   })
+
+  it('supports --channel, --namespace, and --source-meta-file via CLI and returns exit code 2 on missing source-meta file', async () => {
+    const { UserStore } = await import('../store/user-store.ts')
+    const { KnowledgeMiddlewareStore } = await import('../knowledge/index.ts')
+    const Database = (await import('better-sqlite3')).default
+
+    const userStore = new UserStore(join(dir, 'stream.db'), undefined, undefined, false)
+    userStore.putChannel({
+      id: 'default-timeline',
+      label: 'Default Timeline',
+      present: 'timeline',
+      stream_ids: ['feed-url-lab-a'],
+      options: {},
+    })
+    userStore.putChannel({
+      id: 'dev-engineering',
+      label: 'Dev Engineering',
+      present: 'timeline',
+      stream_ids: ['feed-url-dev-b'],
+      options: {},
+    })
+    userStore.close()
+
+    const itemStore = new ItemStore(join(dir, 'cache.db'))
+    itemStore.addMany(
+      [
+        {
+          id: 'cli-lab-1',
+          stream_id: 'feed-url-lab-a',
+          source_id: 'feed-url',
+          source_type: 'rsshub-bridge',
+          source_route: '/feed',
+          fetched_at: '2026-06-02T08:00:00.000Z',
+          timestamp: '2026-06-02T07:50:00.000Z',
+          title: 'Lab Model Launch',
+          url: 'https://openai.com/index/cli-launch',
+          body_text: 'Official launch.',
+          raw: {},
+        },
+        {
+          id: 'cli-dev-1',
+          stream_id: 'feed-url-dev-b',
+          source_id: 'feed-url',
+          source_type: 'rsshub-bridge',
+          source_route: '/feed',
+          fetched_at: '2026-06-02T08:05:00.000Z',
+          timestamp: '2026-06-02T07:55:00.000Z',
+          title: 'Engineering Tooling Release',
+          url: 'https://dev.example.com/tooling',
+          body_text: 'Should be excluded by --channel default-timeline.',
+          raw: {},
+        },
+      ],
+      'post',
+    )
+    itemStore.close()
+
+    const sourceMetaFile = join(dir, 'source-meta.json')
+    writeFileSync(
+      sourceMetaFile,
+      JSON.stringify({
+        'feed-url-lab-a': { campTag: 'ai_lab', credibilityTier: 1, role: 'official' },
+        domains: {
+          'sec.gov': { campTag: 'regulator_sec', credibilityTier: 1 },
+        },
+      }),
+      'utf8',
+    )
+
+    const cap = captureIo()
+    const code = await runCycleCommand(
+      {
+        kind: 'cycle',
+        channels: ['default-timeline'],
+        namespace: 'intel-main',
+        sourceMetaFile,
+        sinceHours: 24,
+        dispatchWebhooks: false,
+        dryRun: false,
+        json: true,
+      },
+      { dataDir: dir, io: cap.io, env: {}, now: () => '2026-06-02T09:00:00.000Z' },
+    )
+    expect(code).toBe(0)
+    const report = JSON.parse(cap.stdout.join('\n'))
+    expect(report.scannedItems).toBe(1)
+    expect(report.clustersFormed).toBe(1)
+
+    const db = new Database(join(dir, 'knowledge.db'))
+    const knowledge = new KnowledgeMiddlewareStore(db)
+    const beliefs = knowledge.beliefs.queryGraph({ namespace: 'intel-main' })
+    expect(beliefs).toHaveLength(1)
+    expect(beliefs[0]!.campTag).toBe('ai_lab')
+    const events = knowledge.schemas.queryRecords('intel_events')
+    expect(events).toHaveLength(1)
+    expect(events[0]!.data.campTag).toBe('ai_lab')
+    expect(events[0]!.data.credibilityTier).toBe(1)
+    expect(events[0]!.data.firstSeenAt).toBe('2026-06-02T08:00:00.000Z')
+    db.close()
+
+    const capMissing = captureIo()
+    const missingCode = await runCycleCommand(
+      {
+        kind: 'cycle',
+        sourceMetaFile: join(dir, 'missing-source-meta.json'),
+        sinceHours: 24,
+        dispatchWebhooks: false,
+        dryRun: true,
+        json: true,
+      },
+      { dataDir: dir, io: capMissing.io, env: {} },
+    )
+    expect(missingCode).toBe(2)
+    expect(capMissing.stderr.join('\n')).toContain('source-meta file not found')
+  })
 })
 
 describe('ghost-doc guard (HELP & READMEs)', () => {

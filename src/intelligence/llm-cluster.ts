@@ -62,7 +62,9 @@ export interface ClusterableSignal extends AttributionSignal, BridgingSignal {
   author?: string
   publishedAt?: string
   ingestedAt?: string
+  firstSeenAt?: string
   campTag?: string
+  credibilityTier?: 1 | 2 | 3 | 4
   rawPayload?: Record<string, unknown>
 }
 

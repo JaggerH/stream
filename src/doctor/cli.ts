@@ -22,8 +22,13 @@ async function main(): Promise<void> {
     process.stderr.write(`re-probing ${reprobeId} …\n`)
     try {
       const items = await boot.kernel.scheduling.scheduler.readSource(reprobeId)
-      sourceHealth.record(reprobeId, items.length ? { kind: 'ok', itemCount: items.length } : { kind: 'empty' })
-      if (items.length) sourceHealth.markHealthy(reprobeId)
+      const reprobeManifest = boot.kernel.sources.registry.get(reprobeId)
+      const emptyIsHealthy = reprobeManifest?.change_monitor === true
+      sourceHealth.record(
+        reprobeId,
+        items.length ? { kind: 'ok', itemCount: items.length } : emptyIsHealthy ? { kind: 'empty', healthy: true } : { kind: 'empty' },
+      )
+      if (items.length || emptyIsHealthy) sourceHealth.markHealthy(reprobeId)
     } catch (e) {
       sourceHealth.record(reprobeId, { kind: 'error', ...classifyError(e) })
     }

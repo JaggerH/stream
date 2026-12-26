@@ -15,6 +15,7 @@ import { StreamService } from '../../src/mcp/tools.ts'
 import { runInboxSearch } from '../../src/mcp/inbox-search.ts'
 import { Registry } from '../../src/registry/registry.ts'
 import { Scheduler } from '../../src/scheduler.ts'
+import { SourceHealthStore } from '../../src/source-health-store.ts'
 import { DedupStore } from '../../src/dedup-store.ts'
 import { ItemStore } from '../../src/item-store.ts'
 import { UserStore } from '../../src/store/user-store.ts'
@@ -71,6 +72,7 @@ describe('CatalogDiffAdapter (@streamapp/feed/catalog-diff)', () => {
     expect(ids).toEqual(['@streamapp/feed/catalog-diff', '@streamapp/feed/feed-url'])
     const cd = sealed.find((m) => m.id === '@streamapp/feed/catalog-diff')!
     expect(cd.adapter).toBe('catalog-diff')
+    expect(cd.change_monitor).toBe(true)
     expect(cd.auth.type).toBe('none')
     expect(cd.cadence_hint_seconds).toBe(3600)
     expect(cd.params_schema).toHaveProperty('url')
@@ -79,6 +81,11 @@ describe('CatalogDiffAdapter (@streamapp/feed/catalog-diff)', () => {
     expect(cd.params_schema).toHaveProperty('ignore_fields')
     expect(cd.params_schema).toHaveProperty('user_agent')
     expect(cd.params_schema).toHaveProperty('initial_limit')
+
+    const fu = sealed.find((m) => m.id === '@streamapp/feed/feed-url')!
+    expect(fu.change_monitor).toBeUndefined()
+    expect(fu.params_schema).toHaveProperty('max_bytes')
+    expect(fu.params_schema).toHaveProperty('timeout_ms')
   })
 
   it('initial fetch returns newest initial_limit (default 10) records normalized into title, content.text, url, and publishedAt', async () => {
@@ -360,6 +367,86 @@ describe('CatalogDiffAdapter (@streamapp/feed/catalog-diff)', () => {
       itemStore.close()
       userStore.close()
       knowledgeDb.close()
+    }
+  })
+
+  it('keeps SourceHealthStore healthy across 10 consecutive empty catalog-diff ticks (never degraded)', async () => {
+    const catalog = makeIncidentCatalog(6)
+    let failNext = false
+    const adapter = new CatalogDiffAdapter({ snapshotDir: join(dir, 'health-snaps') }, async () => {
+      if (failNext) throw new Error('transient upstream 503')
+      return JSON.stringify(catalog)
+    })
+    expect(adapter.emptyIsHealthy).toBe(true)
+
+    const dedup = new DedupStore(join(dir, 'h-dedup.db'))
+    const itemStore = new ItemStore(join(dir, 'h-items.db'))
+    const health = new SourceHealthStore(join(dir, 'source-health.json'), { K: 4 })
+
+    try {
+      const feedPkg = loadPlugins(join(process.cwd(), 'packages')).find((p) => p.id === 'feed')!
+      const manifests = sealManifests(feedPkg.sources ?? [], [feedPkg])
+      const registry = new Registry(manifests)
+      const scheduler = new Scheduler({
+        registry,
+        streams: [
+          {
+            id: 'stream-cd-health',
+            description: 'Catalog Monitor',
+            strategy: 'fanout',
+            cadence_seconds: 60,
+            vault_subdir: 'stream-cd-health',
+            sources: [
+              {
+                source_id: '@streamapp/feed/catalog-diff',
+                params: { url: 'https://api.example.com/monitor.json', initial_limit: 5 },
+              },
+            ],
+          },
+        ],
+        adapters: new Map([['catalog-diff', adapter]]),
+        resolveCreds: async () => ({}),
+        vaultRoot: join(dir, 'h-vault'),
+        vaultEnabled: false,
+        dedup,
+        itemStore,
+        health,
+      })
+
+      // Tick 1: initial 5 items
+      const first = await scheduler.tick('stream-cd-health')
+      expect(first.written).toBe(5)
+      expect(health.stateOf('@streamapp/feed/catalog-diff')).toBe('healthy')
+      expect(health.get('@streamapp/feed/catalog-diff')?.lifetimeItemCount).toBe(5)
+
+      // Ticks 2..11: 10 consecutive empty ticks (bypassing cache by varying harmless initial_limit param)
+      for (let i = 0; i < 10; i++) {
+        const res = await scheduler.tick('stream-cd-health', { params: { initial_limit: 6 + i } })
+        expect(res.fetched).toBe(0)
+        expect(res.written).toBe(0)
+        const h = health.get('@streamapp/feed/catalog-diff')!
+        expect(h.state).toBe('healthy')
+        expect(h.consecutiveEmpty).toBe(0)
+        expect(h.consecutiveError).toBe(0)
+      }
+
+      // Transient error degrades, then next healthy empty tick restores healthy & resets error count
+      failNext = true
+      await expect(
+        scheduler.tick('stream-cd-health', { params: { initial_limit: 50 } }),
+      ).rejects.toThrow(/transient upstream 503/)
+      expect(health.stateOf('@streamapp/feed/catalog-diff')).toBe('degraded')
+      expect(health.get('@streamapp/feed/catalog-diff')?.consecutiveError).toBe(1)
+
+      failNext = false
+      await scheduler.tick('stream-cd-health', { params: { initial_limit: 51 } })
+      const restored = health.get('@streamapp/feed/catalog-diff')!
+      expect(restored.state).toBe('healthy')
+      expect(restored.consecutiveError).toBe(0)
+      expect(restored.consecutiveEmpty).toBe(0)
+    } finally {
+      dedup.close()
+      itemStore.close()
     }
   })
 })

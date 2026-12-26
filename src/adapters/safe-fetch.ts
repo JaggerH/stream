@@ -92,6 +92,101 @@ export interface FetchedPage {
   finalUrl: string
 }
 
+export type SafeFetchOutcome =
+  | { ok: true; response: Response }
+  | {
+      ok: false
+      reason: 'invalid_url' | 'private_redirect' | 'too_large' | 'http_error' | 'timeout' | 'aborted' | 'network_error'
+      status?: number
+      code?: string
+      error?: unknown
+    }
+
+function extractErrorCode(err: unknown): string | undefined {
+  if (!err || typeof err !== 'object') return undefined
+  const rec = err as { code?: unknown; cause?: unknown }
+  if (typeof rec.code === 'string' && rec.code) return rec.code
+  if (rec.cause && typeof rec.cause === 'object') {
+    const causeCode = (rec.cause as { code?: unknown }).code
+    if (typeof causeCode === 'string' && causeCode) return causeCode
+  }
+  return undefined
+}
+
+function isTimeoutLikeError(err: unknown): boolean {
+  if (!err) return false
+  const code = extractErrorCode(err)
+  if (code === 'ETIMEDOUT' || code === 'UND_ERR_CONNECT_TIMEOUT' || code === 'UND_ERR_HEADERS_TIMEOUT' || code === 'UND_ERR_BODY_TIMEOUT') {
+    return true
+  }
+  if (err instanceof Error) {
+    if (err.name === 'TimeoutError' || err.name === 'AbortError') return true
+    if (/\b(?:ETIMEDOUT|TimeoutError|AbortError|timed?\s*out)\b/i.test(err.message)) return true
+  }
+  return false
+}
+
+/** Detailed variant of `safeFetchResponse` that preserves failure classification (HTTP status,
+ *  timeout vs caller abort, over-cap Content-Length, SSRF rejection) so callers like `FeedAdapter`
+ *  can retry strictly transient failures without retrying 4xx or SSRF blocks. */
+export async function safeFetchResponseDetailed(
+  rawUrl: string,
+  opts: {
+    maxBytes?: number
+    timeoutMs?: number
+    signal?: AbortSignal
+    userAgent?: string
+    headers?: Record<string, string>
+  } = {}
+): Promise<SafeFetchOutcome> {
+  const { maxBytes = 50_000_000, timeoutMs = 20_000 } = opts
+  const guarded = guardedFetch()
+  if (guarded) {
+    await assertCallerUrlAllowed(rawUrl) // 名单放行旧闸（publicHttpUrl）拦下的主机
+  } else if (!publicHttpUrl(rawUrl)) {
+    return { ok: false, reason: 'invalid_url' }
+  }
+  if (opts.signal?.aborted) {
+    return { ok: false, reason: 'aborted', error: opts.signal.reason }
+  }
+  const timeout = AbortSignal.timeout(timeoutMs)
+  let res: Response
+  try {
+    const init: RequestInit = {
+      headers: buildSafeFetchHeaders('*/*', opts),
+      signal: opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout,
+      redirect: 'follow',
+    }
+    res = guarded ? await guarded(rawUrl, init) : await ownedFetch(rawUrl, init)
+  } catch (e) {
+    // 守卫的拒绝要原样出去（它就是这次调用的答案），不能被吞成 null——那会被上层说成「没抓到」。
+    if (unwrapCallerUrlBlocked(e)) throw unwrapCallerUrlBlocked(e)
+    if (opts.signal?.aborted) {
+      return { ok: false, reason: 'aborted', error: e }
+    }
+    if (timeout.aborted || isTimeoutLikeError(e)) {
+      return { ok: false, reason: 'timeout', code: extractErrorCode(e), error: e }
+    }
+    return { ok: false, reason: 'network_error', code: extractErrorCode(e), error: e }
+  }
+  if (!res.ok) {
+    void res.body?.cancel().catch(() => {})
+    return { ok: false, reason: 'http_error', status: res.status }
+  }
+  if (guarded) {
+    await assertCallerUrlAllowed(res.url || rawUrl) // 重定向落点（连接层已逐跳判过，这里兜名单语义）
+  } else if (!publicHttpUrl(res.url || rawUrl)) {
+    void res.body?.cancel().catch(() => {})
+    return { ok: false, reason: 'private_redirect' } // redirect landed on a private host
+  }
+  const len = Number(res.headers.get('content-length') ?? '0')
+  if (len && len > maxBytes) {
+    void res.body?.cancel().catch(() => {})
+    return { ok: false, reason: 'too_large' }
+  }
+  return { ok: true, response: res }
+}
+
 /** SSRF-guarded binary fetch (any content-type) for byte payloads — images, PDFs. Returns
  *  the Response (so the caller reads the bytes + content-type) or null on a private host,
  *  timeout, non-2xx, a redirect to a private host, or an over-cap Content-Length.
@@ -109,36 +204,8 @@ export async function safeFetchResponse(
     headers?: Record<string, string>
   } = {}
 ): Promise<Response | null> {
-  const { maxBytes = 50_000_000, timeoutMs = 20_000 } = opts
-  const guarded = guardedFetch()
-  if (guarded) {
-    await assertCallerUrlAllowed(rawUrl) // 名单放行旧闸（publicHttpUrl）拦下的主机
-  } else if (!publicHttpUrl(rawUrl)) {
-    return null
-  }
-  const timeout = AbortSignal.timeout(timeoutMs)
-  let res: Response
-  try {
-    const init: RequestInit = {
-      headers: buildSafeFetchHeaders('*/*', opts),
-      signal: opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout,
-      redirect: 'follow',
-    }
-    res = guarded ? await guarded(rawUrl, init) : await ownedFetch(rawUrl, init)
-  } catch (e) {
-    // 守卫的拒绝要原样出去（它就是这次调用的答案），不能被吞成 null——那会被上层说成「没抓到」。
-    if (unwrapCallerUrlBlocked(e)) throw unwrapCallerUrlBlocked(e)
-    return null
-  }
-  if (!res.ok) return null
-  if (guarded) {
-    await assertCallerUrlAllowed(res.url || rawUrl) // 重定向落点（连接层已逐跳判过，这里兜名单语义）
-  } else if (!publicHttpUrl(res.url || rawUrl)) {
-    return null // redirect landed on a private host
-  }
-  const len = Number(res.headers.get('content-length') ?? '0')
-  if (len && len > maxBytes) return null
-  return res
+  const outcome = await safeFetchResponseDetailed(rawUrl, opts)
+  return outcome.ok ? outcome.response : null
 }
 
 /** Fetch a page's HTML (text/html only), with SSRF guard, timeout and a size cap.

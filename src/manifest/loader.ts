@@ -126,6 +126,7 @@ export const manifestSchema = z.object({
   runtime_config: runtimeConfigSchema.optional(),
   route: z.string().optional(),
   cadence_hint_seconds: z.number().positive(),
+  change_monitor: z.boolean().optional(),
   member_timeout_ms: z.number().positive().optional(),
   discoverable: z.boolean().default(true),
   /** 见 `pickableIn`。缺省（不写）= 两个选择面都能挑到；`[]` = 谁都挑不到（代码/流程直调的那些）。 */

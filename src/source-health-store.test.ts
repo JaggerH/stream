@@ -67,6 +67,28 @@ describe('SourceHealthStore', () => {
     expect(s.stateOf('a')).toBe('degraded') // 4th empty
   })
 
+  it('healthy empty outcome (change-monitor steady state) never degrades and clears prior errors', () => {
+    const s = new SourceHealthStore(path, { K: 4 })
+    s.record('cd', { kind: 'ok', itemCount: 10 })
+    for (let i = 0; i < 10; i++) {
+      const h = s.record('cd', { kind: 'empty', healthy: true })
+      expect(h.state).toBe('healthy')
+      expect(h.consecutiveEmpty).toBe(0)
+      expect(h.consecutiveError).toBe(0)
+      expect(h.lastOutcome).toBe('ok')
+    }
+    expect(s.get('cd')?.lifetimeItemCount).toBe(10)
+
+    // Recovers from a transient error even when the next healthy poll has 0 diffs
+    s.record('cd', { kind: 'error', message: 'HTTP 503', category: 'network' })
+    expect(s.stateOf('cd')).toBe('degraded')
+    const recovered = s.record('cd', { kind: 'empty', healthy: true })
+    expect(recovered.state).toBe('healthy')
+    expect(recovered.consecutiveError).toBe(0)
+    expect(recovered.consecutiveEmpty).toBe(0)
+    expect(recovered.lastError).toBeUndefined()
+  })
+
   it('hard error degrades on 1, dies on errK consecutive', () => {
     const s = new SourceHealthStore(path, { errK: 2 })
     s.record('a', { kind: 'error', message: 'boom' })

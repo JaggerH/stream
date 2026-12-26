@@ -1,21 +1,40 @@
-import { safeFetchResponse } from '../../src/adapters/safe-fetch.ts'
+import { safeFetchResponseDetailed, type SafeFetchOutcome } from '../../src/adapters/safe-fetch.ts'
 import type { Adapter, AdapterFetchResult, SourceExecutionContext } from '../../src/adapters/types.ts'
 import type { SourceManifest } from '../../src/manifest/types.ts'
 import { parseFeed } from './parse.ts'
 
-export const DEFAULT_FEED_TIMEOUT_MS = 15_000
-export const DEFAULT_FEED_MAX_BYTES = 5_000_000
+export const DEFAULT_FEED_TIMEOUT_MS = 20_000
+export const MAX_FEED_TIMEOUT_MS = 60_000
+export const DEFAULT_FEED_MAX_BYTES = 20_000_000
+export const MAX_FEED_MAX_BYTES = 50_000_000
+export const DEFAULT_FEED_RETRY_DELAY_MS = 1_500
+const RETRYABLE_HTTP_STATUSES = new Set([429, 502, 503, 504])
 export const FEED_ACCEPT_HEADER =
   'application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8'
+
+export type FeedFetchResponseFn = (
+  url: string,
+  opts?: {
+    maxBytes?: number
+    timeoutMs?: number
+    signal?: AbortSignal
+    userAgent?: string
+    headers?: Record<string, string>
+  },
+) => Promise<SafeFetchOutcome>
 
 export interface FeedAdapterOptions {
   timeoutMs?: number
   maxBytes?: number
+  retryDelayMs?: number
+  fetchResponse?: FeedFetchResponseFn
 }
 
 export interface FeedFetchOptions {
   userAgent?: string
   signal?: AbortSignal
+  timeoutMs?: number
+  maxBytes?: number
 }
 
 /**
@@ -55,9 +74,23 @@ export class FeedAdapter implements Adapter {
       typeof rawUserAgent === 'string' && rawUserAgent.trim() ? rawUserAgent.trim() : undefined
     const rawLimit = params.limit !== undefined && params.limit !== null ? Number(params.limit) : undefined
     const limit = rawLimit !== undefined && Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : undefined
+    const rawTimeoutMs = params.timeout_ms ?? params.timeoutMs
+    const parsedTimeoutMs = rawTimeoutMs !== undefined && rawTimeoutMs !== null ? Number(rawTimeoutMs) : undefined
+    const timeoutMs =
+      parsedTimeoutMs !== undefined && Number.isFinite(parsedTimeoutMs) && parsedTimeoutMs > 0
+        ? Math.min(Math.floor(parsedTimeoutMs), MAX_FEED_TIMEOUT_MS)
+        : undefined
+    const rawMaxBytes = params.max_bytes ?? params.maxBytes
+    const parsedMaxBytes = rawMaxBytes !== undefined && rawMaxBytes !== null ? Number(rawMaxBytes) : undefined
+    const maxBytes =
+      parsedMaxBytes !== undefined && Number.isFinite(parsedMaxBytes) && parsedMaxBytes > 0
+        ? Math.min(Math.floor(parsedMaxBytes), MAX_FEED_MAX_BYTES)
+        : undefined
     const fetchOpts: FeedFetchOptions = {
       ...(userAgent ? { userAgent } : {}),
       ...(ctx?.signal ? { signal: ctx.signal } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      ...(maxBytes !== undefined ? { maxBytes } : {}),
     }
     const xml =
       Object.keys(fetchOpts).length > 0 ? await this.fetchDoc(url, fetchOpts) : await this.fetchDoc(url)
@@ -75,6 +108,7 @@ export class FeedAdapter implements Adapter {
         ...(e.description ? { description: e.description } : {}),
         ...(e.pubDate ? { pubDate: e.pubDate } : {}),
         ...(e.author ? { author: e.author } : {}),
+        ...(e.comments ? { comments: e.comments } : {}),
         // Podcast audio — the generic normalizer (src/content/normalize.ts) reads exactly this
         // RSSHub shape: an `audio/*` enclosure becomes `archetype:'audio'` + a playable media
         // track, `itunes_duration` is parsed to `duration_s`, and `extract` then routes to `stt`
@@ -172,23 +206,63 @@ export async function readBoundedText(
   return new TextDecoder('utf-8').decode(merged)
 }
 
-/** Default transport: the shared guarded server-side fetch (SSRF baseline + the caller
- *  fetch guard when active), with a single combined deadline covering headers + streaming body
- *  read, a strict byte cap even for chunked transfer encoding, RSS/Atom Accept header, and
- *  optional per-source User-Agent override. */
-const defaultFetchDoc = async (
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason ?? new Error('aborted'))
+  }
+  if (ms <= 0) return Promise.resolve()
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal?.reason ?? new Error('aborted'))
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    timer.unref?.()
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+function isRetryableBodyError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const rec = err as { code?: unknown; name?: unknown; message?: unknown; cause?: unknown }
+  if (rec.code === 'ETIMEDOUT') return true
+  if (rec.cause && typeof rec.cause === 'object' && (rec.cause as { code?: unknown }).code === 'ETIMEDOUT') return true
+  if (rec.name === 'AbortError' || rec.name === 'TimeoutError') return true
+  if (typeof rec.message === 'string' && /\b(?:ETIMEDOUT|AbortError|TimeoutError|timed?\s*out)\b/i.test(rec.message)) {
+    return true
+  }
+  return false
+}
+
+interface FeedFetchAttemptFailure {
+  retryable: boolean
+  error: Error
+}
+
+async function fetchFeedOnce(
   url: string,
-  opts: FeedAdapterOptions & FeedFetchOptions = {},
-): Promise<string> => {
-  const timeoutMs = opts.timeoutMs ?? DEFAULT_FEED_TIMEOUT_MS
-  const maxBytes = opts.maxBytes ?? DEFAULT_FEED_MAX_BYTES
+  opts: {
+    timeoutMs: number
+    maxBytes: number
+    userAgent?: string
+    signal?: AbortSignal
+    fetchResponse: FeedFetchResponseFn
+  },
+): Promise<{ ok: true; text: string } | { ok: false; failure: FeedFetchAttemptFailure }> {
+  const { timeoutMs, maxBytes, fetchResponse } = opts
   const controller = new AbortController()
   let timedOut = false
   const onCallerAbort = () => {
     controller.abort(opts.signal?.reason ?? new Error('aborted'))
   }
   if (opts.signal?.aborted) {
-    throw new Error(`[feed] ${url}: fetch failed (aborted)`)
+    return {
+      ok: false,
+      failure: { retryable: false, error: new Error(`[feed] ${url}: fetch failed (aborted)`) },
+    }
   }
   opts.signal?.addEventListener('abort', onCallerAbort, { once: true })
   const timer = setTimeout(() => {
@@ -197,35 +271,143 @@ const defaultFetchDoc = async (
   }, timeoutMs)
   timer.unref?.()
   try {
-    const res = await safeFetchResponse(url, {
+    const outcome = await fetchResponse(url, {
       maxBytes,
       timeoutMs,
       signal: controller.signal,
       ...(opts.userAgent ? { userAgent: opts.userAgent } : {}),
       headers: { Accept: FEED_ACCEPT_HEADER },
     })
-    if (!res) {
-      if (timedOut) {
-        throw new Error(`[feed] ${url}: fetch failed (timeout after ${timeoutMs}ms)`)
-      }
+    if (!outcome.ok) {
       if (opts.signal?.aborted) {
-        throw new Error(`[feed] ${url}: fetch failed (aborted)`)
+        return {
+          ok: false,
+          failure: { retryable: false, error: new Error(`[feed] ${url}: fetch failed (aborted)`) },
+        }
       }
-      throw new Error(`[feed] ${url}: fetch failed (not public http(s), timeout, or non-2xx)`)
+      if (timedOut || outcome.reason === 'timeout') {
+        return {
+          ok: false,
+          failure: {
+            retryable: true,
+            error: new Error(`[feed] ${url}: fetch failed (timeout after ${timeoutMs}ms)`),
+          },
+        }
+      }
+      if (outcome.reason === 'http_error') {
+        const status = outcome.status ?? 0
+        return {
+          ok: false,
+          failure: {
+            retryable: RETRYABLE_HTTP_STATUSES.has(status),
+            error: new Error(`[feed] ${url}: fetch failed (HTTP ${status})`),
+          },
+        }
+      }
+      if (outcome.reason === 'too_large') {
+        return {
+          ok: false,
+          failure: {
+            retryable: false,
+            error: new Error(`[feed] ${url}: fetch failed (response exceeded ${maxBytes} bytes)`),
+          },
+        }
+      }
+      if (outcome.reason === 'network_error' && isRetryableBodyError(outcome.error)) {
+        return {
+          ok: false,
+          failure: {
+            retryable: true,
+            error: new Error(
+              `[feed] ${url}: fetch failed (${outcome.error instanceof Error ? outcome.error.message : String(outcome.code ?? 'timeout')})`,
+            ),
+          },
+        }
+      }
+      return {
+        ok: false,
+        failure: {
+          retryable: false,
+          error: new Error(`[feed] ${url}: fetch failed (not public http(s), timeout, or non-2xx)`),
+        },
+      }
     }
     try {
-      return await readBoundedText(res, maxBytes, controller.signal)
+      const text = await readBoundedText(outcome.response, maxBytes, controller.signal)
+      return { ok: true, text }
     } catch (e) {
-      if (timedOut) {
-        throw new Error(`[feed] ${url}: fetch failed (body read timeout after ${timeoutMs}ms)`)
-      }
       if (opts.signal?.aborted) {
-        throw new Error(`[feed] ${url}: fetch failed (aborted)`)
+        return {
+          ok: false,
+          failure: { retryable: false, error: new Error(`[feed] ${url}: fetch failed (aborted)`) },
+        }
       }
-      throw new Error(`[feed] ${url}: fetch failed (${e instanceof Error ? e.message : String(e)})`)
+      if (timedOut || isRetryableBodyError(e)) {
+        return {
+          ok: false,
+          failure: {
+            retryable: true,
+            error: new Error(
+              timedOut
+                ? `[feed] ${url}: fetch failed (body read timeout after ${timeoutMs}ms)`
+                : `[feed] ${url}: fetch failed (${e instanceof Error ? e.message : String(e)})`,
+            ),
+          },
+        }
+      }
+      return {
+        ok: false,
+        failure: {
+          retryable: false,
+          error: new Error(`[feed] ${url}: fetch failed (${e instanceof Error ? e.message : String(e)})`),
+        },
+      }
     }
   } finally {
     clearTimeout(timer)
     opts.signal?.removeEventListener('abort', onCallerAbort)
   }
+}
+
+/** Default transport: the shared guarded server-side fetch (SSRF baseline + the caller
+ *  fetch guard when active), with a single combined deadline covering headers + streaming body
+ *  read, a strict byte cap even for chunked transfer encoding, RSS/Atom Accept header, optional
+ *  per-source User-Agent / timeout_ms / max_bytes overrides, and 1 automatic backoff retry on
+ *  transient timeout (`AbortError` / `ETIMEDOUT`) or HTTP 429 / 502 / 503 / 504. */
+const defaultFetchDoc = async (
+  url: string,
+  opts: FeedAdapterOptions & FeedFetchOptions = {},
+): Promise<string> => {
+  const timeoutMs = Math.min(opts.timeoutMs ?? DEFAULT_FEED_TIMEOUT_MS, MAX_FEED_TIMEOUT_MS)
+  const maxBytes = Math.min(opts.maxBytes ?? DEFAULT_FEED_MAX_BYTES, MAX_FEED_MAX_BYTES)
+  const retryDelayMs = opts.retryDelayMs ?? DEFAULT_FEED_RETRY_DELAY_MS
+  const fetchResponse = opts.fetchResponse ?? safeFetchResponseDetailed
+
+  const first = await fetchFeedOnce(url, {
+    timeoutMs,
+    maxBytes,
+    userAgent: opts.userAgent,
+    signal: opts.signal,
+    fetchResponse,
+  })
+  if (first.ok) return first.text
+  if (!first.failure.retryable || opts.signal?.aborted) {
+    throw first.failure.error
+  }
+
+  try {
+    await sleepWithSignal(retryDelayMs, opts.signal)
+  } catch {
+    throw new Error(`[feed] ${url}: fetch failed (aborted)`)
+  }
+
+  const second = await fetchFeedOnce(url, {
+    timeoutMs,
+    maxBytes,
+    userAgent: opts.userAgent,
+    signal: opts.signal,
+    fetchResponse,
+  })
+  if (second.ok) return second.text
+  throw second.failure.error
 }

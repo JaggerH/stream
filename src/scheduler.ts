@@ -716,10 +716,18 @@ export class Scheduler {
           if (recordHealth) this.opts.onHarvestSkipped?.(sourceId, `本轮未采集（${manifest.adapter} declined）`)
           return normalized
         }
+        const emptyIsHealthy =
+          adapter.emptyIsHealthy === true ||
+          manifest.change_monitor === true ||
+          (!Array.isArray(got) && got.emptyIsHealthy === true)
         if (recordHealth) {
           this.opts.health?.record(
             sourceId,
-            normalized.length ? { kind: 'ok', itemCount: normalized.length } : { kind: 'empty' }
+            normalized.length > 0
+              ? { kind: 'ok', itemCount: normalized.length }
+              : emptyIsHealthy
+                ? { kind: 'empty', healthy: true }
+                : { kind: 'empty' },
           )
           this.opts.onOutcome?.(sourceId)
         } else if (this.opts.health?.clearAuthFailure(sourceId)) {

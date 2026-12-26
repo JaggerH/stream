@@ -20,6 +20,10 @@ import {
   type EventCluster,
   type LlmClientConfig,
 } from '../intelligence/index.ts'
+import {
+  DEFAULT_AGGREGATOR_DOMAINS,
+  detectAggregatorKind,
+} from '../intelligence/attribution.ts'
 import { KnowledgeMiddlewareStore } from '../knowledge/index.ts'
 import type { JsonSchema } from '../knowledge/schema-validator.ts'
 import type { WebhookFetch } from '../webhooks/index.ts'
@@ -30,7 +34,7 @@ import {
   shortHash,
   slugify,
 } from './internal.ts'
-import { computeRawSignalId } from './raw-signal.ts'
+import { computeRawSignalId, type CredibilityTier } from './raw-signal.ts'
 
 /**
  * Built-in Harvest -> L2-L5 middleware batch cycle (`src/middleware/cycle.ts`).
@@ -39,12 +43,30 @@ import { computeRawSignalId } from './raw-signal.ts'
  * monitor config, and toggle is passed explicitly via `MiddlewareCycleOptions`.
  */
 
+export interface SourceMetaEntry {
+  campTag?: string
+  credibilityTier?: CredibilityTier
+  role?: string
+}
+
+export type SourceMetaMap = Record<string, SourceMetaEntry>
+
+export interface SourceMetaFile {
+  sources?: SourceMetaMap
+  domains?: SourceMetaMap
+  bridgingPolicy?: BridgingPolicy
+  [streamIdOrKey: string]: SourceMetaEntry | SourceMetaMap | BridgingPolicy | undefined
+}
+
 export interface MonitorsConfig {
   catalogMonitors?: CatalogDiffMonitorConfig[]
   pageMonitors?: PageDiffMonitorConfig[]
   attributionOptions?: AttributionOptions
   bridgingPolicy?: BridgingPolicy
   namespace?: string
+  channels?: string[]
+  sourceMeta?: SourceMetaMap | SourceMetaFile
+  domains?: SourceMetaMap
 }
 
 export interface CycleWatermark {
@@ -61,6 +83,12 @@ export interface MiddlewareCycleOptions {
   attributionOptions?: AttributionOptions
   bridgingPolicy?: BridgingPolicy
   namespace?: string
+  /** Optional channel IDs or labels (from `stream.db`'s `channels` table) to restrict the cycle scan. */
+  channels?: string[]
+  /** Optional per-source metadata (`streamId`/`sourceId` -> `{ campTag, credibilityTier, role }`, or `{ sources, domains }`). */
+  sourceMeta?: SourceMetaMap | SourceMetaFile
+  /** Optional URL-domain fallback metadata (`domain` -> `{ campTag, credibilityTier, role }`). */
+  domains?: SourceMetaMap
   dispatchWebhooks?: boolean
   dryRun?: boolean
   maxItems?: number
@@ -100,6 +128,14 @@ interface StreamMeta {
   label?: string
   campTag?: string
   sourceId?: string
+  feedUrl?: string
+}
+
+interface ResolvedSourceMetaIndex {
+  bySource: Map<string, SourceMetaEntry>
+  byDomain: Map<string, SourceMetaEntry>
+  declaredCamps: string[]
+  bridgingPolicy?: BridgingPolicy
 }
 
 interface HarvestedItemRecord {
@@ -132,6 +168,8 @@ const INTEL_EVENTS_JSON_SCHEMA: JsonSchema = {
     bridgingMultiplier: { type: 'number' },
     isBlindspot: { type: 'boolean' },
     campTag: { type: 'string' },
+    credibilityTier: { type: 'number' },
+    firstSeenAt: { type: 'string' },
     publishedAt: { type: 'string' },
     observedAt: { type: 'string' },
   },
@@ -164,6 +202,310 @@ function parseIsoMs(value: unknown): number | null {
   if (typeof value !== 'string' || !value.trim()) return null
   const ms = Date.parse(value)
   return Number.isFinite(ms) ? ms : null
+}
+
+function pickEarliestIso(candidates: ReadonlyArray<unknown>): string | undefined {
+  let bestIso: string | undefined
+  let bestMs = Number.POSITIVE_INFINITY
+  for (const raw of candidates) {
+    const iso = nonEmptyString(raw)
+    if (!iso) continue
+    const ms = parseIsoMs(iso)
+    if (ms === null) continue
+    if (ms < bestMs) {
+      bestMs = ms
+      bestIso = iso
+    }
+  }
+  return bestIso
+}
+
+function normalizeHost(raw: string): string | null {
+  let value = raw.trim()
+  if (!value) return null
+  if (value.includes('://') || value.includes('/') || value.includes(':')) {
+    try {
+      const parsed = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(value) ? value : `https://${value}`)
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+      value = parsed.hostname
+    } catch {
+      return null
+    }
+  }
+  value = value.toLowerCase().replace(/^www\./, '').replace(/\.$/, '')
+  if (!value || /\s/.test(value)) return null
+  return value
+}
+
+function parseCredibilityTier(raw: unknown): CredibilityTier | undefined {
+  if (raw === 1 || raw === 2 || raw === 3 || raw === 4) return raw
+  if (typeof raw === 'string' && /^[1-4]$/.test(raw.trim())) {
+    return Number(raw.trim()) as CredibilityTier
+  }
+  return undefined
+}
+
+function parseSourceMetaEntry(raw: unknown): SourceMetaEntry | null {
+  if (!isPlainObject(raw)) return null
+  const campTag = nonEmptyString(raw.campTag) ?? nonEmptyString(raw.camp_tag) ?? nonEmptyString(raw.camp)
+  const credibilityTier = parseCredibilityTier(raw.credibilityTier ?? raw.credibility_tier)
+  const role = nonEmptyString(raw.role)
+  if (!campTag && credibilityTier === undefined && !role) return null
+  return {
+    ...(campTag ? { campTag } : {}),
+    ...(credibilityTier !== undefined ? { credibilityTier } : {}),
+    ...(role ? { role } : {}),
+  }
+}
+
+function mergeSourceMetaEntry(base: SourceMetaEntry | undefined, override: SourceMetaEntry | undefined): SourceMetaEntry {
+  const campTag = override?.campTag ?? base?.campTag
+  const credibilityTier = override?.credibilityTier ?? base?.credibilityTier
+  const role = override?.role ?? base?.role
+  return {
+    ...(campTag ? { campTag } : {}),
+    ...(credibilityTier !== undefined ? { credibilityTier } : {}),
+    ...(role ? { role } : {}),
+  }
+}
+
+function ingestSourceMetaLayer(
+  layer: SourceMetaMap | SourceMetaFile | undefined,
+  bySource: Map<string, SourceMetaEntry>,
+  byDomain: Map<string, SourceMetaEntry>,
+  policyOut: { value?: BridgingPolicy },
+): void {
+  if (!layer || !isPlainObject(layer)) return
+
+  if (isPlainObject(layer.bridgingPolicy)) {
+    policyOut.value = { ...(policyOut.value ?? {}), ...(layer.bridgingPolicy as BridgingPolicy) }
+  }
+
+  const rawSources = layer.sources
+  const hasNestedSources = isPlainObject(rawSources) && parseSourceMetaEntry(rawSources) === null
+  if (hasNestedSources) {
+    for (const [key, val] of Object.entries(rawSources as Record<string, unknown>)) {
+      const id = key.trim()
+      const entry = parseSourceMetaEntry(val)
+      if (id && entry) bySource.set(id, mergeSourceMetaEntry(bySource.get(id), entry))
+    }
+  }
+
+  const rawDomains = layer.domains
+  const hasNestedDomains = isPlainObject(rawDomains) && parseSourceMetaEntry(rawDomains) === null
+  if (hasNestedDomains) {
+    for (const [key, val] of Object.entries(rawDomains as Record<string, unknown>)) {
+      const host = normalizeHost(key)
+      const entry = parseSourceMetaEntry(val)
+      if (host && entry) byDomain.set(host, mergeSourceMetaEntry(byDomain.get(host), entry))
+    }
+  }
+
+  for (const [key, val] of Object.entries(layer)) {
+    if (key === 'bridgingPolicy') continue
+    if (key === 'sources' && hasNestedSources) continue
+    if (key === 'domains' && hasNestedDomains) continue
+    const id = key.trim()
+    const entry = parseSourceMetaEntry(val)
+    if (id && entry) bySource.set(id, mergeSourceMetaEntry(bySource.get(id), entry))
+  }
+}
+
+function buildSourceMetaIndex(
+  monitorsConfig: MonitorsConfig | undefined,
+  sourceMeta: SourceMetaMap | SourceMetaFile | undefined,
+  domains: SourceMetaMap | undefined,
+): ResolvedSourceMetaIndex {
+  const bySource = new Map<string, SourceMetaEntry>()
+  const byDomain = new Map<string, SourceMetaEntry>()
+  const policyHolder: { value?: BridgingPolicy } = {}
+
+  ingestSourceMetaLayer(monitorsConfig?.sourceMeta, bySource, byDomain, policyHolder)
+  if (monitorsConfig?.domains && isPlainObject(monitorsConfig.domains)) {
+    for (const [key, val] of Object.entries(monitorsConfig.domains)) {
+      const host = normalizeHost(key)
+      const entry = parseSourceMetaEntry(val)
+      if (host && entry) byDomain.set(host, mergeSourceMetaEntry(byDomain.get(host), entry))
+    }
+  }
+
+  ingestSourceMetaLayer(sourceMeta, bySource, byDomain, policyHolder)
+  if (domains && isPlainObject(domains)) {
+    for (const [key, val] of Object.entries(domains)) {
+      const host = normalizeHost(key)
+      const entry = parseSourceMetaEntry(val)
+      if (host && entry) byDomain.set(host, mergeSourceMetaEntry(byDomain.get(host), entry))
+    }
+  }
+
+  const declaredCamps: string[] = []
+  const seenCamps = new Set<string>()
+  const collectCamp = (entry: SourceMetaEntry): void => {
+    if (entry.campTag && !seenCamps.has(entry.campTag)) {
+      seenCamps.add(entry.campTag)
+      declaredCamps.push(entry.campTag)
+    }
+  }
+  for (const entry of bySource.values()) collectCamp(entry)
+  for (const entry of byDomain.values()) collectCamp(entry)
+
+  return {
+    bySource,
+    byDomain,
+    declaredCamps,
+    ...(policyHolder.value ? { bridgingPolicy: policyHolder.value } : {}),
+  }
+}
+
+function lookupDomainMeta(
+  byDomain: ReadonlyMap<string, SourceMetaEntry>,
+  url: string | undefined,
+): SourceMetaEntry | undefined {
+  if (!url || byDomain.size === 0) return undefined
+  const host = normalizeHost(url)
+  if (!host) return undefined
+  const exact = byDomain.get(host)
+  if (exact) return exact
+  let bestDomain = ''
+  let bestEntry: SourceMetaEntry | undefined
+  for (const [domain, entry] of byDomain.entries()) {
+    if (host.endsWith(`.${domain}`) && domain.length > bestDomain.length) {
+      bestDomain = domain
+      bestEntry = entry
+    }
+  }
+  return bestEntry
+}
+
+function lookupSourceMeta(
+  index: ResolvedSourceMetaIndex,
+  streamId: string | undefined,
+  sourceId: string | undefined,
+  url: string | undefined,
+): { exact?: SourceMetaEntry; domain?: SourceMetaEntry } {
+  const byStream = streamId ? index.bySource.get(streamId) : undefined
+  const bySrc = sourceId ? index.bySource.get(sourceId) : undefined
+  const exact = byStream || bySrc ? mergeSourceMetaEntry(bySrc, byStream) : undefined
+  const domain = lookupDomainMeta(index.byDomain, url)
+  return {
+    ...(exact ? { exact } : {}),
+    ...(domain ? { domain } : {}),
+  }
+}
+
+function normalizeChannelFilter(channels: readonly string[] | undefined): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  for (const raw of channels ?? []) {
+    const trimmed = typeof raw === 'string' ? raw.trim() : ''
+    if (!trimmed) continue
+    const key = trimmed.toLowerCase()
+    if (seen.has(key)) continue
+    seen.add(key)
+    out.push(trimmed)
+  }
+  return out
+}
+
+function resolveWatermarkPath(dataDir: string, namespace: string, channels: readonly string[]): string {
+  if (namespace === 'default' && channels.length === 0) {
+    return join(dataDir, 'monitors', 'cycle-watermark.json')
+  }
+  const sortedChannels = [...channels].map((c) => c.toLowerCase()).sort()
+  const scopeKey = `${namespace}\u0000${sortedChannels.join('\u0000')}`
+  const parts: string[] = []
+  if (namespace !== 'default') parts.push(`ns-${slugify(namespace, 'ns').slice(0, 32)}`)
+  if (sortedChannels.length > 0) {
+    parts.push(`ch-${slugify(sortedChannels.join('_'), 'ch').slice(0, 40)}`)
+  }
+  return join(dataDir, 'monitors', `cycle-watermark.${parts.join('.')}-${shortHash(scopeKey, 8)}.json`)
+}
+
+function resolveChannelStreamIds(
+  streamDbPath: string,
+  requestedChannels: readonly string[],
+  warnings: string[],
+): Set<string> {
+  const allowed = new Set<string>()
+  if (!existsSync(streamDbPath)) {
+    warnings.push(`Cannot resolve channels (${requestedChannels.join(', ')}): ${streamDbPath} not found`)
+    return allowed
+  }
+
+  let db: Database.Database | null = null
+  try {
+    db = new Database(streamDbPath, { readonly: true, fileMustExist: true })
+    const tables = listTables(db)
+    if (!tables.has('channels')) {
+      warnings.push(`Cannot resolve channels (${requestedChannels.join(', ')}): no channels table in ${streamDbPath}`)
+      return allowed
+    }
+    const cols = listColumns(db, 'channels')
+    if (!cols.has('id') || !cols.has('stream_ids')) {
+      warnings.push(`Cannot resolve channels (${requestedChannels.join(', ')}): channels table missing id/stream_ids`)
+      return allowed
+    }
+    const selectCols = ['id', 'stream_ids']
+    if (cols.has('label')) selectCols.push('label')
+
+    const rows = db.prepare(`SELECT ${selectCols.join(', ')} FROM channels`).all() as Array<Record<string, unknown>>
+    for (const req of requestedChannels) {
+      const reqLower = req.toLowerCase()
+      const matched = rows.filter((row) => {
+        const id = nonEmptyString(row.id)
+        const label = nonEmptyString(row.label)
+        return (
+          id === req ||
+          label === req ||
+          id?.toLowerCase() === reqLower ||
+          label?.toLowerCase() === reqLower
+        )
+      })
+      if (matched.length === 0) {
+        warnings.push(`Channel "${req}" not found in ${streamDbPath}`)
+        continue
+      }
+      for (const row of matched) {
+        if (typeof row.stream_ids !== 'string' || !row.stream_ids.trim()) continue
+        try {
+          const decoded: unknown = JSON.parse(row.stream_ids)
+          if (Array.isArray(decoded)) {
+            for (const sid of decoded) {
+              const s = nonEmptyString(sid)
+              if (s) allowed.add(s)
+            }
+          }
+        } catch {
+          warnings.push(`Channel "${nonEmptyString(row.id) ?? req}" has malformed stream_ids JSON`)
+        }
+      }
+    }
+  } catch (err) {
+    warnings.push(`Could not read channels from ${streamDbPath}: ${err instanceof Error ? err.message : String(err)}`)
+  } finally {
+    db?.close()
+  }
+
+  return allowed
+}
+
+function extractUrlsFromRawText(raw: string): string[] {
+  const urls: string[] = []
+  const seen = new Set<string>()
+  const push = (u: string): void => {
+    const cleaned = u.trim().replace(/[)\]}>.,;:'"`]+$/g, '')
+    if (!cleaned || seen.has(cleaned)) return
+    seen.add(cleaned)
+    urls.push(cleaned)
+  }
+  for (const m of raw.matchAll(/\bhref\s*=\s*(?:"([^"]+)"|'([^']+)')/gi)) {
+    const href = m[1] ?? m[2]
+    if (href && /^https?:\/\//i.test(href.trim())) push(href)
+  }
+  for (const m of raw.matchAll(/https?:\/\/[^\s<>"'`]+/gi)) {
+    if (m[0]) push(m[0])
+  }
+  return urls
 }
 
 function readWatermark(watermarkPath: string, warnings: string[]): CycleWatermark | null {
@@ -226,6 +568,7 @@ function loadStreamMetadata(streamDbPath: string, warnings: string[]): Map<strin
       if (!id) continue
       let campTag = nonEmptyString(row.camp_tag)
       let sourceId = nonEmptyString(row.source_id)
+      let feedUrl: string | undefined
       if (typeof row.options === 'string' && row.options.trim()) {
         try {
           const opts = JSON.parse(row.options) as Record<string, unknown>
@@ -239,12 +582,30 @@ function loadStreamMetadata(streamDbPath: string, warnings: string[]): Map<strin
           // ignore malformed options JSON
         }
       }
+      if (typeof row.members === 'string' && row.members.trim()) {
+        try {
+          const members = JSON.parse(row.members) as unknown
+          if (Array.isArray(members)) {
+            for (const m of members) {
+              if (!isPlainObject(m) || !isPlainObject(m.params)) continue
+              const u = nonEmptyString(m.params.url)
+              if (u) {
+                feedUrl = u
+                break
+              }
+            }
+          }
+        } catch {
+          // ignore malformed members JSON
+        }
+      }
       const label = nonEmptyString(row.label) ?? nonEmptyString(row.name)
       map.set(id, {
         id,
         ...(label ? { label } : {}),
         ...(campTag ? { campTag } : {}),
         ...(sourceId ? { sourceId } : {}),
+        ...(feedUrl ? { feedUrl } : {}),
       })
     }
   } catch (err) {
@@ -278,6 +639,9 @@ function resolveItemSourceId(
 function readItemsFromSqlite(
   dbPath: string,
   streamMetaMap: Map<string, StreamMeta>,
+  sourceMetaIndex: ResolvedSourceMetaIndex,
+  allowedStreamIds: ReadonlySet<string> | undefined,
+  aggregatorDomains: readonly string[],
   cutoffMs: number,
   strictCutoff: boolean,
   watermarkSeq: number | undefined,
@@ -286,6 +650,8 @@ function readItemsFromSqlite(
   warnings: string[],
 ): HarvestedItemRecord[] {
   if (!existsSync(dbPath)) return []
+  if (allowedStreamIds !== undefined && allowedStreamIds.size === 0) return []
+  if (maxItems <= 0) return []
 
   let db: Database.Database | null = null
   try {
@@ -304,9 +670,18 @@ function readItemsFromSqlite(
           : ''
 
     const limit = Math.max(maxItems * 2, 1000)
-    const rows = db.prepare(`SELECT * FROM ${tableName} ${orderClause} LIMIT ?`).all(limit) as Array<
-      Record<string, unknown>
-    >
+    let rows: Array<Record<string, unknown>>
+    if (allowedStreamIds !== undefined && cols.has('stream_id') && allowedStreamIds.size <= 500) {
+      const streamList = [...allowedStreamIds]
+      const placeholders = streamList.map(() => '?').join(', ')
+      rows = db
+        .prepare(`SELECT * FROM ${tableName} WHERE stream_id IN (${placeholders}) ${orderClause} LIMIT ?`)
+        .all(...streamList, limit) as Array<Record<string, unknown>>
+    } else {
+      rows = db.prepare(`SELECT * FROM ${tableName} ${orderClause} LIMIT ?`).all(limit) as Array<
+        Record<string, unknown>
+      >
+    }
 
     const results: HarvestedItemRecord[] = []
     for (const row of rows) {
@@ -327,6 +702,11 @@ function readItemsFromSqlite(
         continue
       }
 
+      const rowStreamId = nonEmptyString(row.stream_id) ?? nonEmptyString(parsed?.stream_id)
+      if (allowedStreamIds !== undefined && (!rowStreamId || !allowedStreamIds.has(rowStreamId))) {
+        continue
+      }
+
       const createdAtRaw =
         nonEmptyString(row.created_at) ??
         nonEmptyString(row.ingested_at) ??
@@ -337,6 +717,14 @@ function readItemsFromSqlite(
         nonEmptyString(parsed?.timestamp) ??
         nowIso
 
+      const firstSeenAt =
+        pickEarliestIso([
+          parsed?.fetched_at,
+          row.created_at,
+          row.ingested_at,
+          row.fetched_at,
+        ]) ?? createdAtRaw
+
       const createdMs = parseIsoMs(createdAtRaw)
       if (watermarkSeq !== undefined && seq !== undefined) {
         if (seq <= watermarkSeq) continue
@@ -344,23 +732,30 @@ function readItemsFromSqlite(
         if (strictCutoff ? createdMs <= cutoffMs : createdMs < cutoffMs) continue
       }
 
-      const rowStreamId = nonEmptyString(row.stream_id) ?? nonEmptyString(parsed?.stream_id)
       const rowSourceId = nonEmptyString(row.source_id) ?? nonEmptyString(row.source)
       const parsedSourceId = nonEmptyString(parsed?.source_id)
       const streamMeta = rowStreamId ? streamMetaMap.get(rowStreamId) : undefined
       const sourceId = resolveItemSourceId(rowStreamId, rowSourceId, parsedSourceId, streamMeta)
 
       const contentObj = parsed && isPlainObject(parsed.content) ? parsed.content : undefined
+      const rawObj = parsed && isPlainObject(parsed.raw) ? parsed.raw : undefined
       const rawTitle =
         nonEmptyString(parsed?.title) ??
         nonEmptyString(row.title) ??
         nonEmptyString(contentObj?.title)
       const title = rawTitle ? cleanText(rawTitle) : ''
 
+      const rawBodyHtml =
+        nonEmptyString(parsed?.body_html) ??
+        nonEmptyString(row.body_html) ??
+        nonEmptyString(rawObj?.description)
+      const rawContentText = nonEmptyString(contentObj?.text)
+      const rawComments = nonEmptyString(rawObj?.comments)
+
       const rawBody =
         nonEmptyString(parsed?.body_text) ??
-        nonEmptyString(contentObj?.text) ??
-        nonEmptyString(parsed?.body_html) ??
+        rawContentText ??
+        rawBodyHtml ??
         nonEmptyString(row.body_text) ??
         nonEmptyString(row.body) ??
         nonEmptyString(row.content) ??
@@ -394,17 +789,89 @@ function readItemsFromSqlite(
         nonEmptyString(row.timestamp) ??
         createdAtRaw
       const author = nonEmptyString(parsed?.author) ?? nonEmptyString(row.author)
-      const campTag =
+
+      const metaMatch = lookupSourceMeta(sourceMetaIndex, rowStreamId, sourceId, canonicalUrl)
+      const itemCampTag =
         nonEmptyString(row.camp_tag) ??
         nonEmptyString(row.camp) ??
         nonEmptyString(parsed?.campTag) ??
-        nonEmptyString(parsed?.camp_tag) ??
-        streamMeta?.campTag
+        nonEmptyString(parsed?.camp_tag)
+      const campTag =
+        metaMatch.exact?.campTag ??
+        itemCampTag ??
+        streamMeta?.campTag ??
+        metaMatch.domain?.campTag
+
+      const itemCredibilityTier = parseCredibilityTier(
+        row.credibility_tier ?? row.credibilityTier ?? parsed?.credibilityTier ?? parsed?.credibility_tier,
+      )
+      const credibilityTier =
+        metaMatch.exact?.credibilityTier ??
+        itemCredibilityTier ??
+        metaMatch.domain?.credibilityTier
+
+      const sourceRole = metaMatch.exact?.role ?? metaMatch.domain?.role
+
+      // Collect outbound links from raw HTML / description / comments / content.text / media / attachments
+      // before HTML stripping destroys <a href="..."> attributes, so L2 aggregator penetration sees them.
+      const outboundUrls: string[] = []
+      const seenOutbound = new Set<string>()
+      const pushOutbound = (candidate: string | undefined): void => {
+        if (!candidate) return
+        const trimmed = candidate.trim()
+        if (!trimmed || seenOutbound.has(trimmed)) return
+        seenOutbound.add(trimmed)
+        outboundUrls.push(trimmed)
+      }
+      if (rawObj) {
+        pushOutbound(nonEmptyString(rawObj.outboundUrl))
+        if (Array.isArray(rawObj.outboundUrls)) {
+          for (const u of rawObj.outboundUrls) pushOutbound(nonEmptyString(u))
+        }
+        if (Array.isArray(rawObj.outboundLinks)) {
+          for (const u of rawObj.outboundLinks) pushOutbound(nonEmptyString(u))
+        }
+      }
+      if (Array.isArray(parsed?.attachments)) {
+        for (const u of parsed.attachments) pushOutbound(nonEmptyString(u))
+      }
+      if (Array.isArray(contentObj?.media)) {
+        for (const m of contentObj.media) {
+          if (!isPlainObject(m)) continue
+          if (m.kind === 'link') pushOutbound(nonEmptyString(m.url))
+          pushOutbound(nonEmptyString(m.page_url))
+        }
+      }
+      for (const blob of [rawBodyHtml, nonEmptyString(rawObj?.description), rawComments, rawContentText]) {
+        if (!blob) continue
+        for (const u of extractUrlsFromRawText(blob)) pushOutbound(u)
+      }
+
+      // Detect aggregator origin from source role, feed subscription URL, source_route, or RSS <comments>.
+      const sourceRoute = nonEmptyString(parsed?.source_route)
+      let detectedAggregator =
+        sourceRole && /^(?:aggregator|relay|digest)$/i.test(sourceRole)
+          ? 'aggregator'
+          : null
+      if (!detectedAggregator) {
+        for (const originUrl of [streamMeta?.feedUrl, sourceRoute, rawComments]) {
+          if (!originUrl) continue
+          const kind = detectAggregatorKind({ url: originUrl }, aggregatorDomains)
+          if (kind) {
+            detectedAggregator = kind
+            break
+          }
+        }
+      }
 
       const rawPayload: Record<string, unknown> = {
         ...(parsed ? { streamItemId: parsed.id, sourceRoute: parsed.source_route } : {}),
         ...(rowStreamId ? { streamId: rowStreamId } : {}),
         ...(streamMeta?.label ? { streamLabel: streamMeta.label } : {}),
+        ...(streamMeta?.feedUrl ? { feedUrl: streamMeta.feedUrl } : {}),
+        ...(rawComments ? { commentsUrl: rawComments } : {}),
+        ...(sourceRole ? { sourceRole } : {}),
+        ...(outboundUrls.length > 0 ? { outboundUrls } : {}),
       }
 
       const signal: ClusterableSignal = {
@@ -412,11 +879,16 @@ function readItemsFromSqlite(
         sourceId,
         ...(title ? { title } : {}),
         bodyText,
+        ...(rawBodyHtml ? { description: rawBodyHtml } : {}),
+        ...(outboundUrls.length > 0 ? { outboundUrls } : {}),
+        ...(detectedAggregator ? { sourceKind: detectedAggregator } : {}),
         ...(canonicalUrl ? { canonicalUrl, url: canonicalUrl } : {}),
         ...(author ? { author } : {}),
         publishedAt,
         ingestedAt: createdAtRaw,
+        firstSeenAt,
         ...(campTag ? { campTag } : {}),
+        ...(credibilityTier !== undefined ? { credibilityTier } : {}),
         rawPayload,
       }
 
@@ -433,9 +905,26 @@ function readItemsFromSqlite(
   }
 }
 
+function resolveClusterFirstSeenAt(
+  cluster: EventCluster<ClusterableSignal>,
+  existingFirstSeenAt: string | undefined,
+  nowIso: string,
+): string {
+  return (
+    pickEarliestIso([
+      existingFirstSeenAt,
+      ...cluster.signals.map((s) => s.firstSeenAt ?? s.ingestedAt),
+    ]) ??
+    cluster.primary.firstSeenAt ??
+    cluster.primary.ingestedAt ??
+    nowIso
+  )
+}
+
 function buildClusterEventRecord(
   cluster: EventCluster<ClusterableSignal>,
   blindspotClusterIds: ReadonlySet<string>,
+  firstSeenAt: string,
   nowIso: string,
 ): Record<string, unknown> {
   const primary = cluster.primary
@@ -443,6 +932,9 @@ function buildClusterEventRecord(
   const summary = (primary.bodyText ?? '').slice(0, 500)
   const primaryUrl = cluster.attribution.resolvedPrimaryUrl ?? primary.canonicalUrl ?? primary.url
   const primaryDomain = cluster.attribution.resolvedPrimaryDomain
+  const campTag = primary.campTag ?? cluster.signals.find((s) => s.campTag)?.campTag
+  const credibilityTier =
+    primary.credibilityTier ?? cluster.signals.find((s) => s.credibilityTier !== undefined)?.credibilityTier
   return {
     clusterId: cluster.clusterId,
     title,
@@ -461,7 +953,9 @@ function buildClusterEventRecord(
     bridgingStatus: cluster.bridging.status,
     bridgingMultiplier: cluster.bridging.multiplier,
     isBlindspot: blindspotClusterIds.has(cluster.clusterId),
-    ...(primary.campTag ? { campTag: primary.campTag } : {}),
+    ...(campTag ? { campTag } : {}),
+    ...(credibilityTier !== undefined ? { credibilityTier } : {}),
+    firstSeenAt,
     publishedAt: primary.publishedAt ?? nowIso,
     observedAt: nowIso,
   }
@@ -472,6 +966,7 @@ function writeClusterBelief(
   cluster: EventCluster<ClusterableSignal>,
   blindspotClusterIds: ReadonlySet<string>,
   namespace: string,
+  firstSeenAt: string,
   nowIso: string,
 ): void {
   const primary = cluster.primary
@@ -500,6 +995,9 @@ function writeClusterBelief(
         ? 0.75
         : 0.65
   const confidence = Math.min(0.98, Math.max(0.25, Math.round(baseConfidence * cluster.bridging.multiplier * 100) / 100))
+  const campTag = primary.campTag ?? cluster.signals.find((s) => s.campTag)?.campTag ?? null
+  const credibilityTier =
+    primary.credibilityTier ?? cluster.signals.find((s) => s.credibilityTier !== undefined)?.credibilityTier
 
   knowledge.beliefs.insert({
     id: beliefId,
@@ -516,12 +1014,15 @@ function writeClusterBelief(
     recordedAt: nowIso,
     lastVerifiedAt: nowIso,
     sourceSignalIds: cluster.signals.map((s) => s.signalId),
-    campTag: primary.campTag ?? null,
+    campTag,
     metadata: {
       clusterId: cluster.clusterId,
       primarySourceId: primary.sourceId,
       primaryUrl: cluster.attribution.resolvedPrimaryUrl ?? primary.canonicalUrl ?? null,
       attributionReason: cluster.attribution.reason,
+      penetratedFromAggregator: cluster.attribution.penetratedFromAggregator,
+      ...(credibilityTier !== undefined ? { credibilityTier } : {}),
+      firstSeenAt,
       echoCount: cluster.attribution.echoCount,
       bridgingStatus: cluster.bridging.status,
       bridgingMultiplier: cluster.bridging.multiplier,
@@ -558,9 +1059,10 @@ export async function runMiddlewareCycle(
   const dryRun = options.dryRun === true
   const dispatchWebhooks = options.dispatchWebhooks === true
   const namespace = nonEmptyString(options.namespace) ?? nonEmptyString(options.monitorsConfig?.namespace) ?? 'default'
+  const requestedChannels = normalizeChannelFilter(options.channels ?? options.monitorsConfig?.channels)
 
   const warnings: string[] = []
-  const watermarkPath = join(dataDir, 'monitors', 'cycle-watermark.json')
+  const watermarkPath = resolveWatermarkPath(dataDir, namespace, requestedChannels)
   const watermark = readWatermark(watermarkPath, warnings)
 
   const windowCutoffMs = startedMs - sinceHours * 3_600_000
@@ -573,6 +1075,21 @@ export async function runMiddlewareCycle(
   const legacyItemsDbPath = join(dataDir, 'items.db')
 
   const streamMetaMap = loadStreamMetadata(streamDbPath, warnings)
+  const sourceMetaIndex = buildSourceMetaIndex(options.monitorsConfig, options.sourceMeta, options.domains)
+  const allowedStreamIds =
+    requestedChannels.length > 0
+      ? resolveChannelStreamIds(streamDbPath, requestedChannels, warnings)
+      : undefined
+
+  const attributionOptions: AttributionOptions = {
+    presets: 'all',
+    includeDefaults: true,
+    ...(options.monitorsConfig?.attributionOptions ?? {}),
+    ...(options.attributionOptions ?? {}),
+  }
+  const effectiveAggregatorDomains = attributionOptions.replaceAggregatorDomains
+    ? [...(attributionOptions.aggregatorDomains ?? [])]
+    : [...DEFAULT_AGGREGATOR_DOMAINS, ...(attributionOptions.aggregatorDomains ?? [])]
 
   const seenSignalIds = new Set<string>()
   const harvestedRecords: HarvestedItemRecord[] = []
@@ -595,6 +1112,9 @@ export async function runMiddlewareCycle(
       readItemsFromSqlite(
         primaryItemsDb,
         streamMetaMap,
+        sourceMetaIndex,
+        allowedStreamIds,
+        effectiveAggregatorDomains,
         effectiveCutoffMs,
         useWatermarkCutoff,
         watermark?.lastSeq,
@@ -613,6 +1133,9 @@ export async function runMiddlewareCycle(
       readItemsFromSqlite(
         streamDbPath,
         streamMetaMap,
+        sourceMetaIndex,
+        allowedStreamIds,
+        effectiveAggregatorDomains,
         effectiveCutoffMs,
         useWatermarkCutoff,
         undefined,
@@ -626,15 +1149,20 @@ export async function runMiddlewareCycle(
   const signals = harvestedRecords.map((r) => r.signal)
   const rawItemCount = signals.length
 
-  const attributionOptions: AttributionOptions = {
-    presets: 'all',
-    includeDefaults: true,
-    ...(options.monitorsConfig?.attributionOptions ?? {}),
-    ...(options.attributionOptions ?? {}),
-  }
-  const bridgingPolicy: BridgingPolicy = {
+  const rawBridgingPolicy: BridgingPolicy = {
     ...(options.monitorsConfig?.bridgingPolicy ?? {}),
+    ...(sourceMetaIndex.bridgingPolicy ?? {}),
     ...(options.bridgingPolicy ?? {}),
+  }
+  const autoDeclaredCamps =
+    rawBridgingPolicy.declaredCamps && rawBridgingPolicy.declaredCamps.length > 0
+      ? rawBridgingPolicy.declaredCamps
+      : sourceMetaIndex.declaredCamps.length >= 2
+        ? sourceMetaIndex.declaredCamps
+        : []
+  const bridgingPolicy: BridgingPolicy = {
+    ...rawBridgingPolicy,
+    ...(autoDeclaredCamps.length > 0 ? { declaredCamps: autoDeclaredCamps } : {}),
   }
 
   const clusterResult = await clusterSignalsWithLlm(signals, {
@@ -700,8 +1228,7 @@ export async function runMiddlewareCycle(
   const pageMonitors: PageDiffMonitorResult[] = []
 
   try {
-    const eventRecords = clusters.map((c) => buildClusterEventRecord(c, blindspotClusterIds, startedAt))
-
+    const existingFirstSeenByClusterId = new Map<string, string>()
     if (knowledge && clusters.length > 0) {
       if (!knowledge.schemas.getSchema(INTEL_EVENTS_SCHEMA_ID)) {
         knowledge.schemas.registerSchema({
@@ -712,8 +1239,27 @@ export async function runMiddlewareCycle(
           updatePolicy: 'upsert',
           jsonSchema: INTEL_EVENTS_JSON_SCHEMA,
         })
+      } else {
+        const existingRows = knowledge.schemas.queryRecords(INTEL_EVENTS_SCHEMA_ID, {
+          where: { clusterId: { in: clusters.map((c) => c.clusterId) } },
+          limit: clusters.length,
+        })
+        for (const row of existingRows) {
+          const cid = nonEmptyString(row.data.clusterId) ?? row.recordKey
+          const fsa = nonEmptyString(row.data.firstSeenAt)
+          if (cid && fsa) existingFirstSeenByClusterId.set(cid, fsa)
+        }
       }
+    }
 
+    const clusterFirstSeenMap = new Map<string, string>()
+    const eventRecords = clusters.map((c) => {
+      const firstSeenAt = resolveClusterFirstSeenAt(c, existingFirstSeenByClusterId.get(c.clusterId), startedAt)
+      clusterFirstSeenMap.set(c.clusterId, firstSeenAt)
+      return buildClusterEventRecord(c, blindspotClusterIds, firstSeenAt, startedAt)
+    })
+
+    if (knowledge && clusters.length > 0) {
       const writeRes = knowledge.schemas.writeRecords(INTEL_EVENTS_SCHEMA_ID, eventRecords, {
         sourceId: 'middleware:cycle',
         observedAt: startedAt,
@@ -721,7 +1267,8 @@ export async function runMiddlewareCycle(
       recordsWritten += writeRes.inserted + writeRes.updated + writeRes.versioned
 
       for (const cluster of clusters) {
-        writeClusterBelief(knowledge, cluster, blindspotClusterIds, namespace, startedAt)
+        const firstSeenAt = clusterFirstSeenMap.get(cluster.clusterId) ?? startedAt
+        writeClusterBelief(knowledge, cluster, blindspotClusterIds, namespace, firstSeenAt, startedAt)
         beliefsWritten += 1
       }
     }

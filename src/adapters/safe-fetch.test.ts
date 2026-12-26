@@ -5,7 +5,13 @@ import { fileURLToPath } from 'node:url'
 const ownedFetch = vi.hoisted(() => vi.fn())
 vi.mock('../http/owned-outbound.ts', () => ({ ownedFetch }))
 
-import { buildSafeFetchHeaders, isPrivateHost, publicHttpUrl, safeFetchResponse } from './safe-fetch.ts'
+import {
+  buildSafeFetchHeaders,
+  isPrivateHost,
+  publicHttpUrl,
+  safeFetchResponse,
+  safeFetchResponseDetailed,
+} from './safe-fetch.ts'
 
 describe('safe-fetch SSRF 守卫（语义不变）', () => {
   it('私网 host 一律拒绝', () => {
@@ -106,5 +112,53 @@ describe('safeFetchResponse 自定义 userAgent 与安全 headers', () => {
     })
     expect(headers['User-Agent']).toMatch(/^Mozilla\/5\.0/)
     expect(headers['X-Evil']).toBeUndefined()
+  })
+})
+
+describe('safeFetchResponseDetailed 失败分类', () => {
+  it('区分 503/429/404 HTTP 状态、Content-Length 超限、超时、调用方中止与私网拒绝', async () => {
+    expect(await safeFetchResponseDetailed('http://127.0.0.1/feed.xml')).toEqual({
+      ok: false,
+      reason: 'invalid_url',
+    })
+
+    ownedFetch.mockResolvedValueOnce(new Response('busy', { status: 503 }))
+    expect(await safeFetchResponseDetailed('https://example.com/feed.xml')).toEqual({
+      ok: false,
+      reason: 'http_error',
+      status: 503,
+    })
+
+    ownedFetch.mockResolvedValueOnce(new Response('rate limited', { status: 429 }))
+    expect(await safeFetchResponseDetailed('https://example.com/feed.xml')).toEqual({
+      ok: false,
+      reason: 'http_error',
+      status: 429,
+    })
+
+    ownedFetch.mockResolvedValueOnce(
+      new Response('big', { status: 200, headers: { 'content-length': '99999999' } }),
+    )
+    expect(await safeFetchResponseDetailed('https://example.com/feed.xml', { maxBytes: 1000 })).toEqual({
+      ok: false,
+      reason: 'too_large',
+    })
+
+    const etimedout = Object.assign(new Error('connect ETIMEDOUT'), { code: 'ETIMEDOUT' })
+    ownedFetch.mockRejectedValueOnce(etimedout)
+    const timed = await safeFetchResponseDetailed('https://example.com/feed.xml')
+    expect(timed.ok).toBe(false)
+    if (!timed.ok) {
+      expect(timed.reason).toBe('timeout')
+      expect(timed.code).toBe('ETIMEDOUT')
+    }
+
+    const callerCtrl = new AbortController()
+    callerCtrl.abort(new Error('caller cancelled'))
+    const aborted = await safeFetchResponseDetailed('https://example.com/feed.xml', {
+      signal: callerCtrl.signal,
+    })
+    expect(aborted.ok).toBe(false)
+    if (!aborted.ok) expect(aborted.reason).toBe('aborted')
   })
 })

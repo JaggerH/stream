@@ -253,4 +253,408 @@ describe('runMiddlewareCycle (Harvest -> L2-L5)', () => {
     expect(report.foldRate).toBe(0.5)
     expect(llmFetch).toHaveBeenCalledTimes(1)
   })
+
+  it('enforces strict channel isolation (--channel by id or label) and isolates watermarks per channel/namespace', async () => {
+    const userStore = new UserStore(join(dir, 'stream.db'), undefined, undefined, false)
+    userStore.putStream({
+      id: 'feed-url-main-ai',
+      label: 'AI Main Feed',
+      strategy: 'fanout',
+      cadence_seconds: 3600,
+      members: [],
+      options: {},
+    })
+    userStore.putStream({
+      id: 'feed-url-dev-eng',
+      label: 'Engineering Blog',
+      strategy: 'fanout',
+      cadence_seconds: 3600,
+      members: [],
+      options: {},
+    })
+    userStore.putStream({
+      id: 'feed-url-crypto-sec',
+      label: 'Chain Security Feed',
+      strategy: 'fanout',
+      cadence_seconds: 3600,
+      members: [],
+      options: {},
+    })
+    userStore.putChannel({
+      id: 'default-timeline',
+      label: 'Main Timeline',
+      present: 'timeline',
+      stream_ids: ['feed-url-main-ai'],
+      options: {},
+    })
+    userStore.putChannel({
+      id: 'dev-engineering',
+      label: 'Dev Engineering',
+      present: 'timeline',
+      stream_ids: ['feed-url-dev-eng'],
+      options: {},
+    })
+    userStore.putChannel({
+      id: 'crypto-security',
+      label: 'Crypto Security',
+      present: 'timeline',
+      stream_ids: ['feed-url-crypto-sec'],
+      options: {},
+    })
+    userStore.close()
+
+    const itemStore = new ItemStore(join(dir, 'cache.db'))
+    itemStore.addMany(
+      [
+        makeStreamItem({
+          id: 'main-1',
+          stream_id: 'feed-url-main-ai',
+          source_id: 'feed-url',
+          title: 'OpenAI Announces Next-Gen Inference Engine',
+          url: 'https://openai.com/index/inference-engine',
+          body_text: 'Official inference announcement.',
+          fetched_at: '2026-05-03T10:00:00.000Z',
+        }),
+        makeStreamItem({
+          id: 'dev-1',
+          stream_id: 'feed-url-dev-eng',
+          source_id: 'feed-url',
+          title: 'Sandbox Runtime Internal Architecture Notes',
+          url: 'https://dev.example.org/sandbox-notes',
+          body_text: 'Engineering deep dive.',
+          fetched_at: '2026-05-03T10:01:00.000Z',
+        }),
+        makeStreamItem({
+          id: 'sec-1',
+          stream_id: 'feed-url-crypto-sec',
+          source_id: 'feed-url',
+          title: 'Bridge Contract Exploit Postmortem',
+          url: 'https://alerts.example.org/bridge-exploit',
+          body_text: 'On-chain incident report.',
+          fetched_at: '2026-05-03T10:02:00.000Z',
+        }),
+      ],
+      'post',
+    )
+    itemStore.close()
+
+    // 1. Run cycle scoped ONLY to default-timeline
+    const mainReport = await runMiddlewareCycle({
+      dataDir: dir,
+      channels: ['default-timeline'],
+      namespace: 'ai-main',
+      sinceHours: 24,
+      now: () => '2026-05-03T11:00:00.000Z',
+    })
+    expect(mainReport.scannedItems).toBe(1)
+    expect(mainReport.clustersFormed).toBe(1)
+
+    const db1 = new Database(join(dir, 'knowledge.db'))
+    const k1 = new KnowledgeMiddlewareStore(db1)
+    const events1 = k1.schemas.queryRecords('intel_events')
+    expect(events1).toHaveLength(1)
+    expect(events1[0]!.data.primarySourceId).toBe('feed-url-main-ai')
+    expect(events1[0]!.data.title).toContain('Inference Engine')
+    db1.close()
+
+    // 2. Re-running default-timeline respects its own watermark -> 0 items
+    const mainAgain = await runMiddlewareCycle({
+      dataDir: dir,
+      channels: ['default-timeline'],
+      namespace: 'ai-main',
+      sinceHours: 24,
+      now: () => '2026-05-03T11:05:00.000Z',
+    })
+    expect(mainAgain.scannedItems).toBe(0)
+
+    // 3. Running a DIFFERENT channel (matched by label!) has an independent watermark and scans its own item
+    const devReport = await runMiddlewareCycle({
+      dataDir: dir,
+      channels: ['Dev Engineering'],
+      namespace: 'dev-eng',
+      sinceHours: 24,
+      now: () => '2026-05-03T11:06:00.000Z',
+    })
+    expect(devReport.scannedItems).toBe(1)
+    expect(devReport.clustersFormed).toBe(1)
+  })
+
+  it('maps sourceMeta + domain fallback to campTag/credibilityTier, activates L4 bridging & blindspots, and preserves firstSeenAt', async () => {
+    const itemStore = new ItemStore(join(dir, 'cache.db'))
+    const sharedEventUrl = 'https://openai.com/index/frontier-eval-2026'
+    const blindspotUrl = 'https://anthropic.com/news/internal-safety-framework'
+
+    itemStore.addMany(
+      [
+        // Event A: covered across 4 camps (6 signals total -> qualifies for L4 cross_camp_consensus)
+        makeStreamItem({
+          id: 'ev-a-1',
+          stream_id: 'feed-url-openai',
+          source_id: 'feed-url',
+          title: 'Frontier Evaluation Suite Released',
+          url: sharedEventUrl,
+          body_text: 'Official lab benchmark publication.',
+          fetched_at: '2026-05-04T08:00:00.000Z',
+          timestamp: '2026-05-04T07:50:00.000Z',
+        }),
+        makeStreamItem({
+          id: 'ev-a-2',
+          stream_id: 'feed-url-deepmind',
+          source_id: 'feed-url',
+          title: 'Frontier Evaluation Suite Benchmarks Review',
+          url: `${sharedEventUrl}?utm_source=lab`,
+          body_text: 'Peer AI lab review of the evaluation suite.',
+          fetched_at: '2026-05-04T08:15:00.000Z',
+          timestamp: '2026-05-04T08:10:00.000Z',
+        }),
+        makeStreamItem({
+          id: 'ev-a-3',
+          stream_id: 'feed-url-ws-journal',
+          source_id: 'feed-url',
+          title: 'Wall Street Reaction to Frontier Evaluation Suite',
+          url: `${sharedEventUrl}?ref=wsj`,
+          body_text: 'Market analysis of frontier eval results.',
+          fetched_at: '2026-05-04T08:30:00.000Z',
+          timestamp: '2026-05-04T08:25:00.000Z',
+        }),
+        makeStreamItem({
+          id: 'ev-a-4',
+          stream_id: 'feed-url-fin-times',
+          source_id: 'feed-url',
+          title: 'Investors Weigh Frontier Evaluation Suite',
+          url: `${sharedEventUrl}?utm_medium=ft`,
+          body_text: 'Institutional investor coverage.',
+          fetched_at: '2026-05-04T08:40:00.000Z',
+          timestamp: '2026-05-04T08:35:00.000Z',
+        }),
+        makeStreamItem({
+          id: 'ev-a-5',
+          stream_id: 'feed-url-critic-1',
+          source_id: 'feed-url',
+          title: 'Skeptical Critique of Frontier Evaluation Methodology',
+          url: `${sharedEventUrl}?utm_campaign=critic`,
+          body_text: 'Independent critic examining benchmark flaws.',
+          fetched_at: '2026-05-04T08:50:00.000Z',
+          timestamp: '2026-05-04T08:45:00.000Z',
+        }),
+        makeStreamItem({
+          id: 'ev-a-6',
+          stream_id: 'feed-url-critic-2',
+          source_id: 'feed-url',
+          title: 'Why Frontier Benchmarks Overstate Reasoning',
+          url: `${sharedEventUrl}?fbclid=xyz`,
+          body_text: 'Second independent critique.',
+          fetched_at: '2026-05-04T09:00:00.000Z',
+          timestamp: '2026-05-04T08:55:00.000Z',
+        }),
+
+        // Event B: discussed ONLY by ai_lab (2 signals, 0 from wall_street_media/skeptical_critic/regulator_sec -> blindspot!)
+        makeStreamItem({
+          id: 'ev-b-1',
+          stream_id: 'feed-url-openai',
+          source_id: 'feed-url',
+          title: 'Lab Internal Alignment Protocol Update',
+          url: blindspotUrl,
+          body_text: 'First lab post on internal alignment protocol.',
+          fetched_at: '2026-05-04T09:10:00.000Z',
+          timestamp: '2026-05-04T09:05:00.000Z',
+        }),
+        makeStreamItem({
+          id: 'ev-b-2',
+          stream_id: 'feed-url-deepmind',
+          source_id: 'feed-url',
+          title: 'Companion Note on Lab Internal Alignment Protocol Update',
+          url: `${blindspotUrl}?utm_source=companion`,
+          body_text: 'Second lab post on internal alignment protocol.',
+          fetched_at: '2026-05-04T09:20:00.000Z',
+          timestamp: '2026-05-04T09:15:00.000Z',
+        }),
+
+        // Event C: unmatched streamId -> resolved via `domains` fallback (sec.gov -> regulator_sec, tier 1)
+        makeStreamItem({
+          id: 'ev-c-1',
+          stream_id: 'feed-url-unlisted-filing',
+          source_id: 'feed-url',
+          title: 'Quarterly 10-Q Risk Factor Filing',
+          url: 'https://www.sec.gov/Archives/edgar/data/0001234567/filing.htm',
+          body_text: 'SEC quarterly regulatory disclosure.',
+          fetched_at: '2026-05-04T09:30:00.000Z',
+          timestamp: '2026-05-04T09:25:00.000Z',
+        }),
+      ],
+      'post',
+    )
+    itemStore.close()
+
+    const report = await runMiddlewareCycle({
+      dataDir: dir,
+      sinceHours: 24,
+      sourceMeta: {
+        'feed-url-openai': { campTag: 'ai_lab', credibilityTier: 1, role: 'official' },
+        'feed-url-deepmind': { campTag: 'ai_lab', credibilityTier: 1, role: 'official' },
+        'feed-url-ws-journal': { campTag: 'wall_street_media', credibilityTier: 2 },
+        'feed-url-fin-times': { campTag: 'wall_street_media', credibilityTier: 2 },
+        'feed-url-critic-1': { campTag: 'skeptical_critic', credibilityTier: 2 },
+        'feed-url-critic-2': { campTag: 'skeptical_critic', credibilityTier: 3 },
+      },
+      domains: {
+        'sec.gov': { campTag: 'regulator_sec', credibilityTier: 1 },
+      },
+      now: () => '2026-05-04T10:00:00.000Z',
+    })
+
+    expect(report.scannedItems).toBe(9)
+    expect(report.clustersFormed).toBe(3)
+    expect(report.blindspotsDetected).toBeGreaterThan(0)
+
+    const db = new Database(join(dir, 'knowledge.db'))
+    const knowledge = new KnowledgeMiddlewareStore(db)
+
+    // 1. knowledge_beliefs.camp_tag is 100% non-null!
+    const beliefs = knowledge.beliefs.queryGraph({ namespace: 'default' })
+    expect(beliefs).toHaveLength(3)
+    for (const b of beliefs) {
+      expect(b.campTag).toBeTruthy()
+    }
+    expect(beliefs.map((b) => b.campTag).sort()).toEqual(['ai_lab', 'ai_lab', 'regulator_sec'])
+
+    // 2. intel_events carries campTag, credibilityTier, bridgingStatus, isBlindspot, firstSeenAt, penetratedFromAggregator
+    const events = knowledge.schemas.queryRecords('intel_events')
+    expect(events).toHaveLength(3)
+
+    const multiCampEvent = events.find((e) => e.data.primaryUrl === sharedEventUrl)!
+    expect(multiCampEvent).toBeDefined()
+    expect(multiCampEvent.data.campTag).toBe('ai_lab')
+    expect(multiCampEvent.data.credibilityTier).toBe(1)
+    expect(multiCampEvent.data.bridgingStatus).toBe('cross_camp_consensus')
+    expect(multiCampEvent.data.bridgingStatus).not.toBe('neutral_undeclared')
+    expect(multiCampEvent.data.isBlindspot).toBe(false)
+    expect(multiCampEvent.data.firstSeenAt).toBe('2026-05-04T08:00:00.000Z')
+    expect(multiCampEvent.data.penetratedFromAggregator).toBe(false)
+
+    const blindspotEvent = events.find((e) => e.data.primaryUrl === blindspotUrl)!
+    expect(blindspotEvent).toBeDefined()
+    expect(blindspotEvent.data.isBlindspot).toBe(true)
+    expect(blindspotEvent.data.campTag).toBe('ai_lab')
+    expect(blindspotEvent.data.firstSeenAt).toBe('2026-05-04T09:10:00.000Z')
+
+    const secEvent = events.find((e) => e.data.matchedDomain === 'sec.gov')!
+    expect(secEvent).toBeDefined()
+    expect(secEvent.data.campTag).toBe('regulator_sec')
+    expect(secEvent.data.credibilityTier).toBe(1)
+    expect(secEvent.data.firstSeenAt).toBe('2026-05-04T09:30:00.000Z')
+    db.close()
+
+    // 3. Re-ingesting a later echo of the same cluster preserves the original earlier firstSeenAt!
+    const itemStore2 = new ItemStore(join(dir, 'cache.db'))
+    itemStore2.addMany(
+      [
+        makeStreamItem({
+          id: 'ev-c-2',
+          stream_id: 'feed-url-unlisted-filing',
+          source_id: 'feed-url',
+          title: 'Quarterly 10-Q Risk Factor Filing (Later Mirror)',
+          url: 'https://www.sec.gov/Archives/edgar/data/0001234567/filing.htm?utm_source=mirror',
+          body_text: 'Mirror copy captured later.',
+          fetched_at: '2026-05-04T10:30:00.000Z',
+          timestamp: '2026-05-04T09:25:00.000Z',
+        }),
+      ],
+      'post',
+    )
+    itemStore2.close()
+
+    await runMiddlewareCycle({
+      dataDir: dir,
+      sinceHours: 24,
+      domains: { 'sec.gov': { campTag: 'regulator_sec', credibilityTier: 1 } },
+      now: () => '2026-05-04T11:00:00.000Z',
+    })
+
+    const db2 = new Database(join(dir, 'knowledge.db'))
+    const k2 = new KnowledgeMiddlewareStore(db2)
+    const secEventAfter = k2.schemas.queryRecords('intel_events').find((e) => e.data.matchedDomain === 'sec.gov')!
+    expect(secEventAfter.data.firstSeenAt).toBe('2026-05-04T09:30:00.000Z')
+    db2.close()
+  })
+
+  it('penetrates outbound primary links from body_html, raw.description, raw.comments, and aggregator streams (penetratedFromAggregator = true)', async () => {
+    const userStore = new UserStore(join(dir, 'stream.db'), undefined, undefined, false)
+    userStore.putStream({
+      id: 'feed-url-hn-frontpage',
+      label: 'HN Frontpage',
+      strategy: 'fanout',
+      cadence_seconds: 1800,
+      members: [{ plugin: 'feed', source: '@streamapp/feed/feed-url', params: { url: 'https://hnrss.org/frontpage' } }],
+      options: {},
+    })
+    userStore.close()
+
+    const itemStore = new ItemStore(join(dir, 'cache.db'))
+    itemStore.addMany(
+      [
+        // Case 1: Reddit discussion URL whose primary link lives inside body_html <a href="...">
+        makeStreamItem({
+          id: 'agg-reddit-1',
+          stream_id: 'feed-url-reddit-ml',
+          source_id: 'feed-url',
+          title: 'Anthropic Publishes Interpretability Paper',
+          url: 'https://www.reddit.com/r/MachineLearning/comments/abc123/anthropic_paper/',
+          body_html:
+            '<table><tr><td><a href="https://anthropic.com/research/interpretability-2026">[link]</a></td><td><a href="https://www.reddit.com/r/MachineLearning/comments/abc123/">[comments]</a></td></tr></table>',
+          body_text: '[link] [comments]',
+          fetched_at: '2026-05-05T09:00:00.000Z',
+        }),
+        // Case 2: hnrss.org aggregator stream with external article link + <comments> discussion thread
+        makeStreamItem({
+          id: 'agg-hn-1',
+          stream_id: 'feed-url-hn-frontpage',
+          source_id: 'feed-url',
+          title: 'SQLite Performance Deep Dive',
+          url: 'https://sqlite.org/articles/wal-deep-dive.html',
+          body_html: '<p>Discussion thread: <a href="https://discussion.example/item?id=998877">Comments</a></p>',
+          body_text: 'Discussion thread: Comments',
+          raw: {
+            comments: 'https://discussion.example/item?id=998877',
+            description: '<p>Points: 310</p>',
+          },
+          fetched_at: '2026-05-05T09:10:00.000Z',
+        }),
+      ],
+      'post',
+    )
+    itemStore.close()
+
+    const report = await runMiddlewareCycle({
+      dataDir: dir,
+      sinceHours: 24,
+      sourceMeta: {
+        'feed-url-reddit-ml': { campTag: 'community', credibilityTier: 3, role: 'aggregator' },
+        'feed-url-hn-frontpage': { campTag: 'engineering_community', credibilityTier: 3, role: 'aggregator' },
+      },
+      now: () => '2026-05-05T10:00:00.000Z',
+    })
+
+    expect(report.scannedItems).toBe(2)
+    expect(report.clustersFormed).toBe(2)
+    expect(report.provenanceResolved).toBe(2)
+
+    const db = new Database(join(dir, 'knowledge.db'))
+    const knowledge = new KnowledgeMiddlewareStore(db)
+    const events = knowledge.schemas.queryRecords('intel_events')
+    expect(events).toHaveLength(2)
+
+    const redditEvent = events.find((e) => e.data.primaryDomain === 'anthropic.com')!
+    expect(redditEvent).toBeDefined()
+    expect(redditEvent.data.penetratedFromAggregator).toBe(true)
+    expect(redditEvent.data.primaryUrl).toBe('https://anthropic.com/research/interpretability-2026')
+    expect(redditEvent.data.matchedDomain).toBe('anthropic.com')
+
+    const hnEvent = events.find((e) => e.data.primaryDomain === 'sqlite.org')!
+    expect(hnEvent).toBeDefined()
+    expect(hnEvent.data.penetratedFromAggregator).toBe(true)
+    expect(hnEvent.data.primaryUrl).toBe('https://sqlite.org/articles/wal-deep-dive.html')
+    expect(hnEvent.data.matchedDomain).toBe('sqlite.org')
+    db.close()
+  })
 })

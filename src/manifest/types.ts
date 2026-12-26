@@ -250,6 +250,9 @@ export interface SourceManifest {
   route?: string
   /** suggested polling cadence in seconds */
   cadence_hint_seconds: number
+  /** True for incremental change-monitor sources (e.g. catalog-diff) where a successful fetch +
+   *  parse returning `items: []` means zero new changes (healthy steady-state, never degraded). */
+  change_monitor?: boolean
   /** 并发扇出里本源的单成员墙钟上限（ms），覆盖执行器默认（今 25s）。给**天然慢于默认闸**的
    *  源自己申报用——拟人采集从首页走完整套人肉路径就是比纯 HTTP 慢（douyin-search 实测 ~40s，
    *  2026-08-24），全局抬闸会让所有搜索陪慢源等，按源申报只让它自己的那一格慢。 */
