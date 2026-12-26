@@ -56,6 +56,9 @@ export type CliCommand =
   | {
       kind: 'cycle'
       monitorsFile?: string
+      sourceMetaFile?: string
+      channels?: string[]
+      namespace?: string
       sinceHours: number
       llmBaseUrl?: string
       llmModel?: string
@@ -485,6 +488,9 @@ export function parseCliArgs(argv: string[]): CliOptions {
         }
       } else if (a === 'cycle') {
         let monitorsFile: string | undefined
+        let sourceMetaFile: string | undefined
+        let channels: string[] | undefined
+        let namespace: string | undefined
         let sinceHours = 24
         let llmBaseUrl: string | undefined
         let llmModel: string | undefined
@@ -503,6 +509,9 @@ export function parseCliArgs(argv: string[]): CliOptions {
             f === '--data'
             || f === '--data-dir'
             || f === '--monitors-file'
+            || f === '--source-meta-file'
+            || f === '--channel'
+            || f === '--namespace'
             || f === '--since-hours'
             || f === '--llm-base-url'
             || f === '--llm-model'
@@ -516,6 +525,11 @@ export function parseCliArgs(argv: string[]): CliOptions {
             }
             if (f === '--data' || f === '--data-dir') out.dataDir = resolve(val)
             else if (f === '--monitors-file') monitorsFile = resolve(val)
+            else if (f === '--source-meta-file') sourceMetaFile = resolve(val)
+            else if (f === '--channel') {
+              const trimmed = val.trim()
+              if (trimmed) channels = [...(channels ?? []), trimmed]
+            } else if (f === '--namespace') namespace = val.trim()
             else if (f === '--llm-base-url') llmBaseUrl = val
             else if (f === '--llm-model') llmModel = val
             else if (f === '--llm-api-key-file') llmApiKeyFile = resolve(val)
@@ -537,6 +551,9 @@ export function parseCliArgs(argv: string[]): CliOptions {
         out.command = {
           kind: 'cycle',
           ...(monitorsFile ? { monitorsFile } : {}),
+          ...(sourceMetaFile ? { sourceMetaFile } : {}),
+          ...(channels?.length ? { channels } : {}),
+          ...(namespace ? { namespace } : {}),
           sinceHours,
           ...(llmBaseUrl ? { llmBaseUrl } : {}),
           ...(llmModel ? { llmModel } : {}),
@@ -763,7 +780,8 @@ Usage:
   stream doctor [--url <baseUrl>] [--token <tok>] [--json]
                                             Check Node 20+, /api/health (browserBackend), knowledge.db,
                                             api-token, and any-use relay reachability
-  stream cycle [--data-dir <dir>] [--monitors-file <path>] [--since-hours <n>]
+  stream cycle [--data-dir <dir>] [--monitors-file <path>] [--source-meta-file <path>]
+               [--channel <id-or-label>]... [--namespace <ns>] [--since-hours <n>]
                [--llm-base-url <url>] [--llm-model <model>] [--llm-api-key-file <path>]
                [--dispatch-webhooks] [--dry-run] [--json]
                                             Run one L2–L5 middleware batch cycle (harvest -> attribution/

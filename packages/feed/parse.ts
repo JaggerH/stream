@@ -32,6 +32,8 @@ export interface FeedEntry {
   /** RSS <pubDate> or Atom <published>/<updated>, verbatim (makeStreamItem parses it). */
   pubDate?: string
   author?: string
+  /** Optional RSS <comments> discussion thread URL (used by L2 aggregator penetration). */
+  comments?: string
   /** Podcast episodes carry the audio track in an enclosure. Only AUDIO enclosures are surfaced
    *  (RSS <enclosure>, RSS <media:content>, Atom <link rel="enclosure">), so a plain article feed
    *  keeps the exact item shape it had before this field existed. */
@@ -199,6 +201,7 @@ export function parseFeed(xml: string, opts?: ParseFeedOptions): ParsedFeed {
     const enclosure = audioEnclosureOf(masked)
     const itunesDuration = inner(masked, 'duration', slots)
     const itunesImage = itunesImageOf(masked)
+    const comments = inner(masked, 'comments', slots)
     items.push({
       guid,
       ...(link ? { link } : {}),
@@ -216,6 +219,7 @@ export function parseFeed(xml: string, opts?: ParseFeedOptions): ParsedFeed {
         inner(masked, 'date', slots),
       // <dc:creator> is standard in Medium/WordPress RSS 2.0 feeds where <author> is omitted.
       author: inner(masked, 'author', slots) ?? inner(masked, 'creator', slots) ?? inner(masked, 'name', slots),
+      ...(comments ? { comments } : {}),
       ...(enclosure ? { enclosure } : {}),
       ...(itunesDuration ? { itunesDuration } : {}),
       ...(itunesImage ? { itunesImage } : {}),

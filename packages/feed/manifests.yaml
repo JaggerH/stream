@@ -25,6 +25,14 @@
       type: number
       required: false
       description: optional maximum number of recent feed entries to return
+    max_bytes:
+      type: number
+      required: false
+      description: optional maximum feed XML response size in bytes (default 20000000, max 50000000)
+    timeout_ms:
+      type: number
+      required: false
+      description: optional per-source HTTP fetch timeout in milliseconds (default 20000, max 60000)
 
 - id: catalog-diff
   adapter: catalog-diff
@@ -39,6 +47,7 @@
   priority: 55
   auth:
     type: none
+  change_monitor: true
   cadence_hint_seconds: 3600
   params_schema:
     url:

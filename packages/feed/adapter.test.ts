@@ -1,7 +1,15 @@
 import { afterEach, describe, it, expect, vi } from 'vitest'
 import { createServer, type Server } from 'node:http'
 import { AddressInfo } from 'node:net'
-import { FeedAdapter, readBoundedText } from './adapter.ts'
+import {
+  DEFAULT_FEED_MAX_BYTES,
+  DEFAULT_FEED_TIMEOUT_MS,
+  FeedAdapter,
+  MAX_FEED_MAX_BYTES,
+  MAX_FEED_TIMEOUT_MS,
+  readBoundedText,
+  type FeedFetchResponseFn,
+} from './adapter.ts'
 import { hostNormalizers } from '../../src/content/normalize.ts'
 import { planExtract } from '../../shared/extract/plan.ts'
 import { callerFetchGuardPolicy, configureCallerFetchGuard, CallerUrlBlockedError, withCallerFetchGuard } from '../../src/net/caller-fetch-guard.ts'
@@ -277,5 +285,149 @@ describe('FeedAdapter — bounded latency, limit, signal & streaming caps', () =
     expect(settled.filter((r) => r.status === 'fulfilled')).toHaveLength(6)
     expect(settled.filter((r) => r.status === 'rejected')).toHaveLength(1)
     expect(wallMs).toBeLessThan(1000)
+  })
+})
+
+describe('FeedAdapter — 20MB default / max_bytes, timeout_ms & transient single retry', () => {
+  it('raises default maxBytes to 20MB and default timeoutMs to 20s, and clamps per-source overrides', async () => {
+    expect(DEFAULT_FEED_MAX_BYTES).toBe(20_000_000)
+    expect(DEFAULT_FEED_TIMEOUT_MS).toBe(20_000)
+
+    const seen: Array<{ maxBytes?: number; timeoutMs?: number }> = []
+    const mockFetchResponse: FeedFetchResponseFn = async (_url, opts) => {
+      seen.push({ maxBytes: opts?.maxBytes, timeoutMs: opts?.timeoutMs })
+      return { ok: true, response: new Response(RSS, { status: 200 }) }
+    }
+    const adapter = new FeedAdapter(undefined, { fetchResponse: mockFetchResponse, retryDelayMs: 1 })
+
+    // Default (no overrides)
+    await adapter.fetch({ url: 'https://feeds.example/default.xml' }, manifest)
+    // Custom per-source overrides within bounds
+    await adapter.fetch(
+      { url: 'https://feeds.example/custom.xml', max_bytes: 30_000_000, timeout_ms: 45_000 },
+      manifest,
+    )
+    // Excessively large overrides clamped to ceilings (50MB / 60s)
+    await adapter.fetch(
+      { url: 'https://feeds.example/clamped.xml', max_bytes: 200_000_000, timeout_ms: 999_999 },
+      manifest,
+    )
+
+    expect(seen).toEqual([
+      { maxBytes: 20_000_000, timeoutMs: 20_000 },
+      { maxBytes: 30_000_000, timeoutMs: 45_000 },
+      { maxBytes: MAX_FEED_MAX_BYTES, timeoutMs: MAX_FEED_TIMEOUT_MS },
+    ])
+  })
+
+  it('accepts >5MB (6MB) podcast RSS feeds under the 20MB default and enforces per-source max_bytes', async () => {
+    const padding = 'x'.repeat(6_000_000)
+    const largeRss = `<rss><channel><title>Long Podcast</title><item><guid>ep-6mb</guid><title>Episode</title><description><![CDATA[${padding}]]></description></item></channel></rss>`
+
+    const mockFetchResponse: FeedFetchResponseFn = async () => ({
+      ok: true,
+      response: new Response(largeRss, { status: 200 }),
+    })
+    const adapter = new FeedAdapter(undefined, { fetchResponse: mockFetchResponse, retryDelayMs: 1 })
+
+    // Succeeds under 20MB default (would have failed under the old 5MB cap)
+    const okRes = (await adapter.fetch({ url: 'https://feeds.example/podcast.xml' }, manifest)) as {
+      items: Array<{ guid: string }>
+    }
+    expect(okRes.items).toHaveLength(1)
+    expect(okRes.items[0]!.guid).toBe('ep-6mb')
+
+    // Rejects immediately without retrying when exceeding explicit smaller max_bytes
+    let attempts = 0
+    const strictAdapter = new FeedAdapter(undefined, {
+      retryDelayMs: 1,
+      fetchResponse: async () => {
+        attempts += 1
+        return { ok: true, response: new Response(largeRss, { status: 200 }) }
+      },
+    })
+    await expect(
+      strictAdapter.fetch({ url: 'https://feeds.example/podcast.xml', max_bytes: 1_000_000 }, manifest),
+    ).rejects.toThrow(/exceeded 1000000 bytes/)
+    expect(attempts).toBe(1)
+  })
+
+  it.each([
+    ['HTTP 503', { ok: false as const, reason: 'http_error' as const, status: 503 }],
+    ['HTTP 429', { ok: false as const, reason: 'http_error' as const, status: 429 }],
+    ['HTTP 502', { ok: false as const, reason: 'http_error' as const, status: 502 }],
+    ['HTTP 504', { ok: false as const, reason: 'http_error' as const, status: 504 }],
+    ['timeout', { ok: false as const, reason: 'timeout' as const, code: 'ETIMEDOUT' }],
+  ])('retries once with backoff on transient %s and succeeds on second attempt', async (_label, firstOutcome) => {
+    let calls = 0
+    const adapter = new FeedAdapter(undefined, {
+      retryDelayMs: 10,
+      fetchResponse: async () => {
+        calls += 1
+        if (calls === 1) return firstOutcome
+        return { ok: true, response: new Response(RSS, { status: 200 }) }
+      },
+    })
+    const res = (await adapter.fetch({ url: 'https://data.sec.gov/rss/feed.xml', timeout_ms: 35_000 }, manifest)) as {
+      items: unknown[]
+    }
+    expect(calls).toBe(2)
+    expect(res.items).toHaveLength(1)
+  })
+
+  it('caps retries at 1 (2 total attempts) and never retries 404 or caller-aborted requests', async () => {
+    // Persistent 503 -> 2 attempts max then throws
+    let calls503 = 0
+    const adapter503 = new FeedAdapter(undefined, {
+      retryDelayMs: 5,
+      fetchResponse: async () => {
+        calls503 += 1
+        return { ok: false, reason: 'http_error', status: 503 }
+      },
+    })
+    await expect(adapter503.fetch({ url: 'https://data.sec.gov/rss/503.xml' }, manifest)).rejects.toThrow(/HTTP 503/)
+    expect(calls503).toBe(2)
+
+    // Non-retryable 404 -> 1 attempt only
+    let calls404 = 0
+    const adapter404 = new FeedAdapter(undefined, {
+      retryDelayMs: 5,
+      fetchResponse: async () => {
+        calls404 += 1
+        return { ok: false, reason: 'http_error', status: 404 }
+      },
+    })
+    await expect(adapter404.fetch({ url: 'https://example.com/missing.xml' }, manifest)).rejects.toThrow(/HTTP 404/)
+    expect(calls404).toBe(1)
+
+    // Caller aborts during backoff -> cancels retry immediately
+    const ctrl = new AbortController()
+    let callsAbort = 0
+    const adapterAbort = new FeedAdapter(undefined, {
+      retryDelayMs: 5_000,
+      fetchResponse: async () => {
+        callsAbort += 1
+        setTimeout(() => ctrl.abort(new Error('cancelled')), 15)
+        return { ok: false, reason: 'timeout' }
+      },
+    })
+    const t0 = performance.now()
+    await expect(
+      adapterAbort.fetch({ url: 'https://data.sec.gov/rss/slow.xml' }, manifest, {
+        runtimeConfig: {},
+        signal: ctrl.signal,
+      }),
+    ).rejects.toThrow(/aborted/)
+    expect(callsAbort).toBe(1)
+    expect(performance.now() - t0).toBeLessThan(1000)
+  })
+
+  it('preserves RSS <comments> URL on parsed feed items when present', async () => {
+    const hnStyleRss = `<rss><channel><title>Aggregator</title><item><guid>g-c1</guid><title>Post</title><link>https://openai.com/blog/x</link><comments>https://discussion.example/item?id=42</comments></item></channel></rss>`
+    const adapter = new FeedAdapter(async () => hnStyleRss)
+    const res = (await adapter.fetch({ url: 'https://hnrss.org/frontpage' }, manifest)) as {
+      items: Array<Record<string, unknown>>
+    }
+    expect(res.items[0]?.comments).toBe('https://discussion.example/item?id=42')
   })
 })

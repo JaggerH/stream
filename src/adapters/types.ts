@@ -59,6 +59,9 @@ export interface AdapterFetchResult {
   authoritative?: boolean
   /** 可选分页游标状态（由支持游标回填的源返回，供上层按游标分片接力翻页）。 */
   pagination?: AdapterPagination
+  /** True for incremental change-monitor fetches where HTTP fetch + parse succeeded and
+   *  `items: []` simply means zero new changes since the previous baseline (healthy steady state). */
+  emptyIsHealthy?: boolean
 }
 
 /**
@@ -69,6 +72,12 @@ export interface AdapterFetchResult {
 export interface Adapter {
   /** matches SourceManifest.adapter */
   id: string
+  /**
+   * True for incremental change-monitor adapters (e.g. `catalog-diff`) where a successful
+   * fetch/parse returning `items: []` means "no upstream changes this tick" — healthy steady
+   * state that must reset error counters and must never increment `consecutiveEmpty` or degrade.
+   */
+  readonly emptyIsHealthy?: boolean
   /**
    * 这个 adapter 自己按每次执行的内容判断「能不能在这台设备上跑」（ReplayAdapter 按 recipe kind 判）。
    * 为 true 时调度器只包执行上下文，不再替它问设备要 `http.fetch`——它可能根本不走 HTTP。

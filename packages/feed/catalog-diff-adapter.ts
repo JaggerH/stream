@@ -399,6 +399,7 @@ function deriveFeedTitle(url: string): string | undefined {
  */
 export class CatalogDiffAdapter implements Adapter {
   readonly id = 'catalog-diff'
+  readonly emptyIsHealthy = true
   private readonly fetchDoc: (url: string, opts?: CatalogFetchOptions) => Promise<string>
   private readonly snapshotDir?: string
   private readonly snapshots = new Map<string, unknown[]>()

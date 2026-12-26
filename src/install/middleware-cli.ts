@@ -20,6 +20,7 @@ import {
   runMiddlewareCycle,
   type MiddlewareCycleReport,
   type MonitorsConfig,
+  type SourceMetaFile,
 } from '../middleware/cycle.ts'
 import type { SafeFetchResponseFn } from '../middleware/diff/poller.ts'
 import type { LlmClientConfig } from '../intelligence/index.ts'
@@ -734,6 +735,9 @@ export async function runSkillsInstallCommand(
 export interface CycleCommand {
   kind: 'cycle'
   monitorsFile?: string
+  sourceMetaFile?: string
+  channels?: string[]
+  namespace?: string
   sinceHours: number
   llmBaseUrl?: string
   llmModel?: string
@@ -806,6 +810,26 @@ export async function runCycleCommand(
     }
   }
 
+  let sourceMeta: SourceMetaFile | undefined
+  if (cmd.sourceMetaFile) {
+    const metaPath = resolve(cmd.sourceMetaFile)
+    if (!existsSync(metaPath)) {
+      io.stderr(`stream cycle: source-meta file not found: ${cmd.sourceMetaFile}`)
+      return 2
+    }
+    try {
+      const parsed: unknown = JSON.parse(readFileSync(metaPath, 'utf8'))
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        io.stderr(`stream cycle: source-meta file must contain a JSON object: ${metaPath}`)
+        return 2
+      }
+      sourceMeta = parsed as SourceMetaFile
+    } catch (err) {
+      io.stderr(`stream cycle: failed to parse source-meta file (${metaPath}): ${(err as Error).message}`)
+      return 2
+    }
+  }
+
   let llmApiKey: string | undefined
   if (cmd.llmApiKeyFile) {
     const keyPath = resolve(cmd.llmApiKeyFile)
@@ -845,6 +869,9 @@ export async function runCycleCommand(
     const report = await runMiddlewareCycle({
       dataDir,
       sinceHours: cmd.sinceHours,
+      ...(cmd.channels?.length ? { channels: cmd.channels } : {}),
+      ...(cmd.namespace ? { namespace: cmd.namespace } : {}),
+      ...(sourceMeta ? { sourceMeta } : {}),
       ...(llmConfig ? { llmConfig } : {}),
       ...(monitorsConfig ? { monitorsConfig } : {}),
       dispatchWebhooks: cmd.dispatchWebhooks,

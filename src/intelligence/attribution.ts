@@ -140,6 +140,7 @@ export const OFFICIAL_DOMAIN_PRESETS: Readonly<Record<OfficialDomainPresetName, 
  */
 export const DEFAULT_AGGREGATOR_DOMAINS = [
   'hn.algolia.com',
+  'hnrss.org',
   'reddit.com',
   'old.reddit.com',
   'np.reddit.com',
@@ -741,7 +742,7 @@ function classifyDirectAsAggregator(
   if (direct.host) {
     const matched = matchHostInDomainList(direct.host, aggregatorDomains)
     if (matched) {
-      if (matched === 'hn.algolia.com') return HACKERNEWS_SOURCE_KIND
+      if (matched === 'hn.algolia.com' || matched === 'hnrss.org') return HACKERNEWS_SOURCE_KIND
       if (
         matched === 'reddit.com' ||
         matched === 'old.reddit.com' ||

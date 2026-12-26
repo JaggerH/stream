@@ -7,7 +7,7 @@ export type HealthState = 'healthy' | 'degraded' | 'dead'
 /** The outcome of one REAL upstream fetch (cache hits are never recorded). */
 export type Outcome =
   | { kind: 'ok'; itemCount: number }
-  | { kind: 'empty' }
+  | { kind: 'empty'; healthy?: boolean }
   | { kind: 'error'; message: string; category?: FailureCategory; stack?: string }
 
 const FAILURE_HISTORY = 5 // rolling per-source failure track, newest first
@@ -90,13 +90,21 @@ export class SourceHealthStore {
       this.clearLastError(h) // recentFailures history is preserved
     } else if (o.kind === 'empty') {
       h.consecutiveError = 0
-      h.consecutiveEmpty += 1
-      h.lastOutcome = 'empty'
       this.clearLastError(h)
-      // A genuinely-quiet / never-productive source stays healthy; only a normally-
-      // productive source gone silent for K ticks is suspected dead.
-      if (h.state !== 'dead' && h.lifetimeItemCount > 0 && h.consecutiveEmpty >= this.K) {
-        h.state = 'degraded'
+      if (o.healthy) {
+        // Incremental change-monitor steady state: HTTP fetch + parse succeeded with zero new
+        // diffs. Reset error & empty counters and keep healthy.
+        h.consecutiveEmpty = 0
+        h.state = 'healthy'
+        h.lastOutcome = 'ok'
+      } else {
+        h.consecutiveEmpty += 1
+        h.lastOutcome = 'empty'
+        // A genuinely-quiet / never-productive source stays healthy; only a normally-
+        // productive source gone silent for K ticks is suspected dead.
+        if (h.state !== 'dead' && h.lifetimeItemCount > 0 && h.consecutiveEmpty >= this.K) {
+          h.state = 'degraded'
+        }
       }
     } else {
       h.consecutiveError += 1
