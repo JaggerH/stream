@@ -6,7 +6,8 @@
  * - `stream doctor [--url <baseUrl>] [--token <tok>] [--json]`
  * - `stream skills install [--url <baseUrl>] [--token <tok>] [--json]`
  */
-import { existsSync, readFileSync, statSync } from 'node:fs'
+import Database from 'better-sqlite3'
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -15,7 +16,13 @@ import { safeFetchText } from '../adapters/safe-fetch.ts'
 import { htmlToMarkdown } from '../content/article-text.ts'
 import { guardArticleText } from '../content/boilerplate-guard.ts'
 import { extractArticleFromHtml } from '../content/extract.ts'
+import { KnowledgeMiddlewareStore } from '../knowledge/index.ts'
 import { importSources, type ImportFormat } from '../middleware/importers/index.ts'
+import {
+  buildDailyDigest,
+  renderDailyDigestMarkdown,
+} from '../middleware/digest.ts'
+import { buildPinnedExportPack } from '../middleware/export-pack.ts'
 import {
   runMiddlewareCycle,
   type MiddlewareCycleReport,
@@ -758,7 +765,7 @@ export interface CycleCommandDeps extends SharedMiddlewareDeps {
 function formatCycleReport(report: MiddlewareCycleReport): string {
   const lines = [
     `[stream cycle] method=${report.clusterMethod} scanned=${report.scannedItems} clusters=${report.clustersFormed} folded=${report.foldedItems} (${Math.round(report.foldRate * 100)}%)`,
-    `  provenance=${report.provenanceResolved} beliefs=${report.beliefsWritten} records=${report.recordsWritten} l5_sources=${report.l5SourcesUpdated} webhooks=${report.webhooksDispatched}`,
+    `  provenance=${report.provenanceResolved} beliefs=${report.beliefsWritten} contradictions=${report.contradictionsDetected} enriched=${report.enrichedPrimaryEvents} records=${report.recordsWritten} l5_sources=${report.l5SourcesUpdated} webhooks=${report.webhooksDispatched}`,
   ]
   if (report.catalogMonitors.length > 0) {
     lines.push(
@@ -890,6 +897,147 @@ export async function runCycleCommand(
     return 0
   } catch (err) {
     io.stderr(`stream cycle: ${(err as Error).message}`)
+    return 1
+  }
+}
+
+// ── 7. stream digest ─────────────────────────────────────────────────────────────
+
+export interface DigestCommand {
+  kind: 'digest'
+  hours: number
+  limit: number
+  namespace?: string
+  format: 'json' | 'markdown'
+}
+
+export interface DigestCommandDeps extends SharedMiddlewareDeps {
+  nowIso?: string
+}
+
+export async function runDigestCommand(
+  cmd: DigestCommand,
+  deps: DigestCommandDeps = {},
+): Promise<number> {
+  const io = deps.io ?? defaultIo
+  const env = deps.env ?? process.env
+  const home = deps.homeDir ?? homedir()
+  const dataDir = resolve(deps.dataDir ?? defaultDataDir(env, home))
+  const dbPath = join(dataDir, 'knowledge.db')
+
+  if (!existsSync(dbPath)) {
+    io.stderr(`stream digest: knowledge.db not found under ${dataDir}`)
+    return 1
+  }
+
+  let db: Database.Database | null = null
+  try {
+    db = new Database(dbPath)
+    const knowledge = new KnowledgeMiddlewareStore(db)
+    const digest = buildDailyDigest(knowledge, {
+      hours: cmd.hours,
+      limit: cmd.limit,
+      ...(cmd.namespace ? { namespace: cmd.namespace } : {}),
+      format: cmd.format,
+      ...(deps.nowIso ? { nowIso: deps.nowIso } : {}),
+    })
+    if (cmd.format === 'markdown') {
+      io.stdout(renderDailyDigestMarkdown(digest).trimEnd())
+    } else {
+      io.stdout(JSON.stringify(digest, null, 2))
+    }
+    return 0
+  } catch (err) {
+    io.stderr(`stream digest: ${(err as Error).message}`)
+    return 1
+  } finally {
+    db?.close()
+  }
+}
+
+// ── 8. stream export-pack ────────────────────────────────────────────────────────
+
+export interface ExportPackCommand {
+  kind: 'export-pack'
+  days: number
+  hours: number
+  limit: number
+  channel: string
+  namespace?: string
+  format: 'json' | 'markdown' | 'opml'
+  outDir?: string
+  json: boolean
+}
+
+export interface ExportPackCommandDeps extends SharedMiddlewareDeps {
+  nowIso?: string
+}
+
+export async function runExportPackCommand(
+  cmd: ExportPackCommand,
+  deps: ExportPackCommandDeps = {},
+): Promise<number> {
+  const io = deps.io ?? defaultIo
+  const env = deps.env ?? process.env
+  const home = deps.homeDir ?? homedir()
+  const dataDir = resolve(deps.dataDir ?? defaultDataDir(env, home))
+
+  try {
+    const pack = buildPinnedExportPack({
+      dataDir,
+      days: cmd.days,
+      hours: cmd.hours,
+      limit: cmd.limit,
+      channel: cmd.channel,
+      ...(cmd.namespace ? { namespace: cmd.namespace } : {}),
+      ...(deps.nowIso ? { nowIso: deps.nowIso } : {}),
+    })
+
+    if (cmd.outDir) {
+      const outDir = resolve(cmd.outDir)
+      mkdirSync(outDir, { recursive: true })
+      const jsonPath = join(outDir, 'pinned-pack.json')
+      const mdPath = join(outDir, 'pinned-pack.md')
+      const opmlPath = join(outDir, 'curated-sources.opml')
+      writeFileSync(jsonPath, `${JSON.stringify(pack, null, 2)}\n`, 'utf8')
+      writeFileSync(mdPath, pack.markdown, 'utf8')
+      writeFileSync(opmlPath, pack.opml, 'utf8')
+      if (cmd.json) {
+        io.stdout(
+          JSON.stringify(
+            {
+              ok: true,
+              outDir,
+              files: { json: jsonPath, markdown: mdPath, opml: opmlPath },
+              counts: {
+                primaryCapitalRows: pack.primaryCapitalTable.length,
+                digestCards: pack.dailyDigest.cards.length,
+                contradictions: pack.dailyDigest.contradictions.length,
+                curatedSources: pack.curatedSources.length,
+              },
+            },
+            null,
+            2,
+          ),
+        )
+      } else {
+        io.stdout(
+          `[stream export-pack] wrote pinned-pack.json, pinned-pack.md, curated-sources.opml -> ${outDir} (bets=${pack.primaryCapitalTable.length}, digest=${pack.dailyDigest.cards.length}, sources=${pack.curatedSources.length})`,
+        )
+      }
+      return 0
+    }
+
+    if (cmd.format === 'markdown') {
+      io.stdout(pack.markdown.trimEnd())
+    } else if (cmd.format === 'opml') {
+      io.stdout(pack.opml.trimEnd())
+    } else {
+      io.stdout(JSON.stringify(pack, null, 2))
+    }
+    return 0
+  } catch (err) {
+    io.stderr(`stream export-pack: ${(err as Error).message}`)
     return 1
   }
 }

@@ -79,6 +79,20 @@ if (opts.command && opts.command.kind !== 'serve') {
       port: opts.port,
       dataDir: opts.dataDir,
     })
+  } else if (opts.command.kind === 'digest') {
+    const { runDigestCommand } = await import('./middleware-cli.ts')
+    process.exitCode = await runDigestCommand(opts.command, {
+      env: process.env,
+      port: opts.port,
+      dataDir: opts.dataDir,
+    })
+  } else if (opts.command.kind === 'export-pack') {
+    const { runExportPackCommand } = await import('./middleware-cli.ts')
+    process.exitCode = await runExportPackCommand(opts.command, {
+      env: process.env,
+      port: opts.port,
+      dataDir: opts.dataDir,
+    })
   } else if (opts.command.kind === 'skills-install') {
     const { runSkillsInstallCommand } = await import('./middleware-cli.ts')
     process.exitCode = await runSkillsInstallCommand(opts.command, {

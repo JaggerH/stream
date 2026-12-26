@@ -1,5 +1,6 @@
 export * from './jsonpath.ts'
 export * from './catalog-diff.ts'
+export * from './extract.ts'
 export * from './seen-ledger.ts'
 export * from './changedetection-adapter.ts'
 export * from './poller.ts'

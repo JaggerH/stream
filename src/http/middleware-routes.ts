@@ -32,9 +32,12 @@ import {
   type WebhookFilter,
 } from '../webhooks/index.ts'
 import {
+  buildDailyDigest,
+  buildPinnedExportPack,
   importSources,
   importedSourceKindSchema,
   parseChangeDetectionWebhook,
+  renderDailyDigestMarkdown,
   type CredibilityTier,
   type ImportFormat,
   type ImportedSourceKind,
@@ -54,6 +57,7 @@ import {
 
 export interface MiddlewareRoutesDeps {
   knowledge: KnowledgeMiddlewareStore
+  dataDir?: string
 }
 
 type JsonObject = Record<string, unknown>
@@ -1442,6 +1446,73 @@ export function mountMiddlewareRoutes(app: Hono, deps: MiddlewareRoutesDeps): vo
         ...(dispatchWebhooks ? { webhookDeliveries, webhookDispatches } : {}),
       },
     })
+  }))
+
+  // ── M5-B/C Daily compressed digest & sanitized pinned-post export pack ───────────
+  app.get('/api/v1/digest/daily', handle((c) => {
+    const query = c.req.query()
+    const hours = parseNumberParam(query.hours, 'hours')
+    if (hours !== undefined && hours <= 0) {
+      return fail(c, 400, 'hours must be > 0')
+    }
+    const limit = parseIntegerParam(query.limit, 'limit', 1)
+    const namespace = query.namespace?.trim() || undefined
+    const formatRaw = query.format?.trim().toLowerCase() || 'json'
+    if (formatRaw !== 'json' && formatRaw !== 'markdown') {
+      return fail(c, 400, 'format must be "json" or "markdown"')
+    }
+
+    const digest = buildDailyDigest(knowledge, {
+      ...(hours !== undefined ? { hours } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+      ...(namespace ? { namespace } : {}),
+      format: formatRaw,
+    })
+
+    if (formatRaw === 'markdown') {
+      return c.text(renderDailyDigestMarkdown(digest), 200, {
+        'content-type': 'text/markdown; charset=utf-8',
+      })
+    }
+    return c.json({ ok: true, data: digest })
+  }))
+
+  app.get('/api/v1/export/pinned-pack', handle((c) => {
+    const query = c.req.query()
+    const days = parseIntegerParam(query.days, 'days', 1)
+    const hours = parseNumberParam(query.hours, 'hours')
+    if (hours !== undefined && hours <= 0) {
+      return fail(c, 400, 'hours must be > 0')
+    }
+    const limit = parseIntegerParam(query.limit, 'limit', 1)
+    const channel = query.channel?.trim() || 'default-timeline'
+    const namespace = query.namespace?.trim() || undefined
+    const formatRaw = query.format?.trim().toLowerCase() || 'json'
+    if (formatRaw !== 'json' && formatRaw !== 'markdown' && formatRaw !== 'opml') {
+      return fail(c, 400, 'format must be "json", "markdown", or "opml"')
+    }
+
+    const pack = buildPinnedExportPack({
+      knowledge,
+      ...(deps.dataDir ? { dataDir: deps.dataDir } : {}),
+      ...(days !== undefined ? { days } : {}),
+      ...(hours !== undefined ? { hours } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+      channel,
+      ...(namespace ? { namespace } : {}),
+    })
+
+    if (formatRaw === 'markdown') {
+      return c.text(pack.markdown, 200, {
+        'content-type': 'text/markdown; charset=utf-8',
+      })
+    }
+    if (formatRaw === 'opml') {
+      return c.text(pack.opml, 200, {
+        'content-type': 'application/xml; charset=utf-8',
+      })
+    }
+    return c.json({ ok: true, data: pack })
   }))
 
   // ── M4-B read-only RSS 2.0 & JSON Feed 1.1 outbound feeds ────────────────────────

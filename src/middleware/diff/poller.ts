@@ -16,7 +16,12 @@ import {
   type CatalogDiffOptions,
 } from './catalog-diff.ts'
 import { parseChangeDetectionWebhook } from './changedetection-adapter.ts'
-import { evaluateJsonPath, normalizeJsonPath } from './jsonpath.ts'
+import {
+  extractCatalogRecordsFromText,
+  normalizeCatalogKey,
+  type CatalogExtractMode,
+  type CatalogNormalizeKeyMode,
+} from './extract.ts'
 
 export type SafeFetchResponseFn = typeof safeFetchResponse
 
@@ -24,8 +29,21 @@ export interface CatalogDiffMonitorConfig {
   id: string
   url: string
   schemaId: string
+  label?: string
   idField?: string
   jsonPath?: string
+  extractMode?: CatalogExtractMode
+  itemsPath?: string
+  attrName?: string
+  itemRegex?: string
+  hrefPrefix?: string
+  pathPrefix?: string
+  titleSuffixRegex?: string
+  normalizeKey?: CatalogNormalizeKeyMode
+  excludeValues?: string[]
+  urlTemplate?: string
+  publishedField?: string
+  summaryField?: string
   ignoreFields?: string[]
   userAgent?: string
   headers?: Record<string, string>
@@ -34,6 +52,8 @@ export interface CatalogDiffMonitorConfig {
   credibilityTier?: CredibilityTier
   campTag?: string
 }
+
+export type CatalogMonitorConfig = CatalogDiffMonitorConfig
 
 export interface PageDiffMonitorConfig {
   id: string
@@ -66,6 +86,7 @@ export interface CatalogDiffMonitorResult {
   schemaId: string
   sourceId: string
   status: DiffMonitorStatus
+  isBaseline?: boolean
   totalRecords: number
   added: number
   removed: number
@@ -74,6 +95,7 @@ export interface CatalogDiffMonitorResult {
   recordsWritten: number
   webhooksDispatched: number
   snapshotPath: string
+  addedRecords?: unknown[]
   signals?: RawSignal[]
   error?: string
 }
@@ -163,52 +185,23 @@ function readNestedField(record: unknown, fieldPath: string): unknown {
   return cursor
 }
 
-function makeKeyFn(idField: string | undefined): ((record: unknown) => string) | undefined {
+function makeKeyFn(
+  idField: string | undefined,
+  normalizeKey: CatalogNormalizeKeyMode | undefined,
+): ((record: unknown) => string) | undefined {
   const field = nonEmptyString(idField)
-  if (!field) return undefined
+  const normMode: CatalogNormalizeKeyMode = normalizeKey ?? 'exact'
+  if (!field && normMode === 'exact') return undefined
   return (record: unknown): string => {
-    const val = readNestedField(record, field)
-    if (typeof val === 'string' && val.trim()) return val.trim()
-    if (typeof val === 'number' && Number.isFinite(val)) return String(val)
-    return catalogRecordKey(record)
-  }
-}
-
-function extractCatalogRecords(
-  payload: unknown,
-  jsonPath: string | undefined,
-): { records: unknown[]; perRecordJsonPath?: string } {
-  const expr = nonEmptyString(jsonPath)
-  if (Array.isArray(payload)) {
-    if (expr) {
-      const normalized = normalizeJsonPath(expr)
-      if (normalized.startsWith('$[')) {
-        const matched = evaluateJsonPath(payload, normalized)
-        return { records: matched }
-      }
-      return { records: payload, perRecordJsonPath: expr }
+    let raw: string | undefined
+    if (field) {
+      const val = readNestedField(record, field)
+      if (typeof val === 'string' && val.trim()) raw = val.trim()
+      else if (typeof val === 'number' && Number.isFinite(val)) raw = String(val)
     }
-    return { records: payload }
+    const base = raw ?? catalogRecordKey(record)
+    return normalizeCatalogKey(base, normMode)
   }
-
-  if (expr) {
-    const matched = evaluateJsonPath(payload, expr)
-    if (matched.length === 1 && Array.isArray(matched[0])) {
-      return { records: matched[0] as unknown[] }
-    }
-    return { records: matched }
-  }
-
-  if (isPlainObject(payload)) {
-    for (const key of ['items', 'records', 'data', 'results', 'entries'] as const) {
-      if (Array.isArray(payload[key])) {
-        return { records: payload[key] as unknown[] }
-      }
-    }
-    return { records: [payload] }
-  }
-
-  return { records: [] }
 }
 
 function withKnowledge<T>(
@@ -285,13 +278,22 @@ export async function runCatalogDiffMonitor(
   const nowIso = (options.now ?? (() => new Date().toISOString()))()
   const dryRun = options.dryRun === true
 
+  const extractMode = config.extractMode ?? 'json'
+  const requestHeaders: Record<string, string> | undefined =
+    extractMode === 'json'
+      ? config.headers
+      : {
+          Accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8',
+          ...(config.headers ?? {}),
+        }
+
   let res: Response | null
   try {
     res = await fetchImpl(url, {
       maxBytes: 20_000_000,
       timeoutMs: 20_000,
       ...(config.userAgent ? { userAgent: config.userAgent } : {}),
-      ...(config.headers ? { headers: config.headers } : {}),
+      ...(requestHeaders ? { headers: requestHeaders } : {}),
     })
   } catch (err) {
     return {
@@ -327,13 +329,24 @@ export async function runCatalogDiffMonitor(
       recordsWritten: 0,
       webhooksDispatched: 0,
       snapshotPath,
-      error: `Failed to fetch JSON catalog from ${url}`,
+      error: `Failed to fetch catalog from ${url}`,
     }
   }
 
-  let payload: unknown
+  let records: unknown[]
+  let perRecordJsonPath: string | undefined
   try {
-    payload = JSON.parse(await res.text())
+    const rawText = await res.text()
+    const extracted = await extractCatalogRecordsFromText(rawText, config, {
+      baseUrl: res.url || url,
+      fetchResponse: fetchImpl,
+      timeoutMs: 20_000,
+      maxBytes: 20_000_000,
+      ...(config.userAgent ? { userAgent: config.userAgent } : {}),
+      ...(config.headers ? { headers: config.headers } : {}),
+    })
+    records = extracted.records
+    perRecordJsonPath = extracted.perRecordJsonPath
   } catch (err) {
     return {
       id,
@@ -349,11 +362,10 @@ export async function runCatalogDiffMonitor(
       recordsWritten: 0,
       webhooksDispatched: 0,
       snapshotPath,
-      error: `Invalid JSON payload from ${url}: ${err instanceof Error ? err.message : String(err)}`,
+      error: err instanceof Error ? err.message : String(err),
     }
   }
 
-  const { records, perRecordJsonPath } = extractCatalogRecords(payload, config.jsonPath)
   const previousRecords = readPreviousCatalogRecords(snapshotPath)
 
   const snapshotBody = JSON.stringify(
@@ -379,6 +391,7 @@ export async function runCatalogDiffMonitor(
       schemaId,
       sourceId,
       status: 'baseline_initialized',
+      isBaseline: true,
       totalRecords: records.length,
       added: 0,
       removed: 0,
@@ -390,7 +403,7 @@ export async function runCatalogDiffMonitor(
     }
   }
 
-  const keyFn = makeKeyFn(config.idField)
+  const keyFn = makeKeyFn(config.idField, config.normalizeKey)
   const diffOpts: CatalogDiffOptions = {
     ...(config.ignoreFields?.length ? { ignoreFields: config.ignoreFields } : {}),
     ...(keyFn ? { keyFn } : {}),
@@ -434,6 +447,7 @@ export async function runCatalogDiffMonitor(
       schemaId,
       sourceId,
       status: 'changed',
+      isBaseline: false,
       totalRecords: records.length,
       added,
       removed,
@@ -442,6 +456,7 @@ export async function runCatalogDiffMonitor(
       recordsWritten: 0,
       webhooksDispatched: 0,
       snapshotPath,
+      addedRecords: diff.added,
       signals,
     }
   }
@@ -508,6 +523,7 @@ export async function runCatalogDiffMonitor(
     schemaId,
     sourceId,
     status: 'changed',
+    isBaseline: false,
     totalRecords: records.length,
     added,
     removed,
@@ -516,6 +532,7 @@ export async function runCatalogDiffMonitor(
     recordsWritten,
     webhooksDispatched,
     snapshotPath,
+    addedRecords: diff.added,
     signals,
   }
 }

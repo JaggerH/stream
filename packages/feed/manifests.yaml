@@ -74,3 +74,51 @@
       type: number
       required: false
       description: optional maximum number of most-recent records emitted on the initial harvest (default 10)
+    extract_mode:
+      type: string
+      required: false
+      description: optional extraction mode (json | html-next-data | html-attr-json | html-regex-json | html-href-slugs | framer-search-index; default json)
+    items_path:
+      type: string
+      required: false
+      description: optional dot-path into JSON or __NEXT_DATA__ payload locating the record array
+    attr_name:
+      type: string
+      required: false
+      description: optional HTML attribute name containing HTML-escaped JSON (for extract_mode=html-attr-json)
+    item_regex:
+      type: string
+      required: false
+      description: optional global regex with capture group 1 extracting JSON-escaped names/IDs from HTML (for extract_mode=html-regex-json)
+    href_prefix:
+      type: string
+      required: false
+      description: optional anchor href prefix to extract unique slugs from HTML (for extract_mode=html-href-slugs)
+    path_prefix:
+      type: string
+      required: false
+      description: optional path prefix filter for Framer searchIndex entries (for extract_mode=framer-search-index)
+    title_suffix_regex:
+      type: string
+      required: false
+      description: optional regex stripped from Framer searchIndex meta.title values
+    normalize_key:
+      type: string
+      required: false
+      description: optional diff key normalization mode (exact | lower | alnum; default exact)
+    exclude_values:
+      type: array
+      required: false
+      description: optional list of case-insensitive exact ID/name strings to exclude before diffing
+    url_template:
+      type: string
+      required: false
+      description: optional URL template with {field} placeholders when extracted records lack a direct URL field
+    published_field:
+      type: string
+      required: false
+      description: optional field name or dot-path mapped to item publishedAt
+    summary_field:
+      type: string
+      required: false
+      description: optional field name or dot-path mapped to item summary/text
