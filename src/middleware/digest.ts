@@ -7,6 +7,8 @@ export interface DailyDigestOptions {
   hours?: number
   /** Hard card budget (clamped to `1..12`). Default `8`. */
   limit?: number
+  /** Maximum true event age in days (`publishedAt || filingDate || eventDate || firstSeenAt`). Default `14`. */
+  maxEventAgeDays?: number
   /** Optional namespace filter for L3 belief contradictions. */
   namespace?: string
   /** Optional output format hint (`json` | `markdown`). */
@@ -35,6 +37,7 @@ export interface DailyDigestCard {
   mergedCount: number
   score: number
   firstSeenAt: string
+  publishedAt?: string
   observedAt: string
   primaryCard?: {
     investor: string
@@ -73,6 +76,102 @@ const STOPWORDS = new Set([
 
 const PRICING_SIGNAL_RE =
   /\b(?:pricing|price\s+(?:cut|hike|drop|change|increase|update)|api\s+rates?|token\s+pric|subscription\s+tier|cost\s+per\s+million)\b|降价|涨价|定价调整|资费调整/i
+
+const DEFAULT_MAX_EVENT_AGE_DAYS = 14
+
+const NPORT_FILING_RE = /^n[_-]?port/i
+
+function isNportRecord(data: Record<string, unknown>): boolean {
+  const candidates = [data.filingType, data.filing_type, data.form, data.formType, data.form_type]
+  for (const raw of candidates) {
+    const s = nonEmptyString(raw)
+    if (s && NPORT_FILING_RE.test(s.replace(/\s+/g, '_'))) return true
+  }
+  return false
+}
+
+function pickFirstValidIso(candidates: ReadonlyArray<unknown>): string | undefined {
+  for (const raw of candidates) {
+    const iso = nonEmptyString(raw)
+    if (!iso) continue
+    if (parseIsoMs(iso) !== null) return iso
+  }
+  return undefined
+}
+
+function extractTrueEventAt(row: StoredRecord): string | undefined {
+  const d = row.data
+  return pickFirstValidIso([
+    d.publishedAt,
+    d.published_at,
+    d.filingDate,
+    d.filing_date,
+    d.filedAt,
+    d.filed_at,
+    d.eventDate,
+    d.event_date,
+    d.reportDate,
+    d.report_date,
+    d.firstSeenAt,
+    row.observedAt,
+  ])
+}
+
+function isWithinMaxEventAge(trueEventAt: string | undefined, nowMs: number, maxEventAgeDays: number): boolean {
+  if (!trueEventAt) return true
+  const ms = parseIsoMs(trueEventAt)
+  if (ms === null) return true
+  const maxAgeMs = maxEventAgeDays * 86_400_000
+  return nowMs - ms <= maxAgeMs
+}
+
+function trimToConciseSentence(raw: string, maxLen = 240): string {
+  const normalized = raw.replace(/\s+/g, ' ').trim()
+  if (!normalized) return ''
+  if (normalized.length <= maxLen) return normalized
+  return `${normalized.slice(0, maxLen - 3).trimEnd()}...`
+}
+
+function buildGuaranteedSummary(
+  data: Record<string, unknown>,
+  fallback: {
+    title: string
+    primaryDomain?: string
+    investor?: string
+    company?: string
+    roundAndAmount?: string
+    form?: string
+    sourceSchema: DailyDigestCard['sourceSchema']
+  },
+): string {
+  for (const raw of [
+    data.summary,
+    data.plainSummaryZh,
+    data.description,
+    data.claimText,
+    data.evidence,
+    data.bodyText,
+  ]) {
+    const s = nonEmptyString(raw)
+    if (s) return trimToConciseSentence(s)
+  }
+
+  if (fallback.sourceSchema === 'primary_event_cards') {
+    const inv = fallback.investor ?? 'Primary investor'
+    const co = fallback.company ?? fallback.title
+    const amt = fallback.roundAndAmount && fallback.roundAndAmount !== '未披露' ? ` (${fallback.roundAndAmount})` : ''
+    return trimToConciseSentence(`${inv} backed ${co}${amt}.`)
+  }
+  if (fallback.sourceSchema === 'primary_sec_filings') {
+    const co = fallback.company ?? fallback.title
+    const form = fallback.form ?? 'SEC filing'
+    const amt = fallback.roundAndAmount && fallback.roundAndAmount !== '未披露' ? ` (${fallback.roundAndAmount})` : ''
+    const via = fallback.primaryDomain ? ` via ${fallback.primaryDomain}` : ''
+    return trimToConciseSentence(`${co} submitted ${form}${amt}${via}.`)
+  }
+  const suffix = fallback.primaryDomain ? ` (${fallback.primaryDomain})` : ''
+  return trimToConciseSentence(`${fallback.title}${suffix}.`)
+}
 
 function parseIsoMs(value: unknown): number | null {
   if (typeof value !== 'string' || !value.trim()) return null
@@ -163,12 +262,16 @@ interface InternalCandidate {
   echoCount: number
   mergedCount: number
   firstSeenAt: string
+  publishedAt?: string
   observedAt: string
   tokens: Set<string>
   primaryCard?: DailyDigestCard['primaryCard']
 }
 
-function recordInWindow(record: StoredRecord, cutoffMs: number, nowMs: number): boolean {
+function recordInWindow(record: StoredRecord, cutoffMs: number, nowMs: number, maxEventAgeDays: number): boolean {
+  if (record.data.relevant === false) return false
+  const trueEventAt = extractTrueEventAt(record)
+  if (!isWithinMaxEventAge(trueEventAt, nowMs, maxEventAgeDays)) return false
   const candidates = [
     parseIsoMs(record.observedAt),
     parseIsoMs(record.updatedAt),
@@ -184,22 +287,31 @@ function readWindowRecords(
   schemaId: DailyDigestCard['sourceSchema'],
   cutoffMs: number,
   nowMs: number,
+  maxEventAgeDays: number,
 ): StoredRecord[] {
   if (!store.schemas.getSchema(schemaId)) return []
   const rows = store.schemas.queryRecords(schemaId, {
     limit: 5000,
     sortDir: 'desc',
   })
-  return rows.filter((row) => recordInWindow(row, cutoffMs, nowMs))
+  return rows.filter((row) => {
+    // Quarterly N-PORT holdings marks belong in primaryCapitalTable, not daily news headlines or blindspots.
+    if (schemaId === 'primary_sec_filings' && isNportRecord(row.data)) return false
+    return recordInWindow(row, cutoffMs, nowMs, maxEventAgeDays)
+  })
 }
 
 function toCandidateFromIntelEvent(row: StoredRecord): InternalCandidate {
   const d = row.data
   const title = nonEmptyString(d.title) ?? row.recordKey
-  const summary = nonEmptyString(d.summary) ?? ''
   const primaryUrl = nonEmptyString(d.primaryUrl) ?? nonEmptyString(d.url)
   const normalizedUrl = primaryUrl ? (normalizeUrlForIdentity(primaryUrl) ?? primaryUrl) : undefined
   const primaryDomain = nonEmptyString(d.primaryDomain) ?? extractHost(primaryUrl)
+  const summary = buildGuaranteedSummary(d, {
+    title,
+    ...(primaryDomain ? { primaryDomain } : {}),
+    sourceSchema: 'intel_events',
+  })
   const entity = nonEmptyString(d.entity) ?? nonEmptyString(d.company) ?? primaryDomain
   const primarySourceId = nonEmptyString(d.primarySourceId) ?? row.sourceId ?? 'unknown'
   const sources = Array.isArray(d.sources)
@@ -232,6 +344,7 @@ function toCandidateFromIntelEvent(row: StoredRecord): InternalCandidate {
   const observedAt = nonEmptyString(d.observedAt) ?? row.observedAt
   const firstSeenAt =
     pickEarliestIso([d.firstSeenAt, d.observedAt, row.observedAt, row.updatedAt]) ?? observedAt
+  const publishedAt = extractTrueEventAt(row)
   const isPricingChange =
     d.isPricingChange === true || PRICING_SIGNAL_RE.test(`${title} ${summary}`)
 
@@ -256,6 +369,7 @@ function toCandidateFromIntelEvent(row: StoredRecord): InternalCandidate {
     echoCount,
     mergedCount: 1,
     firstSeenAt,
+    ...(publishedAt ? { publishedAt } : {}),
     observedAt,
     tokens: tokenizeTitle(title),
   }
@@ -267,14 +381,22 @@ function toCandidateFromPrimaryCard(row: StoredRecord): InternalCandidate {
   const company = nonEmptyString(d.company) ?? row.recordKey
   const roundAndAmount = nonEmptyString(d.roundAndAmount) ?? '未披露'
   const instrumentType = nonEmptyString(d.instrumentType) ?? 'unknown'
-  const plainSummaryZh = nonEmptyString(d.plainSummaryZh) ?? nonEmptyString(d.evidence) ?? company
   const supplyChainLayer = nonEmptyString(d.supplyChainLayer) ?? 'other'
   const title = `${investor} -> ${company}${roundAndAmount !== '未披露' ? ` (${roundAndAmount})` : ''}`
   const primaryUrl = nonEmptyString(d.companyUrl) ?? nonEmptyString(d.url)
   const normalizedUrl = primaryUrl ? (normalizeUrlForIdentity(primaryUrl) ?? primaryUrl) : undefined
   const primaryDomain = extractHost(primaryUrl)
+  const plainSummaryZh = buildGuaranteedSummary(d, {
+    title,
+    investor,
+    company,
+    roundAndAmount,
+    ...(primaryDomain ? { primaryDomain } : {}),
+    sourceSchema: 'primary_event_cards',
+  })
   const observedAt = nonEmptyString(d.observedAt) ?? row.observedAt
   const firstSeenAt = pickEarliestIso([d.firstSeenAt, row.observedAt, row.updatedAt]) ?? observedAt
+  const publishedAt = extractTrueEventAt(row)
   const primarySourceId = nonEmptyString(d.sourceMonitorId) ?? row.sourceId ?? 'primary_event_cards'
 
   return {
@@ -298,6 +420,7 @@ function toCandidateFromPrimaryCard(row: StoredRecord): InternalCandidate {
     echoCount: 1,
     mergedCount: 1,
     firstSeenAt,
+    ...(publishedAt ? { publishedAt } : {}),
     observedAt,
     tokens: tokenizeTitle(`${company} ${investor} ${plainSummaryZh}`),
     primaryCard: {
@@ -314,16 +437,26 @@ function toCandidateFromPrimaryCard(row: StoredRecord): InternalCandidate {
 function toCandidateFromSecFiling(row: StoredRecord): InternalCandidate {
   const d = row.data
   const company = nonEmptyString(d.company) ?? nonEmptyString(d.issuer) ?? nonEmptyString(d.entityName)
-  const form = nonEmptyString(d.form) ?? nonEmptyString(d.formType)
+  const form = nonEmptyString(d.form) ?? nonEmptyString(d.formType) ?? nonEmptyString(d.filingType)
   const title =
     nonEmptyString(d.title) ??
     (company && form ? `${company} ${form} Filing` : company ?? row.recordKey)
-  const summary = nonEmptyString(d.summary) ?? nonEmptyString(d.bodyText) ?? ''
   const primaryUrl = nonEmptyString(d.url) ?? nonEmptyString(d.canonicalUrl) ?? nonEmptyString(d.filingUrl)
   const normalizedUrl = primaryUrl ? (normalizeUrlForIdentity(primaryUrl) ?? primaryUrl) : undefined
   const primaryDomain = extractHost(primaryUrl)
+  const roundAndAmount = nonEmptyString(d.roundAndAmount) ?? nonEmptyString(d.amount)
+  const summary = buildGuaranteedSummary(d, {
+    title,
+    ...(company ? { company } : {}),
+    ...(form ? { form } : {}),
+    ...(roundAndAmount ? { roundAndAmount } : {}),
+    ...(primaryDomain ? { primaryDomain } : {}),
+    sourceSchema: 'primary_sec_filings',
+  })
   const observedAt = nonEmptyString(d.observedAt) ?? row.observedAt
-  const firstSeenAt = pickEarliestIso([d.firstSeenAt, d.filedAt, row.observedAt, row.updatedAt]) ?? observedAt
+  const firstSeenAt =
+    pickEarliestIso([d.firstSeenAt, d.filingDate, d.filedAt, row.observedAt, row.updatedAt]) ?? observedAt
+  const publishedAt = extractTrueEventAt(row)
   const primarySourceId = nonEmptyString(d.sourceId) ?? row.sourceId ?? 'primary_sec_filings'
   const entity = company ?? primaryDomain
 
@@ -348,6 +481,7 @@ function toCandidateFromSecFiling(row: StoredRecord): InternalCandidate {
     echoCount: 1,
     mergedCount: 1,
     firstSeenAt,
+    ...(publishedAt ? { publishedAt } : {}),
     observedAt,
     tokens: tokenizeTitle(title),
   }
@@ -407,6 +541,7 @@ function mergeCandidates(target: InternalCandidate, incoming: InternalCandidate)
   }
 
   target.firstSeenAt = pickEarliestIso([target.firstSeenAt, incoming.firstSeenAt]) ?? target.firstSeenAt
+  target.publishedAt = pickEarliestIso([target.publishedAt, incoming.publishedAt]) ?? target.publishedAt
   if (incoming.observedAt > target.observedAt) target.observedAt = incoming.observedAt
   target.signalCount += incoming.signalCount
   target.echoCount += incoming.echoCount
@@ -573,15 +708,19 @@ export function buildDailyDigest(
       ? Math.floor(opts.limit)
       : 8
   const limit = Math.min(12, Math.max(1, rawLimit))
+  const maxEventAgeDays =
+    typeof opts.maxEventAgeDays === 'number' && Number.isFinite(opts.maxEventAgeDays) && opts.maxEventAgeDays > 0
+      ? opts.maxEventAgeDays
+      : DEFAULT_MAX_EVENT_AGE_DAYS
   const generatedAt = nonEmptyString(opts.nowIso) ?? new Date().toISOString()
   const nowMs = parseIsoMs(generatedAt) ?? Date.now()
   const windowMs = windowHours * 3_600_000
   const cutoffMs = nowMs - windowMs
   const cutoffIso = new Date(cutoffMs).toISOString()
 
-  const intelRows = readWindowRecords(knowledgeStore, 'intel_events', cutoffMs, nowMs)
-  const primaryCardRows = readWindowRecords(knowledgeStore, 'primary_event_cards', cutoffMs, nowMs)
-  const secFilingRows = readWindowRecords(knowledgeStore, 'primary_sec_filings', cutoffMs, nowMs)
+  const intelRows = readWindowRecords(knowledgeStore, 'intel_events', cutoffMs, nowMs, maxEventAgeDays)
+  const primaryCardRows = readWindowRecords(knowledgeStore, 'primary_event_cards', cutoffMs, nowMs, maxEventAgeDays)
+  const secFilingRows = readWindowRecords(knowledgeStore, 'primary_sec_filings', cutoffMs, nowMs, maxEventAgeDays)
 
   const rawCandidates: InternalCandidate[] = [
     ...primaryCardRows.map(toCandidateFromPrimaryCard),
@@ -610,10 +749,13 @@ export function buildDailyDigest(
   const rankedCards: DailyDigestCard[] = consolidated
     .map((c) => {
       const score = scoreCandidate(c, cutoffMs, windowMs)
+      const finalSummary =
+        nonEmptyString(c.summary) ??
+        trimToConciseSentence(`${c.title}${c.primaryDomain ? ` (${c.primaryDomain})` : ''}.`)
       return {
         id: c.id,
         title: c.title,
-        summary: c.summary,
+        summary: finalSummary,
         ...(c.primaryUrl ? { primaryUrl: c.primaryUrl } : {}),
         ...(c.primaryDomain ? { primaryDomain: c.primaryDomain } : {}),
         ...(c.entity ? { entity: c.entity } : {}),
@@ -630,6 +772,7 @@ export function buildDailyDigest(
         mergedCount: c.mergedCount,
         score,
         firstSeenAt: c.firstSeenAt,
+        ...(c.publishedAt ? { publishedAt: c.publishedAt } : {}),
         observedAt: c.observedAt,
         ...(c.primaryCard ? { primaryCard: c.primaryCard } : {}),
       }

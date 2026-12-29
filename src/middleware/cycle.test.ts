@@ -657,4 +657,98 @@ describe('runMiddlewareCycle (Harvest -> L2-L5)', () => {
     expect(hnEvent.data.matchedDomain).toBe('sqlite.org')
     db.close()
   })
+
+  it('folds stories across separate 30m cycles via trailing 48h L2 lookup, upgrades L4 bridging to cross_camp_consensus, and detects 48h pool blindspots', async () => {
+    const sourceMeta = {
+      'feed-lab': { campTag: 'ai_lab', credibilityTier: 1 as const, role: 'official' },
+      'feed-wsj': { campTag: 'wall_street_media', credibilityTier: 2 as const },
+      'feed-reg': { campTag: 'regulator_sec', credibilityTier: 1 as const },
+    }
+
+    // Cycle 1 (10:00): Outlet 1 (ai_lab) publishes Story A + Regulator (regulator_sec, T1) publishes Story B
+    const itemStore1 = new ItemStore(join(dir, 'cache.db'))
+    itemStore1.addMany(
+      [
+        makeStreamItem({
+          id: 'cross-c1-1',
+          stream_id: 'feed-lab',
+          source_id: 'feed-url',
+          title: 'Orion Labs Launches Photonic Matrix Accelerator Architecture',
+          url: 'https://orion.example.com/blog/photonic-matrix-accelerator',
+          body_text: 'Official launch of the Photonic Matrix Accelerator.',
+          fetched_at: '2026-05-06T09:50:00.000Z',
+          timestamp: '2026-05-06T09:45:00.000Z',
+        }),
+        makeStreamItem({
+          id: 'cross-c1-2',
+          stream_id: 'feed-reg',
+          source_id: 'feed-url',
+          title: 'Grid Regulator Mandates Substation Transformer Reserve Standards',
+          url: 'https://regulator.example.gov/notices/substation-reserve',
+          body_text: 'New mandatory reserve standards for high-voltage substations.',
+          fetched_at: '2026-05-06T09:55:00.000Z',
+          timestamp: '2026-05-06T09:50:00.000Z',
+        }),
+      ],
+      'post',
+    )
+    itemStore1.close()
+
+    const r1 = await runMiddlewareCycle({
+      dataDir: dir,
+      sinceHours: 24,
+      sourceMeta,
+      now: () => '2026-05-06T10:00:00.000Z',
+    })
+    expect(r1.clustersFormed).toBe(2)
+    expect(r1.blindspotsDetected).toBeGreaterThanOrEqual(1)
+
+    // Cycle 2 (10:45): Outlet 2 (wall_street_media) covers the exact same Story A from a DIFFERENT URL
+    const itemStore2 = new ItemStore(join(dir, 'cache.db'))
+    itemStore2.addMany(
+      [
+        makeStreamItem({
+          id: 'cross-c2-1',
+          stream_id: 'feed-wsj',
+          source_id: 'feed-url',
+          title: 'Wall Street Reacts as Orion Labs Launches Photonic Matrix Accelerator Architecture',
+          url: 'https://markets.example.com/articles/orion-photonic-matrix-launch',
+          body_text: 'Market analysis of Orion Labs Photonic Matrix Accelerator launch.',
+          fetched_at: '2026-05-06T10:40:00.000Z',
+          timestamp: '2026-05-06T10:35:00.000Z',
+        }),
+      ],
+      'post',
+    )
+    itemStore2.close()
+
+    const r2 = await runMiddlewareCycle({
+      dataDir: dir,
+      sinceHours: 24,
+      sourceMeta,
+      now: () => '2026-05-06T10:45:00.000Z',
+    })
+    expect(r2.scannedItems).toBe(1)
+    expect(r2.foldedItems).toBe(1)
+    // Story B from Cycle 1 stays in the active 48h pool as an unresolved Tier-1 blindspot
+    expect(r2.blindspotsDetected).toBeGreaterThanOrEqual(1)
+
+    const db = new Database(join(dir, 'knowledge.db'))
+    const knowledge = new KnowledgeMiddlewareStore(db)
+    const events = knowledge.schemas.queryRecords('intel_events')
+    // Folded into Cycle 1's cluster rather than creating a duplicate singleton!
+    expect(events).toHaveLength(2)
+
+    const orionEvent = events.find((e) => String(e.data.title).includes('Orion Labs'))!
+    expect(orionEvent).toBeDefined()
+    expect(orionEvent.data.signalCount).toBe(2)
+    expect(orionEvent.data.mergeMethod).toBe('lexical_merge')
+    expect((orionEvent.data.sources as string[]).sort()).toEqual(['feed-lab', 'feed-wsj'])
+    expect((orionEvent.data.campTags as string[]).sort()).toEqual(['ai_lab', 'wall_street_media'])
+    expect(orionEvent.data.bridgingStatus).toBe('cross_camp_consensus')
+    expect(orionEvent.data.bridgingMultiplier).toBe(1.15)
+    expect(orionEvent.data.isBlindspot).toBe(false)
+    expect(orionEvent.data.firstSeenAt).toBe('2026-05-06T09:50:00.000Z')
+    db.close()
+  })
 })

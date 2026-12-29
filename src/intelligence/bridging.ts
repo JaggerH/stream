@@ -43,17 +43,27 @@ export interface BridgingSignal {
   [key: string]: unknown
 }
 
+export type BridgingMode = 'community_notes' | 'news_cluster'
+
 export interface BridgingPolicy {
   /** Declared camp topology. `[]` (default) means an undeclared open pool. */
   declaredCamps?: string[]
   /** High-value opposing pairs, e.g. `[["primary_vc", "wallstreet_credit"]]`. */
   bridgingPairs?: Array<[string, string]>
+  /**
+   * Optional preset mode:
+   * - `'community_notes'` (default): `minTotalSamples = 5`, `minPerCampSamples = 2`
+   * - `'news_cluster'`: `minTotalSamples = 2`, `minPerCampSamples = 1`, `requireDistinctSources = true`
+   */
+  mode?: BridgingMode
   /** Minimum total declared-camp samples required before any multiplier is applied. */
   minTotalSamples?: number
   /** Minimum independent signals/raters per camp to count as real coverage. */
   minPerCampSamples?: number
   /** Minimum net helpful/positive ratio for a rated/stance camp to qualify. */
   minNetApprovalRatio?: number
+  /** Require >= 2 distinct `sourceId`s across qualifying camps before granting a bridging boost. */
+  requireDistinctSources?: boolean
   echoPenalty?: number
   crossCampBoost?: number
   bridgingPairBoost?: number
@@ -62,9 +72,11 @@ export interface BridgingPolicy {
 export interface ResolvedBridgingPolicy {
   declaredCamps: string[]
   bridgingPairs: Array<[string, string]>
+  mode: BridgingMode
   minTotalSamples: number
   minPerCampSamples: number
   minNetApprovalRatio: number
+  requireDistinctSources: boolean
   echoPenalty: number
   crossCampBoost: number
   bridgingPairBoost: number
@@ -73,12 +85,21 @@ export interface ResolvedBridgingPolicy {
 export const DEFAULT_BRIDGING_POLICY: ResolvedBridgingPolicy = {
   declaredCamps: [],
   bridgingPairs: [],
+  mode: 'community_notes',
   minTotalSamples: 5,
   minPerCampSamples: 2,
   minNetApprovalRatio: 0.65,
+  requireDistinctSources: false,
   echoPenalty: 0.65,
   crossCampBoost: 1.15,
   bridgingPairBoost: 1.35,
+}
+
+export const NEWS_CLUSTER_BRIDGING_DEFAULTS = {
+  mode: 'news_cluster' as const,
+  minTotalSamples: 2,
+  minPerCampSamples: 1,
+  requireDistinctSources: true,
 }
 
 export interface CampCoverage {
@@ -137,12 +158,22 @@ function normalizePairs(pairs: ReadonlyArray<Readonly<[string, string]>>): Array
 
 export function resolveBridgingPolicy(policy: BridgingPolicy = {}): ResolvedBridgingPolicy {
   const declaredCamps = normalizeCamps(policy.declaredCamps ?? DEFAULT_BRIDGING_POLICY.declaredCamps)
+  const mode: BridgingMode = policy.mode ?? DEFAULT_BRIDGING_POLICY.mode
+  const isNewsCluster = mode === 'news_cluster'
   return {
     declaredCamps,
     bridgingPairs: normalizePairs(policy.bridgingPairs ?? DEFAULT_BRIDGING_POLICY.bridgingPairs),
-    minTotalSamples: policy.minTotalSamples ?? DEFAULT_BRIDGING_POLICY.minTotalSamples,
-    minPerCampSamples: policy.minPerCampSamples ?? DEFAULT_BRIDGING_POLICY.minPerCampSamples,
+    mode,
+    minTotalSamples:
+      policy.minTotalSamples ??
+      (isNewsCluster ? NEWS_CLUSTER_BRIDGING_DEFAULTS.minTotalSamples : DEFAULT_BRIDGING_POLICY.minTotalSamples),
+    minPerCampSamples:
+      policy.minPerCampSamples ??
+      (isNewsCluster ? NEWS_CLUSTER_BRIDGING_DEFAULTS.minPerCampSamples : DEFAULT_BRIDGING_POLICY.minPerCampSamples),
     minNetApprovalRatio: policy.minNetApprovalRatio ?? DEFAULT_BRIDGING_POLICY.minNetApprovalRatio,
+    requireDistinctSources:
+      policy.requireDistinctSources ??
+      (isNewsCluster ? NEWS_CLUSTER_BRIDGING_DEFAULTS.requireDistinctSources : DEFAULT_BRIDGING_POLICY.requireDistinctSources),
     echoPenalty: policy.echoPenalty ?? DEFAULT_BRIDGING_POLICY.echoPenalty,
     crossCampBoost: policy.crossCampBoost ?? DEFAULT_BRIDGING_POLICY.crossCampBoost,
     bridgingPairBoost: policy.bridgingPairBoost ?? DEFAULT_BRIDGING_POLICY.bridgingPairBoost,
@@ -262,10 +293,16 @@ export function evaluateBridging(
   }
 
   const declaredSet = new Set(declaredCamps)
-  const buckets = new Map<string, { seenIds: Set<string>; ratios: Array<{ ratio: number; weight: number }>; samples: number }>()
-  for (const camp of declaredCamps) buckets.set(camp, { seenIds: new Set(), ratios: [], samples: 0 })
+  const buckets = new Map<
+    string,
+    { seenIds: Set<string>; sources: Set<string>; ratios: Array<{ ratio: number; weight: number }>; samples: number }
+  >()
+  for (const camp of declaredCamps) {
+    buckets.set(camp, { seenIds: new Set(), sources: new Set(), ratios: [], samples: 0 })
+  }
 
-  for (const signal of list) {
+  for (let i = 0; i < list.length; i += 1) {
+    const signal = list[i]
     if (!signal || typeof signal !== 'object') continue
     const camp = extractSignalCamp(signal)
     if (!camp || !declaredSet.has(camp)) continue
@@ -274,6 +311,13 @@ export function evaluateBridging(
       if (bucket.seenIds.has(signal.signalId)) continue
       bucket.seenIds.add(signal.signalId)
     }
+    const sourceKey =
+      typeof signal.sourceId === 'string' && signal.sourceId.trim()
+        ? signal.sourceId.trim().toLowerCase()
+        : typeof signal.signalId === 'string' && signal.signalId.trim()
+          ? `sig:${signal.signalId.trim()}`
+          : `idx:${i}`
+    bucket.sources.add(sourceKey)
     bucket.samples += 1
     bucket.ratios.push(signalApproval(signal))
   }
@@ -349,7 +393,32 @@ export function evaluateBridging(
     }
   }
 
-  // Guardrail 3c: two or more qualified camps — check high-value bridging pairs first.
+  // Guardrail 3c: two or more qualified camps — verify distinct-source anti-FP gate when enabled,
+  // then check high-value bridging pairs first.
+  if (policy.requireDistinctSources) {
+    const distinctQualifiedSources = new Set<string>()
+    for (const camp of qualifiedCamps) {
+      const bucket = buckets.get(camp)
+      if (!bucket) continue
+      for (const src of bucket.sources) distinctQualifiedSources.add(src)
+    }
+    if (distinctQualifiedSources.size < 2) {
+      return {
+        multiplier: 1.0,
+        status: 'insufficient_samples',
+        isEchoChamber: false,
+        reason: 'insufficient_distinct_sources',
+        totalSamples,
+        totalSignals: list.length,
+        declaredCamps,
+        qualifiedCamps,
+        camps,
+        bridgingPair: null,
+        policy,
+      }
+    }
+  }
+
   const qualifyingSet = new Set(qualifiedCamps)
   const qualifyingBridgingPair =
     policy.bridgingPairs.find(([a, b]) => qualifyingSet.has(a) && qualifyingSet.has(b)) ?? null

@@ -429,4 +429,45 @@ describe('L4 blindspot radar', () => {
     expect(alert).toHaveLength(1)
     expect(alert[0].leadingCount).toBe(1)
   })
+
+  it('news_cluster mode boosts >=2 distinct sources across >=2 declared camps while blocking same-source spoofing', () => {
+    const policy: BridgingPolicy = {
+      mode: 'news_cluster',
+      declaredCamps: ['ai_lab', 'wall_street_media', 'skeptical_critic'],
+      bridgingPairs: [['ai_lab', 'skeptical_critic']],
+    }
+
+    // 2 distinct sources across 2 declared camps -> cross_camp_consensus (1.15x)
+    const bridged = evaluateBridging(
+      [
+        { signalId: 's1', sourceId: 'lab-blog', campTag: 'ai_lab' },
+        { signalId: 's2', sourceId: 'market-wire', campTag: 'wall_street_media' },
+      ],
+      policy,
+    )
+    expect(bridged.status).toBe('cross_camp_consensus')
+    expect(bridged.multiplier).toBe(1.15)
+
+    // 2 distinct sources across configured bridging pair -> bridging_pair_consensus (1.35x)
+    const pairBridged = evaluateBridging(
+      [
+        { signalId: 's1', sourceId: 'lab-blog', campTag: 'ai_lab' },
+        { signalId: 's2', sourceId: 'critic-substack', campTag: 'skeptical_critic' },
+      ],
+      policy,
+    )
+    expect(pairBridged.status).toBe('bridging_pair_consensus')
+    expect(pairBridged.multiplier).toBe(1.35)
+
+    // Anti-FP: single sourceId claiming 2 camps must NOT bridge
+    const spoofed = evaluateBridging(
+      [
+        { signalId: 's1', sourceId: 'same-outlet', campTag: 'ai_lab' },
+        { signalId: 's2', sourceId: 'same-outlet', campTag: 'wall_street_media' },
+      ],
+      policy,
+    )
+    expect(spoofed.status).toBe('insufficient_samples')
+    expect(spoofed.multiplier).toBe(1.0)
+  })
 })

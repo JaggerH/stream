@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { safeFetchResponse } from '../../src/adapters/safe-fetch.ts'
 import type { Adapter, AdapterFetchResult, SourceExecutionContext } from '../../src/adapters/types.ts'
 import type { SourceManifest } from '../../src/manifest/types.ts'
@@ -29,6 +29,39 @@ export const DEFAULT_CATALOG_INITIAL_LIMIT = 10
 export const MAX_CATALOG_INITIAL_LIMIT = 200
 export const CATALOG_ACCEPT_HEADER = 'application/json, */*;q=0.8'
 export const CATALOG_HTML_ACCEPT_HEADER = 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8'
+
+/**
+ * Common volatile engagement/timestamp fields stripped by default when diffing
+ * `html-next-data` records (e.g. podcast/post lists embedded in `__NEXT_DATA__`),
+ * preventing hourly counter ticks from triggering spurious modified-record floods.
+ */
+export const DEFAULT_NEXT_DATA_VOLATILE_FIELDS = [
+  'playCount',
+  'clapCount',
+  'commentCount',
+  'favoriteCount',
+  'play_count',
+  'like_count',
+  'view_count',
+  'comment_count',
+  'favorite_count',
+  'views',
+  'likes',
+  'shares',
+  'shareCount',
+  'share_count',
+  'modified',
+  'modified_gmt',
+  '_links',
+  'updatedAt',
+  'updated_at',
+  'lastUpdated',
+  'readCount',
+  'read_count',
+  'isCollected',
+  'isLiked',
+  'isPlayed',
+] as const
 
 export interface CatalogDiffAdapterOptions {
   timeoutMs?: number
@@ -60,9 +93,22 @@ const TITLE_FIELDS = ['title', 'name', 'companyName', 'label', 'slug', 'id'] as 
 const TIMESTAMP_FIELDS = [
   'publishedAt',
   'published_at',
+  'pubDate',
   'announcedAt',
   'updatedAt',
   'updated_at',
+  'createdAt',
+  'created_at',
+  'date',
+  'timestamp',
+  'time',
+] as const
+
+const IMMUTABLE_TIMESTAMP_FIELDS = [
+  'publishedAt',
+  'published_at',
+  'pubDate',
+  'announcedAt',
   'createdAt',
   'created_at',
   'date',
@@ -74,6 +120,10 @@ const EXPLICIT_IDENTITY_FIELDS = [
   'recordKey',
   'id',
   'guid',
+  'eid',
+  'episodeId',
+  'postId',
+  'slug',
   'canonicalUrl',
   'url',
   'websiteUrl',
@@ -242,7 +292,16 @@ function formatRecordBody(
   return lines.join('\n')
 }
 
-function defaultRecordKey(record: unknown): string {
+function extractImmutableTimestampMs(record: unknown): number | undefined {
+  if (!isPlainObject(record)) return undefined
+  for (const field of IMMUTABLE_TIMESTAMP_FIELDS) {
+    const ms = parseTimestampMs(record[field])
+    if (ms !== undefined) return ms
+  }
+  return undefined
+}
+
+function defaultRecordKey(record: unknown, ignoreFields?: string[]): string {
   if (isPlainObject(record)) {
     for (const field of EXPLICIT_IDENTITY_FIELDS) {
       const value = record[field]
@@ -252,10 +311,13 @@ function defaultRecordKey(record: unknown): string {
     }
     const label = nonEmptyString(record.name) ?? nonEmptyString(record.title) ?? nonEmptyString(record.companyName)
     if (label) {
-      const ts = extractRecordTimestampMs(record)
+      const ts = extractImmutableTimestampMs(record)
       if (ts !== undefined) return `${label}@${Math.floor(ts / 1000)}`
       return label
     }
+  }
+  if (ignoreFields && ignoreFields.length > 0) {
+    return createHash('sha256').update(canonicalCatalogJson(record, ignoreFields)).digest('hex')
   }
   return catalogRecordKey(record)
 }
@@ -263,6 +325,7 @@ function defaultRecordKey(record: unknown): string {
 function makeKeyFn(
   idField: string | undefined,
   normalizeKey: CatalogNormalizeKeyMode = 'exact',
+  ignoreFields?: string[],
 ): (record: unknown) => string {
   const field = nonEmptyString(idField)
   return (record: unknown): string => {
@@ -272,8 +335,24 @@ function makeKeyFn(
       if (typeof val === 'string' && val.trim()) raw = val.trim()
       else if (typeof val === 'number' && Number.isFinite(val)) raw = String(val)
     }
-    return normalizeCatalogKey(raw ?? defaultRecordKey(record), normalizeKey)
+    return normalizeCatalogKey(raw ?? defaultRecordKey(record, ignoreFields), normalizeKey)
   }
+}
+
+function parseOptionalBoolean(raw: unknown): boolean | undefined {
+  if (raw === undefined || raw === null || raw === '') return undefined
+  if (typeof raw === 'boolean') return raw
+  if (typeof raw === 'number') {
+    if (raw === 1) return true
+    if (raw === 0) return false
+    return undefined
+  }
+  if (typeof raw === 'string') {
+    const lower = raw.trim().toLowerCase()
+    if (lower === 'true' || lower === '1' || lower === 'yes') return true
+    if (lower === 'false' || lower === '0' || lower === 'no') return false
+  }
+  return undefined
 }
 
 function parseExtractMode(raw: unknown): CatalogExtractMode {
@@ -417,6 +496,7 @@ function toCatalogItem(
       : explicitSummary
     : formatRecordBody(record, baseTitle, action, opts.changedFields)
   return {
+    id: identity,
     guid: identity,
     external_id: identity,
     title,
@@ -525,7 +605,16 @@ export class CatalogDiffAdapter implements Adapter {
     const urlTemplate = nonEmptyString(params.url_template ?? params.urlTemplate)
     const publishedField = nonEmptyString(params.published_field ?? params.publishedField)
     const summaryField = nonEmptyString(params.summary_field ?? params.summaryField)
-    const ignoreFields = parseIgnoreFields(params.ignore_fields ?? params.ignoreFields)
+    const userIgnoreFields = parseIgnoreFields(params.ignore_fields ?? params.ignoreFields)
+    const disableDefaultIgnore =
+      parseOptionalBoolean(params.disable_default_ignore_fields ?? params.disableDefaultIgnoreFields) === true
+    const ignoreFields =
+      extractMode === 'html-next-data' && !disableDefaultIgnore
+        ? [...new Set([...DEFAULT_NEXT_DATA_VOLATILE_FIELDS, ...(userIgnoreFields ?? [])])]
+        : userIgnoreFields
+    const emitOnModify =
+      parseOptionalBoolean(params.emit_on_modify ?? params.emitOnModify) ??
+      (extractMode !== 'html-next-data')
     const userAgent = nonEmptyString(params.user_agent ?? params.userAgent)
     const initialLimit = parseInitialLimit(params.initial_limit ?? params.initialLimit)
 
@@ -579,7 +668,7 @@ export class CatalogDiffAdapter implements Adapter {
       )
     }
 
-    const keyFn = makeKeyFn(idField, normalizeKey)
+    const keyFn = makeKeyFn(idField, normalizeKey, ignoreFields)
     const title = deriveFeedTitle(url)
     const itemMapOpts = {
       ...(ignoreFields ? { ignoreFields } : {}),
@@ -622,14 +711,16 @@ export class CatalogDiffAdapter implements Adapter {
         ts: extractRecordTimestampMs(rec, publishedField) ?? 0,
       })
     }
-    for (const upd of diff.updated as CatalogDiffUpdate[]) {
-      emitted.push({
-        item: toCatalogItem(upd.after, upd.key, 'updated', {
-          ...itemMapOpts,
-          changedFields: upd.changedFields,
-        }),
-        ts: extractRecordTimestampMs(upd.after, publishedField) ?? 0,
-      })
+    if (emitOnModify) {
+      for (const upd of diff.updated as CatalogDiffUpdate[]) {
+        emitted.push({
+          item: toCatalogItem(upd.after, upd.key, 'updated', {
+            ...itemMapOpts,
+            changedFields: upd.changedFields,
+          }),
+          ts: extractRecordTimestampMs(upd.after, publishedField) ?? 0,
+        })
+      }
     }
     emitted.sort((a, b) => b.ts - a.ts)
 
@@ -654,6 +745,10 @@ export class CatalogDiffAdapter implements Adapter {
         this.snapshots.set(key, parsed)
         return parsed
       }
+      if (isPlainObject(parsed) && Array.isArray(parsed.records)) {
+        this.snapshots.set(key, parsed.records)
+        return parsed.records
+      }
     } catch {
       /* corrupted snapshot file → treat as uninitialized baseline */
     }
@@ -664,13 +759,24 @@ export class CatalogDiffAdapter implements Adapter {
     this.snapshots.set(key, records)
     const filePath = this.snapshotPath(key)
     if (!filePath) return
+    const serialized = JSON.stringify(records)
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`
     try {
-      mkdirSync(this.snapshotDir!, { recursive: true })
-      const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`
-      writeFileSync(tmpPath, JSON.stringify(records), 'utf8')
+      mkdirSync(dirname(filePath), { recursive: true })
+      writeFileSync(tmpPath, serialized, 'utf8')
       renameSync(tmpPath, filePath)
     } catch {
-      /* best-effort persistence; in-memory snapshot remains authoritative for this run */
+      try {
+        if (existsSync(tmpPath)) unlinkSync(tmpPath)
+      } catch {
+        /* ignore cleanup error */
+      }
+      try {
+        mkdirSync(dirname(filePath), { recursive: true })
+        writeFileSync(filePath, serialized, 'utf8')
+      } catch {
+        /* best-effort persistence; in-memory snapshot remains authoritative for this run */
+      }
     }
   }
 }

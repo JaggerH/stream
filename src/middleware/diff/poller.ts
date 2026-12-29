@@ -45,6 +45,8 @@ export interface CatalogDiffMonitorConfig {
   publishedField?: string
   summaryField?: string
   ignoreFields?: string[]
+  /** Emit modified existing records on subsequent ticks. Defaults to `false` for `html-next-data`, `true` otherwise. */
+  emitOnModify?: boolean
   userAgent?: string
   headers?: Record<string, string>
   emitWebhook?: boolean
@@ -403,19 +405,56 @@ export async function runCatalogDiffMonitor(
     }
   }
 
+  const DEFAULT_NEXT_DATA_IGNORE = [
+    'playCount',
+    'clapCount',
+    'commentCount',
+    'favoriteCount',
+    'play_count',
+    'like_count',
+    'view_count',
+    'comment_count',
+    'favorite_count',
+    'views',
+    'likes',
+    'shares',
+    'shareCount',
+    'share_count',
+    'modified',
+    'modified_gmt',
+    '_links',
+    'updatedAt',
+    'updated_at',
+    'lastUpdated',
+    'readCount',
+    'read_count',
+    'isCollected',
+    'isLiked',
+    'isPlayed',
+  ]
+  const effectiveIgnoreFields =
+    extractMode === 'html-next-data'
+      ? [...new Set([...DEFAULT_NEXT_DATA_IGNORE, ...(config.ignoreFields ?? [])])]
+      : config.ignoreFields
+  const emitOnModify = config.emitOnModify ?? extractMode !== 'html-next-data'
+
   const keyFn = makeKeyFn(config.idField, config.normalizeKey)
   const diffOpts: CatalogDiffOptions = {
-    ...(config.ignoreFields?.length ? { ignoreFields: config.ignoreFields } : {}),
+    ...(effectiveIgnoreFields?.length ? { ignoreFields: effectiveIgnoreFields } : {}),
     ...(keyFn ? { keyFn } : {}),
     ...(perRecordJsonPath ? { jsonPath: perRecordJsonPath } : {}),
   }
 
-  const diff = diffCatalogRecords(previousRecords, records, diffOpts)
+  const rawDiff = diffCatalogRecords(previousRecords, records, diffOpts)
+  const diff = emitOnModify ? rawDiff : { ...rawDiff, updated: [] }
   const added = diff.added.length
   const removed = diff.removed.length
   const modified = diff.updated.length
 
   if (added === 0 && removed === 0 && modified === 0) {
+    if (!dryRun && rawDiff.updated.length > 0) {
+      writeSnapshotFile(snapshotPath, snapshotBody)
+    }
     return {
       id,
       url,

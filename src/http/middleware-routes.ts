@@ -34,9 +34,11 @@ import {
 import {
   buildDailyDigest,
   buildPinnedExportPack,
+  evaluateAccuracy,
   importSources,
   importedSourceKindSchema,
   parseChangeDetectionWebhook,
+  renderAccuracyEvalMarkdown,
   renderDailyDigestMarkdown,
   type CredibilityTier,
   type ImportFormat,
@@ -1513,6 +1515,40 @@ export function mountMiddlewareRoutes(app: Hono, deps: MiddlewareRoutesDeps): vo
       })
     }
     return c.json({ ok: true, data: pack })
+  }))
+
+  // ── M5.1 Open-source 100-point Accuracy Rubric v1.0 Evaluator ────────────────────
+  app.get('/api/v1/eval/accuracy', handle((c) => {
+    const query = c.req.query()
+    const hours = parseNumberParam(query.hours, 'hours')
+    if (hours !== undefined && hours <= 0) {
+      return fail(c, 400, 'hours must be > 0')
+    }
+    const days = parseIntegerParam(query.days, 'days', 1)
+    const channel = query.channel?.trim() || undefined
+    const namespace = query.namespace?.trim() || undefined
+    const nowIso = query.nowIso?.trim() ? parseTimestamp(query.nowIso.trim(), 'nowIso') : undefined
+    const formatRaw = query.format?.trim().toLowerCase() || 'json'
+    if (formatRaw !== 'json' && formatRaw !== 'markdown') {
+      return fail(c, 400, 'format must be "json" or "markdown"')
+    }
+
+    const report = evaluateAccuracy({
+      knowledge,
+      ...(deps.dataDir ? { dataDir: deps.dataDir } : {}),
+      ...(hours !== undefined ? { hours } : {}),
+      ...(days !== undefined ? { days } : {}),
+      ...(channel ? { channel } : {}),
+      ...(namespace ? { namespace } : {}),
+      ...(nowIso ? { nowIso } : {}),
+    })
+
+    if (formatRaw === 'markdown') {
+      return c.text(renderAccuracyEvalMarkdown(report), 200, {
+        'content-type': 'text/markdown; charset=utf-8',
+      })
+    }
+    return c.json({ ok: true, data: report })
   }))
 
   // ── M4-B read-only RSS 2.0 & JSON Feed 1.1 outbound feeds ────────────────────────
