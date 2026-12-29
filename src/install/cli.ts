@@ -1038,7 +1038,7 @@ Usage:
                                             Export sanitized pinned-post pack (30-day table, 24h digest, OPML 2.0)
   stream eval-accuracy [--data-dir <dir>] [--hours <n>] [--days <n>] [--channel <id-or-label>]
                        [--namespace <ns>] [--format json|markdown] [--json]
-                                            Run reproducible 100-point Accuracy Rubric v1.0 evaluation (target >= 85)
+                                            Run reproducible 100-point Accuracy Rubric v1.1 evaluation (target >= 85)
   stream skills install [--url <baseUrl>] [--token <tok>] [--hosts claude-code,codex] [--json]
                                             Install Stream agent skills (POST /api/skills/install or local fallback)
   stream add <pkg>[@<ver>] [--restart|--no-restart]

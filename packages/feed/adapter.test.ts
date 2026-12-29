@@ -430,4 +430,53 @@ describe('FeedAdapter — 20MB default / max_bytes, timeout_ms & transient singl
     }
     expect(res.items[0]?.comments).toBe('https://discussion.example/item?id=42')
   })
+
+  it('enriches bare SEC EDGAR Atom form titles with [FilerName] and replaces raw accession/URL summaries with clean prose', async () => {
+    const secAtom = `<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>ACME SEMICONDUCTOR CORP (0001046179) (Filer)</title>
+  <entry>
+    <id>urn:tag:sec.gov,2008:accession-number=0001046179-26-000886</id>
+    <title>4 - Statement of changes in beneficial ownership of securities</title>
+    <link rel="alternate" href="https://www.sec.gov/Archives/edgar/data/1046179/000104617926000886/0001046179-26-000886-index.htm"/>
+    <summary type="html">&lt;b&gt;Filed:&lt;/b&gt; 2026-12-28 &lt;b&gt;AccNo:&lt;/b&gt; 0001046179-26-000886 https://www.sec.gov/Archives/edgar/data/1046179/000104617926000886/0001046179-26-000886-index.htm</summary>
+    <updated>2026-12-28T21:10:00-05:00</updated>
+  </entry>
+  <entry>
+    <id>urn:tag:sec.gov,2008:accession-number=0001046179-26-000887</id>
+    <title>6-K - Report of foreign issuer</title>
+    <link rel="alternate" href="https://www.sec.gov/Archives/edgar/data/1046179/000104617926000887/index.htm"/>
+    <summary type="text">0001046179-26-000887 2026-12-28 https://www.sec.gov/Archives/edgar/data/1046179/000104617926000887/index.htm</summary>
+    <updated>2026-12-28T22:00:00-05:00</updated>
+  </entry>
+  <entry>
+    <id>urn:tag:sec.gov,2008:accession-number=0001046179-26-000888</id>
+    <title>10-Q - Quarterly report</title>
+    <link rel="alternate" href="https://www.sec.gov/Archives/edgar/data/1046179/000104617926000888/index.htm"/>
+    <summary type="text">ACME Semiconductor Corp reported quarterly wafer foundry revenue growth of 24 percent year over year.</summary>
+    <updated>2026-12-28T23:00:00-05:00</updated>
+  </entry>
+</feed>`
+
+    const adapter = new FeedAdapter(async () => secAtom)
+    const res = (await adapter.fetch({ url: 'https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0001046179&output=atom' }, manifest)) as {
+      title?: string
+      items: Array<{ title?: string; description?: string }>
+    }
+
+    expect(res.items).toHaveLength(3)
+    expect(res.items[0]!.title).toBe('[ACME SEMICONDUCTOR CORP] 4 - Statement of changes in beneficial ownership of securities')
+    expect(res.items[0]!.description).toContain('ACME SEMICONDUCTOR CORP submitted SEC Form 4')
+    expect(res.items[0]!.description).toContain('2026-12-28')
+    expect(res.items[0]!.description).not.toContain('https://www.sec.gov/Archives/')
+    expect(res.items[0]!.description).not.toContain('<b>')
+
+    expect(res.items[1]!.title).toBe('[ACME SEMICONDUCTOR CORP] 6-K - Report of foreign issuer')
+    expect(res.items[1]!.description).toContain('ACME SEMICONDUCTOR CORP submitted SEC Form 6-K')
+    expect(res.items[1]!.description).not.toContain('https://www.sec.gov/Archives/')
+
+    // Substantive non-boilerplate summary is preserved intact while title still gets [FilerName]
+    expect(res.items[2]!.title).toBe('[ACME SEMICONDUCTOR CORP] 10-Q - Quarterly report')
+    expect(res.items[2]!.description).toContain('quarterly wafer foundry revenue growth')
+  })
 })

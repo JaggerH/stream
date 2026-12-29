@@ -469,5 +469,29 @@ describe('L4 blindspot radar', () => {
     )
     expect(spoofed.status).toBe('insufficient_samples')
     expect(spoofed.multiplier).toBe(1.0)
+
+    // Generic plugin sourceId (`feed:feed-url`) resolves distinct publishers via primaryDomain/streamId
+    const genericPluginDistinctPublishers = evaluateBridging(
+      [
+        {
+          signalId: 'g1',
+          sourceId: 'feed:feed-url',
+          campTag: 'supply_chain',
+          primaryDomain: 'supply.example.com',
+        },
+        {
+          signalId: 'g2',
+          sourceId: 'feed:feed-url',
+          campTag: 'wall_street_media',
+          primaryDomain: 'markets.example.com',
+        },
+      ],
+      {
+        mode: 'news_cluster',
+        declaredCamps: ['supply_chain', 'wall_street_media'],
+      },
+    )
+    expect(genericPluginDistinctPublishers.status).toBe('cross_camp_consensus')
+    expect(genericPluginDistinctPublishers.multiplier).toBe(1.15)
   })
 })

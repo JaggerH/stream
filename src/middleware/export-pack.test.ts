@@ -396,4 +396,108 @@ describe('sanitized pinned-post export pack (30d table, 24h digest, OPML 2.0)', 
     expect(nportRow.plainSummaryZh).toContain('6 只基金持有')
     expect(nportRow.plainSummaryZh).toContain('+6.4% QoQ')
   })
+
+  it('M5.2 Fix 4: includes primary_event_cards, snake_case/numeric Form D filings, and ONLY new primary_portfolios additions (excluding baseline dumps and duplicate raw rows)', () => {
+    const nowIso = '2026-12-29T12:00:00.000Z'
+    store.schemas.registerSchema({
+      schemaId: 'primary_portfolios',
+      name: 'Primary Portfolios',
+      primaryKey: 'recordKey',
+      updatePolicy: 'upsert',
+      jsonSchema: { type: 'object', additionalProperties: true },
+    })
+
+    // Enriched primary_event_card for CryoCool (should supersede raw primary_portfolios row for CryoCool)
+    store.schemas.writeRecords(
+      PRIMARY_EVENT_CARDS_SCHEMA_ID,
+      [
+        {
+          cardId: 'pec:cryo',
+          investor: 'Apex Ventures',
+          company: 'CryoCool Photonics',
+          roundAndAmount: 'Series B $150M',
+          instrumentType: 'equity',
+          plainSummaryZh: '研发高密度算力液冷与硅光互连方案。',
+          supplyChainLayer: 'power_cooling',
+          firstSeenAt: '2026-12-20T10:00:00.000Z',
+          sourceMonitorId: 'mon-apex',
+          companyUrl: 'https://cryocool.example.com',
+          evidence: 'Series B $150M led by Apex Ventures',
+        },
+      ],
+      { observedAt: '2026-12-20T10:00:00.000Z' },
+    )
+
+    // Snake_case Form D with numeric offeringAmountUsd
+    store.schemas.writeRecords(
+      'primary_sec_filings',
+      [
+        {
+          filingId: 'formd-snake-1',
+          filing_type: 'Form D',
+          issuer_name: 'TensorFab Silicon Inc.',
+          offeringAmountUsd: 62_500_000,
+          filing_date: '2026-12-26',
+          summary: 'SEC Form D equity financing for optical interconnect silicon.',
+          url: 'https://www.sec.gov/Archives/edgar/data/888/formd.xml',
+        },
+      ],
+      { observedAt: '2026-12-27T08:00:00.000Z' },
+    )
+
+    // primary_portfolios: 1 genuine new addition (kept), 1 already-enriched duplicate (superseded), 2 baseline dumps (excluded)
+    store.schemas.writeRecords(
+      'primary_portfolios',
+      [
+        {
+          recordKey: 'port-new-1',
+          monitorId: 'mon-apex',
+          investor: 'Apex Ventures',
+          company: 'Helios Robotics',
+          action: 'added',
+          publishedAt: '2026-12-25T10:00:00.000Z',
+          bodyText: 'New portfolio addition for humanoid robotics actuators.',
+          url: 'https://helios-robotics.example.com',
+        },
+        {
+          recordKey: 'port-dup-cryo',
+          monitorId: 'mon-apex',
+          company: 'CryoCool Photonics',
+          action: 'added',
+          publishedAt: '2026-12-20T10:00:00.000Z',
+          bodyText: 'Raw duplicate before enrichment.',
+        },
+        {
+          recordKey: 'port-baseline-1',
+          monitorId: 'mon-apex',
+          company: 'Old Baseline Dump Co',
+          isBaseline: true,
+          action: 'added',
+          publishedAt: '2026-12-28T10:00:00.000Z',
+        },
+        {
+          recordKey: 'port-baseline-2',
+          monitorId: 'mon-apex',
+          company: 'Unmarked Snapshot Co',
+          publishedAt: '2026-12-28T10:00:00.000Z',
+        },
+      ],
+      { observedAt: '2026-12-28T10:00:00.000Z' },
+    )
+
+    const pack = buildPinnedExportPack({
+      knowledge: store,
+      dataDir: dir,
+      days: 30,
+      hours: 24,
+      nowIso,
+    })
+
+    const companies = pack.primaryCapitalTable.map((r) => r.company)
+    expect(companies).toEqual(['TensorFab Silicon Inc.', 'Helios Robotics', 'CryoCool Photonics'])
+    expect(pack.primaryCapitalTable[0]!.roundAndAmount).toBe('$62.5M')
+    expect(pack.primaryCapitalTable[0]!.date).toBe('2026-12-26')
+    expect(pack.primaryCapitalTable[1]!.sourceSchema).toBe('primary_portfolios')
+    expect(pack.primaryCapitalTable[2]!.sourceSchema).toBe('primary_event_cards')
+  })
 })

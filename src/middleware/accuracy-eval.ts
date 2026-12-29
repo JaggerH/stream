@@ -2,25 +2,31 @@ import Database from 'better-sqlite3'
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { KnowledgeMiddlewareStore, type StoredRecord } from '../knowledge/index.ts'
-import { buildDailyDigest, type DailyDigest } from './digest.ts'
+import {
+  buildDailyDigest,
+  isOnTrackCard,
+  isRoutineSecFiling,
+  isSubstantiveSummary,
+  type DailyDigest,
+} from './digest.ts'
 import { buildPinnedExportPack, type PinnedExportPack } from './export-pack.ts'
 import { isPlainObject, nonEmptyString, normalizeUrlForIdentity } from './internal.ts'
 
 /**
- * Built-in reproducible 100-point Accuracy Evaluator (`Accuracy Rubric v1.0`).
+ * Built-in reproducible 100-point Accuracy Evaluator (`Accuracy Rubric v1.1`).
  *
  * Evaluates a live or fixture Stream `dataDir` / `KnowledgeMiddlewareStore` across
  * 5 transparent dimensions (target >= 85/100):
  *   1. zeroDuplicates (20 pts)          — 24h dedup ratio in cache.db & intel_events + firstSeenAt immutability
- *   2. freshnessAndIncrement (20 pts)   — digest Top 8 + blindspot freshness & non-empty incremental summaries
- *   3. trackPrecision (20 pts)          — clean & consolidated Top 8 + primaryCapitalTable (no N-PORT bloat/dupes)
+ *   2. freshnessAndIncrement (20 pts)   — digest Top 8 + blindspot freshness, substantive (>=30 char) summaries, valid blindspot
+ *   3. trackPrecision (20 pts)          — Top 8 on-track relevance (12 pts) + primaryCapitalTable coverage & consolidation (8 pts, capped when empty)
  *   4. intelligenceDistillation (25 pts)— L2 cross-source folding (7d), L4 bridged+blindspots (7d), L3 contradictions (14d)
  *   5. engineeringHygiene (15 pts)      — source health ratio, webhook delivery success rate, zero export leaks
  *
  * Embeddable-engine D1 compliant: zero `process.env` reads.
  */
 
-export const ACCURACY_RUBRIC_VERSION = '1.0'
+export const ACCURACY_RUBRIC_VERSION = '1.1'
 export const ACCURACY_TARGET_SCORE = 85
 
 export interface AccuracyEvalOptions {
@@ -44,6 +50,10 @@ export interface AccuracyEvalOptions {
   channel?: string
   /** Optional namespace filter. */
   namespace?: string
+  /** Optional custom domain/track keywords for generalist media relevance gating. */
+  trackKeywords?: readonly string[]
+  /** Optional pre-built digest snapshot to audit directly (defaults to building live from `knowledge`). */
+  digestOverride?: DailyDigest
   /** Pass/fail threshold score out of 100. Default `85`. */
   targetScore?: number
   /** Optional reference ISO timestamp for deterministic runs/tests. */
@@ -90,6 +100,10 @@ export interface AccuracyEvalMetrics {
   digestStaleCards: number
   digestNportCards: number
   digestEmptySummaryCards: number
+  digestStubSummaryCards: number
+  digestOnTrackCards: number
+  digestOffTrackCards: number
+  blindspotInvalid: boolean
   capitalTableRows: number
   capitalTableDuplicateCompanies: number
   capitalTableEmptySummaryRows: number
@@ -598,7 +612,7 @@ function scanExportPackLeaks(pack: PinnedExportPack): string[] {
 }
 
 /**
- * Run the built-in reproducible 100-point `Accuracy Rubric v1.0` evaluation over a
+ * Run the built-in reproducible 100-point `Accuracy Rubric v1.1` evaluation over a
  * Stream `dataDir` and/or `KnowledgeMiddlewareStore`.
  */
 export function evaluateAccuracy(opts: AccuracyEvalOptions): AccuracyEvalReport {
@@ -673,28 +687,31 @@ export function evaluateAccuracy(opts: AccuracyEvalOptions): AccuracyEvalReport 
     }
 
     // ── Build digest & export pack for Dimensions 2, 3, and 5 ───────────────────────
-    const digest: DailyDigest = knowledge
-      ? buildDailyDigest(knowledge, {
-          hours: windowHours,
-          limit: 8,
-          maxEventAgeDays,
-          ...(namespace ? { namespace } : {}),
-          nowIso: generatedAt,
-        })
-      : {
-          stats: {
-            rawEventCount: 0,
-            consolidatedEventCount: 0,
-            selectedCount: 0,
-            compressionRatio: 0,
-            windowHours,
-            generatedAt,
-            earliestFirstSeenAt: null,
-          },
-          cards: [],
-          blindspotCard: null,
-          contradictions: [],
-        }
+    const digest: DailyDigest = opts.digestOverride
+      ? opts.digestOverride
+      : knowledge
+        ? buildDailyDigest(knowledge, {
+            hours: windowHours,
+            limit: 8,
+            maxEventAgeDays,
+            ...(namespace ? { namespace } : {}),
+            ...(opts.trackKeywords ? { trackKeywords: opts.trackKeywords } : {}),
+            nowIso: generatedAt,
+          })
+        : {
+            stats: {
+              rawEventCount: 0,
+              consolidatedEventCount: 0,
+              selectedCount: 0,
+              compressionRatio: 0,
+              windowHours,
+              generatedAt,
+              earliestFirstSeenAt: null,
+            },
+            cards: [],
+            blindspotCard: null,
+            contradictions: [],
+          }
 
     const pack: PinnedExportPack = buildPinnedExportPack({
       ...(knowledge ? { knowledge } : {}),
@@ -719,6 +736,8 @@ export function evaluateAccuracy(opts: AccuracyEvalOptions): AccuracyEvalReport 
     let digestStaleCards = 0
     let digestNportCards = 0
     let digestEmptySummaryCards = 0
+    let digestStubSummaryCards = 0
+    let blindspotInvalid = false
 
     const maxAgeMs = maxEventAgeDays * 86_400_000
     for (const card of evaluatedDigestCards) {
@@ -733,6 +752,7 @@ export function evaluateAccuracy(opts: AccuracyEvalOptions): AccuracyEvalReport 
       else digestStaleCards += 1
 
       if (!nonEmptyString(card.summary)) digestEmptySummaryCards += 1
+      if (!isSubstantiveSummary(card.summary)) digestStubSummaryCards += 1
     }
 
     let freshnessSubScore = 12
@@ -751,10 +771,25 @@ export function evaluateAccuracy(opts: AccuracyEvalOptions): AccuracyEvalReport 
       if (digestStaleCards > 0) {
         freshIssues.push(`${digestStaleCards}/${digestTotalCards} digest card(s) exceeded ${maxEventAgeDays}d freshness window`)
       }
-      const nonEmptyCount = digestTotalCards - digestEmptySummaryCards
-      summarySubScore = round2(8 * (nonEmptyCount / digestTotalCards))
-      if (digestEmptySummaryCards > 0) {
-        freshIssues.push(`${digestEmptySummaryCards}/${digestTotalCards} digest card(s) had empty summary`)
+      const substantiveCount = digestTotalCards - digestStubSummaryCards
+      summarySubScore = round2(8 * (substantiveCount / digestTotalCards))
+      if (digestStubSummaryCards > 0) {
+        freshIssues.push(
+          `${digestStubSummaryCards}/${digestTotalCards} digest card(s) failed substantive summary check (<30 chars, photo/credit stub, or raw URL/EDGAR dump)`,
+        )
+      }
+      if (digest.blindspotCard) {
+        const bsRoutine = isRoutineSecFiling(digest.blindspotCard)
+        const bsBadSummary = !isSubstantiveSummary(digest.blindspotCard.summary)
+        if (bsRoutine || bsBadSummary) {
+          blindspotInvalid = true
+          freshnessSubScore = Math.max(0, round2(freshnessSubScore - 3))
+          freshIssues.push(
+            bsRoutine
+              ? `blindspotCard "${digest.blindspotCard.title}" is a routine SEC Form 3/4/5/6-K filing`
+              : `blindspotCard "${digest.blindspotCard.title}" has a stub or raw URL summary`,
+          )
+        }
       }
     }
     const freshnessScore = round2(freshnessSubScore + summarySubScore)
@@ -762,11 +797,30 @@ export function evaluateAccuracy(opts: AccuracyEvalOptions): AccuracyEvalReport 
       score: freshnessScore,
       maxScore: 20,
       status: dimensionStatus(freshnessScore, 20),
-      summary: `${digestFreshCards}/${digestTotalCards} fresh cards, ${digestEmptySummaryCards} empty summaries, ${digestNportCards} N-PORT leaks`,
+      summary: `${digestFreshCards}/${digestTotalCards} fresh cards, ${digestStubSummaryCards} stub/empty summaries, ${digestNportCards} N-PORT leaks${blindspotInvalid ? ', invalid blindspot' : ''}`,
       issues: freshIssues,
     }
 
-    // ── Dimension 3: trackPrecision (max 20) ────────────────────────────────────────
+    // ── Dimension 3: trackPrecision (max 20, Rubric v1.1 anti-inflation) ────────────
+    // Split into:
+    //   - Top 8 Digest Card Track Relevance (max 12 pts)
+    //   - primaryCapitalTable Cleanliness & Coverage (max 8 pts; capped at 4/8 when empty in 30d window)
+    let digestOnTrackCards = 0
+    let digestOffTrackCards = 0
+    let topDigestNportCards = 0
+    for (const card of digest.cards) {
+      const isNport =
+        card.sourceSchema === 'primary_sec_filings' &&
+        (NPORT_RE.test(card.title) || /\bn[-_]?port\b/i.test(card.title))
+      if (isNport) topDigestNportCards += 1
+      const onTrack =
+        typeof card.onTrack === 'boolean' && !opts.trackKeywords
+          ? card.onTrack
+          : isOnTrackCard(card, opts.trackKeywords)
+      if (onTrack && !isNport) digestOnTrackCards += 1
+      else digestOffTrackCards += 1
+    }
+
     const capitalRows = pack.primaryCapitalTable
     const companyCounts = new Map<string, number>()
     let capitalTableEmptySummaryRows = 0
@@ -782,14 +836,33 @@ export function evaluateAccuracy(opts: AccuracyEvalOptions): AccuracyEvalReport 
       if (cnt > 1) capitalTableDuplicateCompanies += cnt - 1
     }
 
-    const totalTrackItems = digest.cards.length + capitalRows.length
-    const totalTrackDefects =
-      capitalTableDuplicateCompanies +
-      capitalTableEmptySummaryRows +
-      capitalTableOffTrackRows +
-      digestEmptySummaryCards +
-      digestNportCards
     const trackIssues: string[] = []
+    let digestTrackSubScore = 4
+    if (digest.cards.length === 0) {
+      trackIssues.push('No daily digest cards available to evaluate Top-K track relevance')
+    } else {
+      const onTrackRatio = Math.max(0, (digestOnTrackCards - topDigestNportCards) / digest.cards.length)
+      digestTrackSubScore = round2(12 * onTrackRatio)
+      if (digestOffTrackCards > 0) {
+        trackIssues.push(
+          `${digestOffTrackCards}/${digest.cards.length} Top-${digest.cards.length} digest card(s) are off-topic generalist articles`,
+        )
+      }
+    }
+
+    let capitalTableSubScore = 4
+    if (capitalRows.length === 0) {
+      capitalTableSubScore = 4
+      trackIssues.push(
+        `primaryCapitalTable has 0 rows in trailing ${days}d window (capital-table subscore capped at 4/8)`,
+      )
+    } else {
+      const capitalDefects =
+        capitalTableDuplicateCompanies + capitalTableEmptySummaryRows + capitalTableOffTrackRows
+      const capitalCleanRatio = Math.max(0, (capitalRows.length - capitalDefects) / capitalRows.length)
+      capitalTableSubScore = round2(8 * capitalCleanRatio)
+    }
+
     if (capitalTableDuplicateCompanies > 0) {
       trackIssues.push(`${capitalTableDuplicateCompanies} unconsolidated duplicate company row(s) in primaryCapitalTable`)
     }
@@ -799,19 +872,18 @@ export function evaluateAccuracy(opts: AccuracyEvalOptions): AccuracyEvalReport 
     if (capitalTableOffTrackRows > 0) {
       trackIssues.push(`${capitalTableOffTrackRows} malformed or off-track row(s) in primaryCapitalTable`)
     }
-    let trackPrecisionScore = 20
-    if (totalTrackItems === 0) {
-      trackPrecisionScore = 10
-      trackIssues.push('No digest cards or primary capital rows available to evaluate track precision')
-    } else {
-      const cleanRatio = Math.max(0, (totalTrackItems - totalTrackDefects) / totalTrackItems)
-      trackPrecisionScore = round2(20 * cleanRatio)
+
+    let trackPrecisionScore = round2(digestTrackSubScore + capitalTableSubScore)
+    // Severe off-topic dilution (>= 50% off-topic in Top K) caps trackPrecision at 10/20
+    if (digest.cards.length > 0 && digestOffTrackCards / digest.cards.length >= 0.5) {
+      trackPrecisionScore = Math.min(10, trackPrecisionScore)
     }
+
     const trackPrecision: AccuracyDimensionScore = {
       score: trackPrecisionScore,
       maxScore: 20,
       status: dimensionStatus(trackPrecisionScore, 20),
-      summary: `${capitalRows.length} capital rows (${capitalTableDuplicateCompanies} duplicate companies), ${digest.cards.length} digest cards`,
+      summary: `${digestOnTrackCards}/${digest.cards.length} Top-K on-track cards, ${capitalRows.length} capital rows (${capitalTableDuplicateCompanies} duplicate companies)`,
       issues: trackIssues,
     }
 
@@ -969,6 +1041,10 @@ export function evaluateAccuracy(opts: AccuracyEvalOptions): AccuracyEvalReport 
         digestStaleCards,
         digestNportCards,
         digestEmptySummaryCards,
+        digestStubSummaryCards,
+        digestOnTrackCards,
+        digestOffTrackCards,
+        blindspotInvalid,
         capitalTableRows: capitalRows.length,
         capitalTableDuplicateCompanies,
         capitalTableEmptySummaryRows,
@@ -1043,7 +1119,7 @@ export function renderAccuracyEvalMarkdown(report: AccuracyEvalReport): string {
     '',
     `- **Cache Duplicates (${m.windowHours}h)**: ${m.cacheDuplicateItems}/${m.cacheTotalItems} (${(m.cacheDuplicateRatio * 100).toFixed(1)}%)`,
     `- **Intel Event Duplicates (${m.windowHours}h)**: ${m.intelDuplicateEvents}/${m.intelWindowEvents} (${(m.intelDuplicateRatio * 100).toFixed(1)}%) | firstSeenAt violations: ${m.firstSeenViolations}`,
-    `- **Daily Digest**: ${m.digestFreshCards}/${m.digestTotalCards} fresh | stale=${m.digestStaleCards} | n_port_leaks=${m.digestNportCards} | empty_summaries=${m.digestEmptySummaryCards}`,
+    `- **Daily Digest**: ${m.digestFreshCards}/${m.digestTotalCards} fresh | on_track=${m.digestOnTrackCards} off_track=${m.digestOffTrackCards} | stale=${m.digestStaleCards} | n_port_leaks=${m.digestNportCards} | stub_summaries=${m.digestStubSummaryCards} | invalid_blindspot=${m.blindspotInvalid}`,
     `- **Primary Capital Table**: ${m.capitalTableRows} rows | duplicate_companies=${m.capitalTableDuplicateCompanies} | empty_summaries=${m.capitalTableEmptySummaryRows}`,
     `- **Intelligence Distillation**: L2 folded(7d)=${m.l2FoldedEvents7d}/${m.l2Events7d} (${(m.l2FoldRate7d * 100).toFixed(1)}%) | L4 bridged(7d)=${m.l4BridgedEvents7d} | L4 fresh_blindspots(7d)=${m.l4FreshBlindspots7d} | L3 contradictions(14d)=${m.l3Contradictions14d}`,
     `- **Engineering Hygiene**: sources=${m.sourcesTotal - m.sourcesUnhealthy}/${m.sourcesTotal} healthy | webhooks=${

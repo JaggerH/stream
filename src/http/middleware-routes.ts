@@ -1517,7 +1517,7 @@ export function mountMiddlewareRoutes(app: Hono, deps: MiddlewareRoutesDeps): vo
     return c.json({ ok: true, data: pack })
   }))
 
-  // ── M5.1 Open-source 100-point Accuracy Rubric v1.0 Evaluator ────────────────────
+  // ── M5.2 Open-source 100-point Accuracy Rubric v1.1 Evaluator ────────────────────
   app.get('/api/v1/eval/accuracy', handle((c) => {
     const query = c.req.query()
     const hours = parseNumberParam(query.hours, 'hours')
