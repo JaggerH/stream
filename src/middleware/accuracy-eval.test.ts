@@ -30,7 +30,7 @@ function makeItem(overrides: Partial<StreamItem> & { id: string; stream_id: stri
   }
 }
 
-describe('Accuracy Rubric v1.0 Evaluator (evaluateAccuracy + HTTP + CLI)', () => {
+describe('Accuracy Rubric v1.1 Evaluator (evaluateAccuracy + HTTP + CLI)', () => {
   let dir: string
 
   beforeEach(() => {
@@ -276,7 +276,7 @@ describe('Accuracy Rubric v1.0 Evaluator (evaluateAccuracy + HTTP + CLI)', () =>
     expect(report.metrics.exportSensitiveLeaks).toBe(0)
 
     const md = renderAccuracyEvalMarkdown(report)
-    expect(md).toContain('# Stream Accuracy Evaluation (Rubric v1.0)')
+    expect(md).toContain('# Stream Accuracy Evaluation (Rubric v1.1)')
     expect(md).toContain('**PASS**')
     expect(md).toContain('100.0 / 100')
 
@@ -290,7 +290,7 @@ describe('Accuracy Rubric v1.0 Evaluator (evaluateAccuracy + HTTP + CLI)', () =>
     expect(jsonRes.status).toBe(200)
     const jsonBody = (await jsonRes.json()) as { ok: boolean; data: { rubricVersion: string; totalScore: number } }
     expect(jsonBody.ok).toBe(true)
-    expect(jsonBody.data.rubricVersion).toBe('1.0')
+    expect(jsonBody.data.rubricVersion).toBe('1.1')
     expect(jsonBody.data.totalScore).toBeGreaterThanOrEqual(85)
 
     const mdRes = await app.request(
@@ -298,7 +298,7 @@ describe('Accuracy Rubric v1.0 Evaluator (evaluateAccuracy + HTTP + CLI)', () =>
     )
     expect(mdRes.status).toBe(200)
     expect(mdRes.headers.get('content-type')).toContain('text/markdown')
-    expect(await mdRes.text()).toContain('# Stream Accuracy Evaluation (Rubric v1.0)')
+    expect(await mdRes.text()).toContain('# Stream Accuracy Evaluation (Rubric v1.1)')
 
     db.close()
 
@@ -317,7 +317,7 @@ describe('Accuracy Rubric v1.0 Evaluator (evaluateAccuracy + HTTP + CLI)', () =>
       },
     )
     expect(code).toBe(0)
-    expect(lines.join('\n')).toContain('# Stream Accuracy Evaluation (Rubric v1.0)')
+    expect(lines.join('\n')).toContain('# Stream Accuracy Evaluation (Rubric v1.1)')
     expect(lines.join('\n')).toContain('**PASS**')
   })
 
@@ -407,5 +407,217 @@ describe('Accuracy Rubric v1.0 Evaluator (evaluateAccuracy + HTTP + CLI)', () =>
     expect(report.topAttributions.length).toBe(3)
     expect(report.topAttributions[0]!.dimension).toBe('intelligenceDistillation')
     expect(report.topAttributions[1]!.dimension).toBe('zeroDuplicates')
+  })
+
+  it('Rubric v1.1 anti-inflation: drops trackPrecision <= 10/20 when 4/8 Top 8 cards are off-topic generalist essays and caps empty primaryCapitalTable', () => {
+    const nowIso = '2026-12-29T12:00:00.000Z'
+    const db = new Database(join(dir, 'knowledge.db'))
+    const store = new KnowledgeMiddlewareStore(db)
+    store.schemas.registerSchema({
+      schemaId: 'intel_events',
+      name: 'Intel Events',
+      primaryKey: 'clusterId',
+      updatePolicy: 'upsert',
+      jsonSchema: { type: 'object', additionalProperties: true },
+    })
+
+    // Seed ONLY 4 on-track + 4 off-topic generalist essays (with 0 primaryCapitalTable rows)
+    store.schemas.writeRecords(
+      'intel_events',
+      [
+        {
+          clusterId: 'on-1',
+          title: 'Foundry Expands 2nm Wafer Capacity For AI Accelerators',
+          summary: 'Leading semiconductor foundry announces new 2nm wafer line for next-generation GPU accelerators.',
+          primarySourceId: 'sc-1',
+          campTag: 'supply_chain',
+          publishedAt: '2026-12-29T08:00:00.000Z',
+          firstSeenAt: '2026-12-29T08:00:00.000Z',
+          observedAt: '2026-12-29T10:00:00.000Z',
+        },
+        {
+          clusterId: 'on-2',
+          title: 'Hyperscaler Raises Datacenter Capex Guidance To $90B',
+          summary: 'Cloud infrastructure provider increases annual capital expenditure forecast for liquid-cooled clusters.',
+          primarySourceId: 'ws-1',
+          campTag: 'wall_street_media',
+          publishedAt: '2026-12-29T08:10:00.000Z',
+          firstSeenAt: '2026-12-29T08:10:00.000Z',
+          observedAt: '2026-12-29T10:10:00.000Z',
+        },
+        {
+          clusterId: 'on-3',
+          title: 'Open-Source Reasoning Model Cuts Inference Token Pricing',
+          summary: 'New open-weights LLM reduces API inference latency and token pricing by half across benchmarks.',
+          primarySourceId: 'lab-1',
+          campTag: 'ai_lab',
+          publishedAt: '2026-12-29T08:20:00.000Z',
+          firstSeenAt: '2026-12-29T08:20:00.000Z',
+          observedAt: '2026-12-29T10:20:00.000Z',
+        },
+        {
+          clusterId: 'on-4',
+          title: 'Robotics Startup Closes $180M Series B For Warehouse Automation',
+          summary: 'Venture-backed robotics firm secures Series B equity round to scale autonomous manipulation systems.',
+          primarySourceId: 'vc-1',
+          campTag: 'primary_vc',
+          publishedAt: '2026-12-29T08:30:00.000Z',
+          firstSeenAt: '2026-12-29T08:30:00.000Z',
+          observedAt: '2026-12-29T10:30:00.000Z',
+        },
+        {
+          clusterId: 'off-1',
+          title: 'Cutting the digital cord during family beach holidays',
+          summary: 'A personal lifestyle column exploring weekend smartphone breaks with children at the shore.',
+          primarySourceId: 'ws-2',
+          campTag: 'wall_street_media',
+          publishedAt: '2026-12-29T08:40:00.000Z',
+          firstSeenAt: '2026-12-29T08:40:00.000Z',
+          observedAt: '2026-12-29T10:40:00.000Z',
+        },
+        {
+          clusterId: 'off-2',
+          title: 'Cuban drones seen hovering over coastal fishing boats',
+          summary: 'Local harbor observers note hobby quadcopters flying near weekend fishing charters.',
+          primarySourceId: 'ws-3',
+          campTag: 'wall_street_media',
+          publishedAt: '2026-12-29T08:50:00.000Z',
+          firstSeenAt: '2026-12-29T08:50:00.000Z',
+          observedAt: '2026-12-29T10:50:00.000Z',
+        },
+        {
+          clusterId: 'off-3',
+          title: "'Metropolis' movie classic returns for centennial screening",
+          summary: 'Cinema historians present a newly restored silent film print accompanied by a live symphony.',
+          primarySourceId: 'critic-1',
+          campTag: 'skeptical_critic',
+          publishedAt: '2026-12-29T09:00:00.000Z',
+          firstSeenAt: '2026-12-29T09:00:00.000Z',
+          observedAt: '2026-12-29T11:00:00.000Z',
+        },
+        {
+          clusterId: 'off-4',
+          title: 'Is talking to yourself madness? Psychologists explain the habit',
+          summary: 'Behavioral psychologists discuss why narrating daily chores aloud can reduce everyday stress.',
+          primarySourceId: 'general-1',
+          publishedAt: '2026-12-29T09:10:00.000Z',
+          firstSeenAt: '2026-12-29T09:10:00.000Z',
+          observedAt: '2026-12-29T11:10:00.000Z',
+        },
+      ],
+      { observedAt: '2026-12-29T11:10:00.000Z' },
+    )
+
+    const report = evaluateAccuracy({
+      knowledge: store,
+      dataDir: dir,
+      hours: 24,
+      nowIso,
+    })
+    db.close()
+
+    expect(report.rubricVersion).toBe('1.1')
+    expect(report.metrics.digestOnTrackCards).toBe(4)
+    expect(report.metrics.digestOffTrackCards).toBe(4)
+    expect(report.metrics.capitalTableRows).toBe(0)
+    expect(report.dimensions.trackPrecision.score).toBeLessThanOrEqual(10)
+    expect(report.dimensions.trackPrecision.issues.some((i) => i.includes('off-topic'))).toBe(true)
+    expect(report.dimensions.trackPrecision.issues.some((i) => i.includes('primaryCapitalTable'))).toBe(true)
+  })
+
+  it('Rubric v1.1 freshnessAndIncrement rejects Credit: DIGITIMES 17-char stub summaries, raw EDGAR URLs, and routine Form 4 blindspots', () => {
+    const nowIso = '2026-12-29T12:00:00.000Z'
+    const report = evaluateAccuracy({
+      dataDir: dir,
+      hours: 24,
+      nowIso,
+      digestOverride: {
+        stats: {
+          rawEventCount: 3,
+          consolidatedEventCount: 3,
+          selectedCount: 2,
+          compressionRatio: 0.3333,
+          windowHours: 24,
+          generatedAt: nowIso,
+          earliestFirstSeenAt: '2026-12-29T08:00:00.000Z',
+        },
+        cards: [
+          {
+            id: 'stub-1',
+            title: 'Foundry Expands AI Wafer Packaging Line',
+            summary: 'Credit: DIGITIMES',
+            sourceSchema: 'intel_events',
+            primarySourceId: 'supply-feed',
+            sources: ['supply-feed'],
+            campTags: ['supply_chain'],
+            bridgingMultiplier: 1,
+            isBlindspot: false,
+            isPricingChange: false,
+            onTrack: true,
+            relevanceScore: 0.9,
+            signalCount: 1,
+            echoCount: 1,
+            mergedCount: 1,
+            score: 30,
+            firstSeenAt: '2026-12-29T08:00:00.000Z',
+            publishedAt: '2026-12-29T08:00:00.000Z',
+            observedAt: '2026-12-29T10:00:00.000Z',
+          },
+          {
+            id: 'edgar-url-1',
+            title: '6-K - Report of foreign issuer',
+            summary: '0001046179-26-000886 2026-12-28 https://www.sec.gov/Archives/edgar/data/1046179/index.htm',
+            sourceSchema: 'intel_events',
+            primarySourceId: 'sec-feed',
+            sources: ['sec-feed'],
+            campTags: ['regulator_sec'],
+            bridgingMultiplier: 1,
+            isBlindspot: false,
+            isPricingChange: false,
+            onTrack: true,
+            relevanceScore: 0.85,
+            signalCount: 1,
+            echoCount: 1,
+            mergedCount: 1,
+            score: 25,
+            firstSeenAt: '2026-12-29T09:00:00.000Z',
+            publishedAt: '2026-12-29T09:00:00.000Z',
+            observedAt: '2026-12-29T10:30:00.000Z',
+          },
+        ],
+        blindspotCard: {
+          id: 'bs-form4',
+          title: '4 - Statement of changes in beneficial ownership of securities',
+          summary: '0001046179-26-000889 https://www.sec.gov/Archives/edgar/data/1046179/form4.htm',
+          sourceSchema: 'intel_events',
+          primarySourceId: 'sec-feed',
+          sources: ['sec-feed'],
+          campTags: ['regulator_sec'],
+          bridgingMultiplier: 1,
+          isBlindspot: true,
+          isPricingChange: false,
+          onTrack: true,
+          relevanceScore: 0.8,
+          signalCount: 1,
+          echoCount: 1,
+          mergedCount: 1,
+          score: 20,
+          firstSeenAt: '2026-12-29T09:15:00.000Z',
+          publishedAt: '2026-12-29T09:15:00.000Z',
+          observedAt: '2026-12-29T10:45:00.000Z',
+        },
+        contradictions: [],
+      },
+    })
+
+    expect(report.metrics.digestStubSummaryCards).toBe(3)
+    expect(report.metrics.blindspotInvalid).toBe(true)
+    expect(report.dimensions.freshnessAndIncrement.score).toBeLessThanOrEqual(9)
+    expect(
+      report.dimensions.freshnessAndIncrement.issues.some((i) => i.includes('substantive summary')),
+    ).toBe(true)
+    expect(
+      report.dimensions.freshnessAndIncrement.issues.some((i) => i.includes('blindspotCard')),
+    ).toBe(true)
   })
 })

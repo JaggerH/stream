@@ -751,4 +751,163 @@ describe('runMiddlewareCycle (Harvest -> L2-L5)', () => {
     expect(orionEvent.data.firstSeenAt).toBe('2026-05-06T09:50:00.000Z')
     db.close()
   })
+
+  it('M5.2 Fix 4: folds cross-camp stories from two distinct publishers with generic source_id "feed:feed-url" and persists L4 bridged status (both live and legacy 48h backfill)', async () => {
+    const sourceMeta = {
+      'stream-supply-wire': { campTag: 'supply_chain', credibilityTier: 2 as const },
+      'stream-market-wire': { campTag: 'wall_street_media', credibilityTier: 2 as const },
+      'stream-sec-edgar': { campTag: 'regulator_sec', credibilityTier: 1 as const },
+    }
+
+    // 1. Live cross-camp story where BOTH RSS items carry generic plugin `source_id: 'feed:feed-url'`
+    const itemStore = new ItemStore(join(dir, 'cache.db'))
+    itemStore.addMany(
+      [
+        makeStreamItem({
+          id: 'mega-sc-1',
+          stream_id: 'stream-supply-wire',
+          source_id: 'feed:feed-url',
+          title: 'Singapore charges Megaspeed over Nvidia chip transfers',
+          url: 'https://supply.example.com/articles/singapore-megaspeed-nvidia-chips',
+          body_text: 'Supply chain report on Singapore charging Megaspeed over restricted Nvidia AI chip transfers.',
+          fetched_at: '2026-12-29T08:00:00.000Z',
+          timestamp: '2026-12-29T07:50:00.000Z',
+        }),
+        makeStreamItem({
+          id: 'mega-ws-1',
+          stream_id: 'stream-market-wire',
+          source_id: 'feed:feed-url',
+          title: 'Singapore charges Megaspeed executives over Nvidia AI chip transfers',
+          url: 'https://markets.example.com/world/singapore-charges-megaspeed-nvidia-transfers',
+          body_text: 'Financial wire coverage of Singapore prosecutors charging Megaspeed over Nvidia chip transfers.',
+          fetched_at: '2026-12-29T08:20:00.000Z',
+          timestamp: '2026-12-29T08:15:00.000Z',
+        }),
+        // Unrelated articles sharing generic tokens ("AI", "Taiwan", "2026") MUST NOT over-merge!
+        makeStreamItem({
+          id: 'unrel-1',
+          stream_id: 'stream-supply-wire',
+          source_id: 'feed:feed-url',
+          title: 'Foxconn unveils gel-state battery technology in Taiwan AI push 2026',
+          url: 'https://supply.example.com/articles/foxconn-gel-battery',
+          body_text: 'Hardware manufacturer demonstrates gel-state battery architecture for electric vehicles.',
+          fetched_at: '2026-12-29T08:30:00.000Z',
+        }),
+        makeStreamItem({
+          id: 'unrel-2',
+          stream_id: 'stream-supply-wire',
+          source_id: 'feed:feed-url',
+          title: 'Taiwan tech firms see record AI listings in 2026 capital markets',
+          url: 'https://supply.example.com/articles/taiwan-record-listings',
+          body_text: 'Equities exchange reports record volume of semiconductor and AI listings in 2026.',
+          fetched_at: '2026-12-29T08:35:00.000Z',
+        }),
+        // Routine Form 4 SEC filing MUST NOT be promoted to Tier-1 blindspot
+        makeStreamItem({
+          id: 'sec-f4-1',
+          stream_id: 'stream-sec-edgar',
+          source_id: 'feed:feed-url',
+          title: '[ACME SEMICONDUCTOR CORP] 4 - Statement of changes in beneficial ownership of securities',
+          url: 'https://www.sec.gov/Archives/edgar/data/1046179/000104617926000886/index.htm',
+          body_text: 'ACME SEMICONDUCTOR CORP submitted SEC Form 4 on 2026-12-29.',
+          fetched_at: '2026-12-29T08:40:00.000Z',
+        }),
+      ],
+      'post',
+    )
+    itemStore.close()
+
+    await runMiddlewareCycle({
+      dataDir: dir,
+      sinceHours: 24,
+      sourceMeta,
+      now: () => '2026-12-29T09:00:00.000Z',
+    })
+
+    const db1 = new Database(join(dir, 'knowledge.db'))
+    const k1 = new KnowledgeMiddlewareStore(db1)
+    const events1 = k1.schemas.queryRecords('intel_events')
+
+    // 5 raw items -> 4 events (Megaspeed folded into 1; Foxconn & Taiwan listings stay 2 separate events; Form 4 = 1)
+    expect(events1).toHaveLength(4)
+
+    const megaspeed = events1.find((e) => String(e.data.title).includes('Megaspeed'))!
+    expect(megaspeed).toBeDefined()
+    expect(megaspeed.data.signalCount).toBe(2)
+    expect((megaspeed.data.campTags as string[]).sort()).toEqual(['supply_chain', 'wall_street_media'])
+    expect((megaspeed.data.sources as string[]).sort()).toEqual(['stream-market-wire', 'stream-supply-wire'])
+    expect(megaspeed.data.bridgingStatus).toBe('cross_camp_consensus')
+    expect(megaspeed.data.bridgingMultiplier).toBeGreaterThan(1)
+    expect(megaspeed.data.isBridged).toBe(true)
+
+    const form4 = events1.find((e) => String(e.data.title).includes('beneficial ownership'))!
+    expect(form4).toBeDefined()
+    expect(form4.data.isBlindspot).toBe(false)
+
+    // 2. Legacy 48h backfill re-fold: inject two previously-separate legacy rows with `sources: ['feed:feed-url']`
+    // and distinct `primaryDomain`s across 2 camps -> next cycle folds them and upgrades bridgingStatus!
+    k1.schemas.writeRecords(
+      'intel_events',
+      [
+        {
+          clusterId: 'legacy-cluster-a',
+          title: 'Helios Photonics Signs Subsea Optical Cable Contract With Consortium',
+          summary: 'Supply chain report on Helios Photonics subsea optical cable agreement.',
+          primaryUrl: 'https://optics.example.com/helios-subsea-contract',
+          primaryDomain: 'optics.example.com',
+          primarySourceId: 'feed:feed-url',
+          sources: ['feed:feed-url'],
+          campTag: 'supply_chain',
+          campTags: ['supply_chain'],
+          signalCount: 1,
+          echoCount: 1,
+          bridgingStatus: 'insufficient_samples',
+          bridgingMultiplier: 1,
+          firstSeenAt: '2026-12-29T06:00:00.000Z',
+          publishedAt: '2026-12-29T06:00:00.000Z',
+          observedAt: '2026-12-29T06:30:00.000Z',
+        },
+        {
+          clusterId: 'legacy-cluster-b',
+          title: 'Helios Photonics Signs Subsea Optical Cable Contract For Transpacific Link',
+          summary: 'Market wire report on Helios Photonics subsea optical cable contract.',
+          primaryUrl: 'https://finance.example.com/helios-subsea-optical-contract',
+          primaryDomain: 'finance.example.com',
+          primarySourceId: 'feed:feed-url',
+          sources: ['feed:feed-url'],
+          campTag: 'wall_street_media',
+          campTags: ['wall_street_media'],
+          signalCount: 1,
+          echoCount: 1,
+          bridgingStatus: 'insufficient_samples',
+          bridgingMultiplier: 1,
+          firstSeenAt: '2026-12-29T07:00:00.000Z',
+          publishedAt: '2026-12-29T07:00:00.000Z',
+          observedAt: '2026-12-29T07:30:00.000Z',
+        },
+      ],
+      { observedAt: '2026-12-29T07:30:00.000Z' },
+    )
+    db1.close()
+
+    await runMiddlewareCycle({
+      dataDir: dir,
+      sinceHours: 24,
+      sourceMeta,
+      now: () => '2026-12-29T09:30:00.000Z',
+    })
+
+    const db2 = new Database(join(dir, 'knowledge.db'))
+    const k2 = new KnowledgeMiddlewareStore(db2)
+    const heliosRows = k2.schemas
+      .queryRecords('intel_events')
+      .filter((e) => String(e.data.title).includes('Helios Photonics'))
+    expect(heliosRows).toHaveLength(1)
+    expect((heliosRows[0]!.data.campTags as string[]).sort()).toEqual(['supply_chain', 'wall_street_media'])
+    expect(heliosRows[0]!.data.bridgingStatus).toBe('cross_camp_consensus')
+    expect(heliosRows[0]!.data.bridgingMultiplier).toBeGreaterThan(1)
+    expect(heliosRows[0]!.data.isBridged).toBe(true)
+    expect(heliosRows[0]!.data.firstSeenAt).toBe('2026-12-29T06:00:00.000Z')
+    db2.close()
+  })
 })

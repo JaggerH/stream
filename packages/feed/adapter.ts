@@ -37,6 +37,130 @@ export interface FeedFetchOptions {
   maxBytes?: number
 }
 
+const BARE_SEC_FORM_TITLE_RE =
+  /^(?:Form\s+)?(3(?:\/A)?|4(?:\/A)?|5(?:\/A)?|6-K(?:\/A)?|8-K(?:\/A)?|10-K(?:\/A)?|10-Q(?:\/A)?|13F-HR(?:\/A)?|13D(?:\/A)?|13G(?:\/A)?|S-1(?:\/A)?|20-F(?:\/A)?|D(?:\/A)?|SC\s+13[DG](?:\/A)?)(?:\s*[-–:]\s*|\s*$)(.*)$/i
+
+const RAW_EDGAR_URL_RE = /https?:\/\/(?:www\.)?sec\.gov\/Archives\/edgar\/\S+/i
+const EDGAR_ACCESSION_RE = /\b\d{10}-\d{2}-\d{6}\b/
+const GENERIC_FEED_TITLES = new Set(['edgar', 'sec', 'sec filings', 'latest filings', 'filings', 'edgar filings'])
+
+function stripHtmlSimple(raw: string): string {
+  return raw
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+/** Extract a clean company/filer name from an SEC EDGAR feed-level `<title>` (e.g. `ACME CORP (0001046179) (Filer)`). */
+export function extractSecFilerName(feedTitle: string | undefined): string | undefined {
+  if (!feedTitle) return undefined
+  let cleaned = stripHtmlSimple(feedTitle)
+  // Strip trailing parentheticals like `(Filer)`, `(Issuer)`, `(Reporting)`, `(0001046179)`, `(CIK 0001046179)`
+  let prev = ''
+  while (cleaned !== prev) {
+    prev = cleaned
+    cleaned = cleaned
+      .replace(/\s*\((?:filer|issuer|reporting|subject|cik\s*\d+|\d{6,10})\)\s*$/i, '')
+      .replace(/\s*[-–|]\s*(?:latest\s+filings?|sec\s+filings?|edgar\s+filings?|filings?)\s*$/i, '')
+      .trim()
+  }
+  if (!cleaned || cleaned.length < 2) return undefined
+  if (GENERIC_FEED_TITLES.has(cleaned.toLowerCase())) return undefined
+  return cleaned
+}
+
+function isRawEdgarBoilerplate(description: string | undefined): boolean {
+  if (!description) return false
+  const plain = stripHtmlSimple(description)
+  if (!plain) return true
+  const hasEdgarMarker =
+    RAW_EDGAR_URL_RE.test(plain) ||
+    EDGAR_ACCESSION_RE.test(plain) ||
+    /\bacc[- ]?no\s*:/i.test(plain)
+  if (!hasEdgarMarker) return false
+  // Strip standard EDGAR boilerplate tokens (AccNo, Filed, Size, URL, dates, accession numbers)
+  // and check if meaningful narrative text remains.
+  const residual = plain
+    .replace(RAW_EDGAR_URL_RE, ' ')
+    .replace(EDGAR_ACCESSION_RE, ' ')
+    .replace(/\b(?:filed|acc[- ]?no|size|film\s*no|act|file\s*no|cik|items?)\s*[:：]\s*[^\s,;|]+/gi, ' ')
+    .replace(/\b\d{4}-\d{2}-\d{2}\b/g, ' ')
+    .replace(/\b\d+(?:\.\d+)?\s*(?:kb|mb|bytes?)\b/gi, ' ')
+    .replace(/[\s\-–—|:;,./()[\]]+/g, ' ')
+    .trim()
+  return residual.length < 30
+}
+
+function extractIsoDateFromText(pubDate: string | undefined, description: string | undefined): string | undefined {
+  if (pubDate) {
+    const direct = /(?:^|[^\d])(20\d{2}-\d{2}-\d{2})(?:[^\d]|$)/.exec(pubDate)
+    if (direct) return direct[1]
+    const ms = Date.parse(pubDate)
+    if (Number.isFinite(ms)) return new Date(ms).toISOString().slice(0, 10)
+  }
+  if (description) {
+    const match = /(?:^|[^\d])(20\d{2}-\d{2}-\d{2})(?:[^\d]|$)/.exec(description)
+    if (match) return match[1]
+  }
+  return undefined
+}
+
+/**
+ * Enrich bare SEC EDGAR Atom/RSS entries with the feed-level filer name (`[FilerName] <title>`)
+ * and synthesize a clean human-readable summary when the raw description is EDGAR accession/URL boilerplate.
+ */
+export function enrichSecFeedEntry(
+  entry: { title?: string; description?: string; pubDate?: string },
+  feedTitle: string | undefined,
+): { title?: string; description?: string } {
+  const rawTitle = entry.title?.trim()
+  const rawDesc = entry.description
+  if (!rawTitle) {
+    return {
+      ...(entry.title !== undefined ? { title: entry.title } : {}),
+      ...(rawDesc !== undefined ? { description: rawDesc } : {}),
+    }
+  }
+
+  const formMatch = BARE_SEC_FORM_TITLE_RE.exec(rawTitle)
+  const filerName = extractSecFilerName(feedTitle)
+  let enrichedTitle = rawTitle
+  let enrichedDesc = rawDesc
+
+  if (formMatch) {
+    const formCode = formMatch[1]!.toUpperCase().replace(/\s+/g, ' ')
+    const formDesc = formMatch[2]?.replace(/\s+/g, ' ').trim() ?? ''
+    if (filerName && !rawTitle.toLowerCase().includes(filerName.toLowerCase())) {
+      enrichedTitle = `[${filerName}] ${rawTitle}`
+    }
+    if (!rawDesc || isRawEdgarBoilerplate(rawDesc)) {
+      const dateStr = extractIsoDateFromText(entry.pubDate, rawDesc)
+      const subject = filerName ?? 'Issuer'
+      const descPart = formDesc ? ` (${formDesc})` : ''
+      const datePart = dateStr ? ` on ${dateStr}` : ''
+      enrichedDesc = `${subject} submitted SEC Form ${formCode}${descPart}${datePart}.`
+    }
+  } else if (rawDesc && isRawEdgarBoilerplate(rawDesc)) {
+    const dateStr = extractIsoDateFromText(entry.pubDate, rawDesc)
+    const subject = filerName ?? 'Issuer'
+    const datePart = dateStr ? ` on ${dateStr}` : ''
+    enrichedDesc = `${subject} filed regulatory disclosure "${rawTitle}"${datePart}.`
+  }
+
+  return {
+    title: enrichedTitle,
+    ...(enrichedDesc !== undefined ? { description: enrichedDesc } : {}),
+  }
+}
+
 /**
  * `feed` adapter — subscribe to an RSS 2.0 / Atom feed URL directly: the server fetches
  * and parses the feed document itself. No browser, no extension, no device — an ordinary
@@ -101,28 +225,31 @@ export class FeedAdapter implements Adapter {
       throw new Error(`[feed] ${url}: no RSS <item> or Atom <entry> found — is this a feed URL?`)
     }
     return {
-      items: parsed.items.map((e) => ({
-        guid: e.guid,
-        ...(e.link ? { link: e.link } : {}),
-        ...(e.title ? { title: e.title } : {}),
-        ...(e.description ? { description: e.description } : {}),
-        ...(e.pubDate ? { pubDate: e.pubDate } : {}),
-        ...(e.author ? { author: e.author } : {}),
-        ...(e.comments ? { comments: e.comments } : {}),
-        // Podcast audio — the generic normalizer (src/content/normalize.ts) reads exactly this
-        // RSSHub shape: an `audio/*` enclosure becomes `archetype:'audio'` + a playable media
-        // track, `itunes_duration` is parsed to `duration_s`, and `extract` then routes to `stt`
-        // with no special-casing. Show notes ride along as `description`.
-        ...(e.enclosure
-          ? {
-              enclosure_url: e.enclosure.url,
-              ...(e.enclosure.type ? { enclosure_type: e.enclosure.type } : {}),
-              ...(e.enclosure.length != null ? { enclosure_length: e.enclosure.length } : {}),
-            }
-          : {}),
-        ...(e.itunesDuration ? { itunes_duration: e.itunesDuration } : {}),
-        ...(e.itunesImage ? { itunes_item_image: e.itunesImage } : {}),
-      })),
+      items: parsed.items.map((e) => {
+        const enriched = enrichSecFeedEntry(e, parsed.title)
+        return {
+          guid: e.guid,
+          ...(e.link ? { link: e.link } : {}),
+          ...(enriched.title ? { title: enriched.title } : {}),
+          ...(enriched.description ? { description: enriched.description } : {}),
+          ...(e.pubDate ? { pubDate: e.pubDate } : {}),
+          ...(e.author ? { author: e.author } : {}),
+          ...(e.comments ? { comments: e.comments } : {}),
+          // Podcast audio — the generic normalizer (src/content/normalize.ts) reads exactly this
+          // RSSHub shape: an `audio/*` enclosure becomes `archetype:'audio'` + a playable media
+          // track, `itunes_duration` is parsed to `duration_s`, and `extract` then routes to `stt`
+          // with no special-casing. Show notes ride along as `description`.
+          ...(e.enclosure
+            ? {
+                enclosure_url: e.enclosure.url,
+                ...(e.enclosure.type ? { enclosure_type: e.enclosure.type } : {}),
+                ...(e.enclosure.length != null ? { enclosure_length: e.enclosure.length } : {}),
+              }
+            : {}),
+          ...(e.itunesDuration ? { itunes_duration: e.itunesDuration } : {}),
+          ...(e.itunesImage ? { itunes_item_image: e.itunesImage } : {}),
+        }
+      }),
       // 报 feed 的频道名，订阅时流名自动填好（scheduler → backfillLabel）；空不报。
       title: parsed.title?.trim() || undefined,
     }

@@ -14,6 +14,7 @@ import {
   clusterSignalsWithLlm,
   detectBlindspots,
   evaluateBridging,
+  isGenericBridgingSourceId,
   validateMergeGroup,
   type AttributionOptions,
   type BlindspotAlert,
@@ -35,6 +36,10 @@ import {
   extractSubjectEntity,
   isPotentialContradictionPair,
 } from './contradiction.ts'
+import {
+  GENERIC_CONSOLIDATION_TOKENS,
+  isRoutineSecFiling,
+} from './digest.ts'
 import {
   enrichCatalogAdditions,
   PRIMARY_EVENT_CARDS_JSON_SCHEMA,
@@ -192,7 +197,9 @@ const INTEL_EVENTS_JSON_SCHEMA: JsonSchema = {
   additionalProperties: true,
 }
 
-const GENERIC_SOURCE_IDS = new Set(['feed-url', 'generic-feed', 'rss', 'rsshub'])
+function isGenericSourceId(raw: string | undefined): boolean {
+  return isGenericBridgingSourceId(raw)
+}
 
 function stripHtmlBasic(raw: string): string {
   return raw
@@ -638,14 +645,20 @@ function resolveItemSourceId(
   rowSourceId: string | undefined,
   parsedSourceId: string | undefined,
   streamMeta: StreamMeta | undefined,
+  canonicalUrl?: string,
 ): string {
-  const explicitParsed = parsedSourceId && !GENERIC_SOURCE_IDS.has(parsedSourceId) ? parsedSourceId : undefined
-  const explicitRow = rowSourceId && !GENERIC_SOURCE_IDS.has(rowSourceId) ? rowSourceId : undefined
+  const explicitStreamMeta =
+    streamMeta?.sourceId && !isGenericSourceId(streamMeta.sourceId) ? streamMeta.sourceId : undefined
+  const explicitParsed = parsedSourceId && !isGenericSourceId(parsedSourceId) ? parsedSourceId : undefined
+  const explicitRow = rowSourceId && !isGenericSourceId(rowSourceId) ? rowSourceId : undefined
+  const explicitStreamId = rowStreamId && !isGenericSourceId(rowStreamId) ? rowStreamId : undefined
+  const hostFallback = canonicalUrl ? normalizeHost(canonicalUrl) ?? undefined : undefined
   return (
-    streamMeta?.sourceId ??
+    explicitStreamMeta ??
     explicitParsed ??
     explicitRow ??
-    rowStreamId ??
+    explicitStreamId ??
+    hostFallback ??
     parsedSourceId ??
     rowSourceId ??
     'stream:unknown'
@@ -751,7 +764,6 @@ function readItemsFromSqlite(
       const rowSourceId = nonEmptyString(row.source_id) ?? nonEmptyString(row.source)
       const parsedSourceId = nonEmptyString(parsed?.source_id)
       const streamMeta = rowStreamId ? streamMetaMap.get(rowStreamId) : undefined
-      const sourceId = resolveItemSourceId(rowStreamId, rowSourceId, parsedSourceId, streamMeta)
 
       const contentObj = parsed && isPlainObject(parsed.content) ? parsed.content : undefined
       const rawObj = parsed && isPlainObject(parsed.raw) ? parsed.raw : undefined
@@ -787,6 +799,7 @@ function readItemsFromSqlite(
         nonEmptyString(row.url) ??
         nonEmptyString(row.link)
       const canonicalUrl = rawUrl ? (normalizeUrlForIdentity(rawUrl) ?? rawUrl) : undefined
+      const sourceId = resolveItemSourceId(rowStreamId, rowSourceId, parsedSourceId, streamMeta, canonicalUrl)
 
       if (!title && !bodyText && !canonicalUrl) continue
 
@@ -943,7 +956,8 @@ const CROSS_CYCLE_STOPWORDS = new Set([
   'this', 'that', 'these', 'those', 'into', 'over', 'after', 'before', 'about', 'new', 'now',
   'report', 'reports', 'says', 'said', 'news', 'update', 'updates', 'announces', 'announced',
   'launches', 'launched', 'releases', 'released', 'via', 'how', 'why', 'what', 'more', 'will',
-  'coverage', 'review', 'analysis', 'latest', 'today', 'official',
+  'coverage', 'review', 'analysis', 'latest', 'today', 'official', 'can', 'may', 'see', 'sees',
+  ...GENERIC_CONSOLIDATION_TOKENS,
 ])
 
 const RECENT_CLUSTER_LOOKBACK_HOURS = 48
@@ -954,11 +968,14 @@ interface ActiveIntelEvent {
   clusterId: string
   record: Record<string, unknown>
   normalizedUrl?: string
+  primaryDomain?: string
+  primaryDomains: string[]
   entityKey?: string
   titleTokens: Set<string>
   sources: string[]
   campTags: string[]
   campCounts: Record<string, number>
+  campSources: Record<string, string[]>
   signalIds: string[]
   signalCount: number
   echoCount: number
@@ -966,6 +983,7 @@ interface ActiveIntelEvent {
   publishedAt: string
   credibilityTier?: number
   dirty: boolean
+  absorbed?: boolean
 }
 
 function tokenizeForCrossCycle(text: string): Set<string> {
@@ -995,10 +1013,43 @@ function tokenOverlap(a: ReadonlySet<string>, b: ReadonlySet<string>): { shared:
   return { shared, jaccard: union > 0 ? shared / union : 0 }
 }
 
-function normalizeEntityMatchKey(raw: string | undefined): string | undefined {
+function normalizeEntityMatchKey(raw: string | undefined, primaryDomain?: string): string | undefined {
   if (!raw) return undefined
-  const norm = raw.trim().toLowerCase().replace(/^www\./, '').replace(/[^a-z0-9\u4e00-\u9fff]+/g, '')
-  return norm.length >= 2 ? norm : undefined
+  const trimmed = raw.trim().toLowerCase().replace(/^www\./, '')
+  if (!trimmed) return undefined
+  if (primaryDomain && trimmed === primaryDomain.toLowerCase().replace(/^www\./, '')) return undefined
+  if (/^[a-z0-9-]+(?:\.[a-z0-9-]+)+$/.test(trimmed)) return undefined
+  if (CROSS_CYCLE_STOPWORDS.has(trimmed)) return undefined
+  const norm = trimmed.replace(/[^a-z0-9\u4e00-\u9fff]+/g, '')
+  if (norm.length < 3 || CROSS_CYCLE_STOPWORDS.has(norm)) return undefined
+  return norm
+}
+
+function isStrongCrossCycleLexicalMatch(
+  tokensA: ReadonlySet<string>,
+  tokensB: ReadonlySet<string>,
+  entityA: string | undefined,
+  entityB: string | undefined,
+): { matched: boolean; shared: number; jaccard: number; sameEntity: boolean } {
+  const { shared, jaccard } = tokenOverlap(tokensA, tokensB)
+  const sameEntity = Boolean(entityA && entityB && entityA === entityB)
+  const matched =
+    (shared >= 2 && jaccard >= 0.5) ||
+    (sameEntity && ((shared >= 1 && jaccard >= 0.35) || shared >= 2)) ||
+    (shared >= 3 && jaccard >= 0.4)
+  return { matched, shared, jaccard, sameEntity }
+}
+
+function resolveDistinctPublisherSource(
+  sourceId: string | undefined,
+  streamId: string | undefined,
+  domainOrUrl: string | undefined,
+): string {
+  if (sourceId && !isGenericSourceId(sourceId)) return sourceId
+  if (streamId && !isGenericSourceId(streamId)) return streamId
+  const host = domainOrUrl ? normalizeHost(domainOrUrl) : null
+  if (host) return host
+  return sourceId ?? streamId ?? 'stream:unknown'
 }
 
 function loadRecentIntelEvents(
@@ -1025,10 +1076,23 @@ function loadRecentIntelEvents(
     const title = nonEmptyString(d.title) ?? clusterId
     const primaryUrl = nonEmptyString(d.primaryUrl)
     const normalizedUrl = primaryUrl ? (normalizeUrlForIdentity(primaryUrl) ?? primaryUrl) : undefined
+    const primaryDomain = nonEmptyString(d.primaryDomain) ?? (primaryUrl ? normalizeHost(primaryUrl) ?? undefined : undefined)
+    const primaryDomains: string[] = []
+    if (primaryDomain) primaryDomains.push(primaryDomain)
+    if (Array.isArray(d.primaryDomains)) {
+      for (const dom of d.primaryDomains) {
+        const s = nonEmptyString(dom)
+        if (s && !primaryDomains.includes(s)) primaryDomains.push(s)
+      }
+    }
     const primarySourceId = nonEmptyString(d.primarySourceId) ?? row.sourceId ?? 'unknown'
-    const sources = Array.isArray(d.sources)
+    const rawSources = Array.isArray(d.sources)
       ? [...new Set(d.sources.filter((s): s is string => typeof s === 'string' && s.trim().length > 0))]
       : [primarySourceId]
+    const sources = rawSources.map((s) =>
+      isGenericSourceId(s) && primaryDomain ? primaryDomain : s,
+    )
+    const dedupSources = [...new Set(sources)]
     const campTags: string[] = []
     if (nonEmptyString(d.campTag)) campTags.push(nonEmptyString(d.campTag)!)
     if (Array.isArray(d.campTags)) {
@@ -1054,6 +1118,28 @@ function loadRecentIntelEvents(
         for (const c of campTags) campCounts[c] = 1
       }
     }
+    const campSources: Record<string, string[]> = {}
+    if (isPlainObject(d.campSources)) {
+      for (const [camp, rawList] of Object.entries(d.campSources)) {
+        if (!Array.isArray(rawList)) continue
+        const list = [
+          ...new Set(
+            rawList
+              .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+              .map((s) => (isGenericSourceId(s) && primaryDomain ? primaryDomain : s)),
+          ),
+        ]
+        if (list.length > 0) campSources[camp] = list
+      }
+    }
+    if (Object.keys(campSources).length === 0 && campTags.length > 0) {
+      const effectivePool = dedupSources.filter((s) => !isGenericSourceId(s))
+      const fallbackPool = effectivePool.length > 0 ? effectivePool : primaryDomains.length > 0 ? primaryDomains : dedupSources
+      campTags.forEach((camp, idx) => {
+        const chosen = fallbackPool[idx % Math.max(1, fallbackPool.length)]
+        if (chosen) campSources[camp] = [chosen]
+      })
+    }
     const signalIds = Array.isArray(d.signalIds)
       ? [...new Set(d.signalIds.filter((s): s is string => typeof s === 'string' && s.trim().length > 0))]
       : []
@@ -1066,17 +1152,21 @@ function loadRecentIntelEvents(
     const credibilityTier = parseCredibilityTier(d.credibilityTier)
     const entity =
       nonEmptyString(d.entity) ??
-      extractSubjectEntity(title, nonEmptyString(d.summary), nonEmptyString(d.primaryDomain))
+      extractSubjectEntity(title, nonEmptyString(d.summary), primaryDomain)
+    const entityKey = normalizeEntityMatchKey(entity, primaryDomain)
 
     out.push({
       clusterId,
       record: { ...d },
       ...(normalizedUrl ? { normalizedUrl } : {}),
-      ...(normalizeEntityMatchKey(entity) ? { entityKey: normalizeEntityMatchKey(entity) } : {}),
+      ...(primaryDomain ? { primaryDomain } : {}),
+      primaryDomains,
+      ...(entityKey ? { entityKey } : {}),
       titleTokens: tokenizeForCrossCycle(title),
-      sources,
+      sources: dedupSources,
       campTags,
       campCounts,
+      campSources,
       signalIds,
       signalCount,
       echoCount,
@@ -1090,35 +1180,210 @@ function loadRecentIntelEvents(
   return out
 }
 
-function buildCombinedBridgingSignals(
-  existing: ActiveIntelEvent,
-  newSignals: readonly ClusterableSignal[],
-): BridgingSignal[] {
+function buildBridgingSignalsFromActiveEvent(ev: ActiveIntelEvent): BridgingSignal[] {
   const combined: BridgingSignal[] = []
   const seenIds = new Set<string>()
-  const existingSources = existing.sources.length > 0 ? existing.sources : [nonEmptyString(existing.record.primarySourceId) ?? 'prior']
+  const nonGenericFallback = ev.sources.filter((s) => !isGenericSourceId(s))
+  const fallbackPool =
+    nonGenericFallback.length > 0
+      ? nonGenericFallback
+      : ev.primaryDomains.length > 0
+        ? ev.primaryDomains
+        : ev.sources.length > 0
+          ? ev.sources
+          : [nonEmptyString(ev.record.primarySourceId) ?? 'prior']
 
-  let srcCursor = 0
+  let fallbackCursor = 0
   let syntheticIdx = 0
-  for (const [camp, rawCount] of Object.entries(existing.campCounts)) {
+  for (const [camp, rawCount] of Object.entries(ev.campCounts)) {
     const count = Math.max(0, Math.floor(rawCount))
+    const campSrcPool = (ev.campSources[camp] ?? []).filter((s) => !isGenericSourceId(s))
     for (let i = 0; i < count; i += 1) {
-      const sigId = existing.signalIds[syntheticIdx] ?? `prior:${existing.clusterId}:${camp}:${i}`
+      const sigId = ev.signalIds[syntheticIdx] ?? `evt:${ev.clusterId}:${camp}:${i}`
       syntheticIdx += 1
       if (seenIds.has(sigId)) continue
       seenIds.add(sigId)
-      const sourceId = existingSources[srcCursor % existingSources.length]!
-      srcCursor += 1
-      combined.push({ signalId: sigId, sourceId, campTag: camp })
+      const sourceId =
+        campSrcPool.length > 0
+          ? campSrcPool[i % campSrcPool.length]!
+          : fallbackPool[fallbackCursor++ % fallbackPool.length]!
+      const domain = ev.primaryDomains[i % Math.max(1, ev.primaryDomains.length)] ?? ev.primaryDomain
+      combined.push({
+        signalId: sigId,
+        sourceId,
+        campTag: camp,
+        ...(domain ? { primaryDomain: domain } : {}),
+      })
+    }
+  }
+  return combined
+}
+
+function mergeActiveEventIntoTarget(
+  target: ActiveIntelEvent,
+  incoming: ActiveIntelEvent,
+  bridgingPolicy: BridgingPolicy,
+  mergeMethod: 'canonical_url' | 'lexical_merge' | 'llm_semantic',
+  startedAt: string,
+): void {
+  const firstSeenAt = pickEarliestIso([target.firstSeenAt, incoming.firstSeenAt]) ?? target.firstSeenAt
+  for (const sid of incoming.signalIds) {
+    if (!target.signalIds.includes(sid)) target.signalIds.push(sid)
+  }
+  for (const src of incoming.sources) {
+    const resolved = isGenericSourceId(src) && incoming.primaryDomain ? incoming.primaryDomain : src
+    if (!target.sources.includes(resolved)) target.sources.push(resolved)
+  }
+  for (const dom of incoming.primaryDomains) {
+    if (!target.primaryDomains.includes(dom)) target.primaryDomains.push(dom)
+  }
+  for (const camp of incoming.campTags) {
+    if (!target.campTags.includes(camp)) target.campTags.push(camp)
+    target.campCounts[camp] = (target.campCounts[camp] ?? 0) + Math.max(1, incoming.campCounts[camp] ?? 1)
+    const incomingCampSrcs = incoming.campSources[camp] ?? []
+    const list = target.campSources[camp] ?? []
+    for (const src of incomingCampSrcs) {
+      if (!list.includes(src)) list.push(src)
+    }
+    if (list.length === 0) {
+      const fallback = incoming.primaryDomain ?? incoming.sources.find((s) => !isGenericSourceId(s))
+      if (fallback) list.push(fallback)
+    }
+    if (list.length > 0) target.campSources[camp] = list
+  }
+  for (const tok of incoming.titleTokens) {
+    target.titleTokens.add(tok)
+  }
+
+  target.signalCount = Math.max(target.signalCount + incoming.signalCount, target.signalIds.length)
+  target.echoCount = Math.max(target.echoCount + incoming.echoCount, target.sources.length)
+  target.firstSeenAt = firstSeenAt
+  if (incoming.credibilityTier !== undefined) {
+    target.credibilityTier =
+      target.credibilityTier !== undefined
+        ? Math.min(target.credibilityTier, incoming.credibilityTier)
+        : incoming.credibilityTier
+  }
+
+  const combinedSignals = buildBridgingSignalsFromActiveEvent(target)
+  const recomputedBridging = evaluateBridging(combinedSignals, bridgingPolicy)
+  const effectiveMergeMethod =
+    mergeMethod === 'llm_semantic'
+      ? 'llm_semantic'
+      : mergeMethod === 'canonical_url' && target.record.mergeMethod !== 'llm_semantic'
+        ? 'canonical_url'
+        : target.record.mergeMethod === 'llm_semantic'
+          ? 'llm_semantic'
+          : 'lexical_merge'
+
+  target.record = {
+    ...target.record,
+    clusterId: target.clusterId,
+    signalCount: target.signalCount,
+    echoCount: target.echoCount,
+    sources: [...target.sources],
+    primaryDomains: [...target.primaryDomains],
+    signalIds: [...target.signalIds],
+    campTags: [...target.campTags],
+    ...(target.campTags[0] ? { campTag: nonEmptyString(target.record.campTag) ?? target.campTags[0] } : {}),
+    campCounts: { ...target.campCounts },
+    campSources: { ...target.campSources },
+    mergeMethod: effectiveMergeMethod,
+    bridgingStatus: recomputedBridging.status,
+    bridgingMultiplier: recomputedBridging.multiplier,
+    isBridged: recomputedBridging.multiplier > 1,
+    ...(target.credibilityTier !== undefined ? { credibilityTier: target.credibilityTier } : {}),
+    firstSeenAt,
+    observedAt: startedAt,
+  }
+  target.dirty = true
+  incoming.absorbed = true
+}
+
+function refoldRecentIntelEvents(
+  recentEvents: ActiveIntelEvent[],
+  bridgingPolicy: BridgingPolicy,
+  startedAt: string,
+): { absorbedClusterIds: string[]; refoldedCount: number } {
+  const absorbedClusterIds: string[] = []
+  let refoldedCount = 0
+
+  for (let i = 0; i < recentEvents.length; i += 1) {
+    const target = recentEvents[i]!
+    if (target.absorbed) continue
+    const targetTitle = nonEmptyString(target.record.title) ?? target.clusterId
+
+    for (let j = i + 1; j < recentEvents.length; j += 1) {
+      const cand = recentEvents[j]!
+      if (cand.absorbed) continue
+      const candTitle = nonEmptyString(cand.record.title) ?? cand.clusterId
+
+      const sameUrl = Boolean(target.normalizedUrl && cand.normalizedUrl && target.normalizedUrl === cand.normalizedUrl)
+      if (!sameUrl) {
+        if (isPotentialContradictionPair(targetTitle, candTitle)) continue
+        const lex = isStrongCrossCycleLexicalMatch(
+          target.titleTokens,
+          cand.titleTokens,
+          target.entityKey,
+          cand.entityKey,
+        )
+        if (!lex.matched) continue
+      }
+
+      const targetSynth: ClusterableSignal = {
+        signalId: `existing:${target.clusterId}`,
+        sourceId: nonEmptyString(target.record.primarySourceId) ?? 'existing-a',
+        title: targetTitle,
+        bodyText: nonEmptyString(target.record.summary) ?? '',
+        ...(nonEmptyString(target.record.primaryUrl) ? { canonicalUrl: String(target.record.primaryUrl) } : {}),
+      }
+      const candSynth: ClusterableSignal = {
+        signalId: `existing:${cand.clusterId}`,
+        sourceId: nonEmptyString(cand.record.primarySourceId) ?? 'existing-b',
+        title: candTitle,
+        bodyText: nonEmptyString(cand.record.summary) ?? '',
+        ...(nonEmptyString(cand.record.primaryUrl) ? { canonicalUrl: String(cand.record.primaryUrl) } : {}),
+      }
+      if (!validateMergeGroup([targetSynth, candSynth]).allowed) continue
+
+      mergeActiveEventIntoTarget(
+        target,
+        cand,
+        bridgingPolicy,
+        sameUrl ? 'canonical_url' : 'lexical_merge',
+        startedAt,
+      )
+      absorbedClusterIds.push(cand.clusterId)
+      refoldedCount += 1
+    }
+
+    // Backfill bridging upgrade on any already-multi-camp event whose prior bridging was
+    // blocked by a generic plugin sourceId (e.g. `feed:feed-url`).
+    if (
+      !target.dirty &&
+      target.campTags.length >= 2 &&
+      (bridgingPolicy.declaredCamps?.length ?? 0) >= 2 &&
+      (typeof target.record.bridgingMultiplier !== 'number' || target.record.bridgingMultiplier <= 1)
+    ) {
+      const combinedSignals = buildBridgingSignalsFromActiveEvent(target)
+      const recomputed = evaluateBridging(combinedSignals, bridgingPolicy)
+      if (recomputed.multiplier > 1) {
+        target.record = {
+          ...target.record,
+          sources: [...target.sources],
+          primaryDomains: [...target.primaryDomains],
+          campSources: { ...target.campSources },
+          bridgingStatus: recomputed.status,
+          bridgingMultiplier: recomputed.multiplier,
+          isBridged: true,
+          observedAt: startedAt,
+        }
+        target.dirty = true
+      }
     }
   }
 
-  for (const sig of newSignals) {
-    if (seenIds.has(sig.signalId)) continue
-    seenIds.add(sig.signalId)
-    combined.push(sig)
-  }
-  return combined
+  return { absorbedClusterIds, refoldedCount }
 }
 
 async function confirmCrossCycleMatchesWithLlm(
@@ -1221,28 +1486,45 @@ function buildClusterEventRecord(
   const title = nonEmptyString(primary.title) ?? primary.bodyText?.slice(0, 120) ?? cluster.clusterId
   const summary = (primary.bodyText ?? '').slice(0, 500)
   const primaryUrl = cluster.attribution.resolvedPrimaryUrl ?? primary.canonicalUrl ?? primary.url
-  const primaryDomain = cluster.attribution.resolvedPrimaryDomain
+  const primaryDomain = cluster.attribution.resolvedPrimaryDomain ?? (primaryUrl ? normalizeHost(primaryUrl) ?? undefined : undefined)
   const entity =
     nonEmptyString((primary as { entity?: unknown }).entity) ??
     extractSubjectEntity(title, summary, primaryDomain ?? primary.sourceId)
+  const sourceLabel = nonEmptyString(primary.rawPayload?.streamLabel)
   const campTags: string[] = []
   const campCounts: Record<string, number> = {}
+  const campSources: Record<string, string[]> = {}
+  const primaryDomains: string[] = []
+  const resolvedSources: string[] = []
+  if (primaryDomain) primaryDomains.push(primaryDomain)
   for (const sig of cluster.signals) {
+    const sigUrl = sig.canonicalUrl ?? sig.url
+    const sigHost = sigUrl ? normalizeHost(sigUrl) ?? undefined : undefined
+    if (sigHost && !primaryDomains.includes(sigHost)) primaryDomains.push(sigHost)
+    const sigStreamId = nonEmptyString(sig.rawPayload?.streamId)
+    const pubSource = resolveDistinctPublisherSource(sig.sourceId, sigStreamId, sigHost ?? primaryDomain)
+    if (!resolvedSources.includes(pubSource)) resolvedSources.push(pubSource)
     const c = nonEmptyString(sig.campTag)
     if (!c) continue
     if (!campTags.includes(c)) campTags.push(c)
     campCounts[c] = (campCounts[c] ?? 0) + 1
+    const list = campSources[c] ?? []
+    if (!list.includes(pubSource)) list.push(pubSource)
+    campSources[c] = list
   }
   const campTag = primary.campTag ?? campTags[0]
   const credibilityTier =
     primary.credibilityTier ?? cluster.signals.find((s) => s.credibilityTier !== undefined)?.credibilityTier
   const signalIds = [...new Set(cluster.signals.map((s) => s.signalId))]
+  const effectiveSources = resolvedSources.length > 0 ? resolvedSources : cluster.sources
   return {
     clusterId: cluster.clusterId,
     title,
     ...(summary ? { summary } : {}),
     ...(primaryUrl ? { primaryUrl } : {}),
     ...(primaryDomain ? { primaryDomain } : {}),
+    ...(primaryDomains.length > 0 ? { primaryDomains } : {}),
+    ...(sourceLabel ? { sourceLabel } : {}),
     entity,
     primarySourceId: primary.sourceId,
     attributionReason: cluster.attribution.reason,
@@ -1251,15 +1533,17 @@ function buildClusterEventRecord(
     penetratedFromAggregator: cluster.attribution.penetratedFromAggregator,
     signalCount: cluster.signals.length,
     echoCount: cluster.attribution.echoCount,
-    sources: cluster.sources,
+    sources: effectiveSources,
     signalIds,
     mergeMethod: cluster.mergeMethod,
     bridgingStatus: cluster.bridging.status,
     bridgingMultiplier: cluster.bridging.multiplier,
+    isBridged: cluster.bridging.multiplier > 1,
     isBlindspot: blindspotClusterIds.has(cluster.clusterId),
     ...(campTag ? { campTag } : {}),
     ...(campTags.length > 0 ? { campTags } : {}),
     ...(Object.keys(campCounts).length > 0 ? { campCounts } : {}),
+    ...(Object.keys(campSources).length > 0 ? { campSources } : {}),
     ...(credibilityTier !== undefined ? { credibilityTier } : {}),
     firstSeenAt,
     publishedAt: primary.publishedAt ?? nowIso,
@@ -1558,6 +1842,14 @@ export async function runMiddlewareCycle(
       }
     }
 
+    // 48h active-pool backfill re-fold: merge any overlapping/cross-camp clusters already
+    // persisted in recentEvents (and upgrade legacy rows blocked by generic `feed:feed-url`).
+    const { absorbedClusterIds } =
+      recentEvents.length > 0
+        ? refoldRecentIntelEvents(recentEvents, bridgingPolicy, startedAt)
+        : { absorbedClusterIds: [] as string[] }
+    const activeRecentEvents = recentEvents.filter((ev) => !ev.absorbed)
+
     // Cross-cycle L2 folding: match newly formed clusters against trailing 48h active intel_events
     const directMatches = new Map<number, { existingIdx: number; method: 'canonical_url' | 'lexical_merge' | 'llm_semantic' }>()
     const llmBorderlineCandidates: Array<{
@@ -1569,10 +1861,10 @@ export async function runMiddlewareCycle(
       existingSummary: string
     }> = []
 
-    if (recentEvents.length > 0 && clusters.length > 0) {
+    if (activeRecentEvents.length > 0 && clusters.length > 0) {
       const recentByUrl = new Map<string, number>()
       const recentByClusterId = new Map<string, number>()
-      recentEvents.forEach((ev, idx) => {
+      activeRecentEvents.forEach((ev, idx) => {
         recentByClusterId.set(ev.clusterId, idx)
         if (ev.normalizedUrl && !recentByUrl.has(ev.normalizedUrl)) {
           recentByUrl.set(ev.normalizedUrl, idx)
@@ -1586,6 +1878,8 @@ export async function runMiddlewareCycle(
         const summary = (primary.bodyText ?? '').slice(0, 300)
         const primaryUrl = cluster.attribution.resolvedPrimaryUrl ?? primary.canonicalUrl ?? primary.url
         const normUrl = primaryUrl ? (normalizeUrlForIdentity(primaryUrl) ?? primaryUrl) : undefined
+        const primaryDomain =
+          cluster.attribution.resolvedPrimaryDomain ?? (primaryUrl ? normalizeHost(primaryUrl) ?? undefined : undefined)
 
         // 1. Exact clusterId or normalized URL match
         const byCid = recentByClusterId.get(cluster.clusterId)
@@ -1598,10 +1892,11 @@ export async function runMiddlewareCycle(
           continue
         }
 
-        // 2. Lexical / entity overlap against recent 48h clusters (with anti-over-merge guard)
+        // 2. Tightened lexical / specific-entity overlap against recent 48h clusters (with anti-over-merge guard)
         const newTokens = tokenizeForCrossCycle(title)
         const newEntityKey = normalizeEntityMatchKey(
-          extractSubjectEntity(title, summary, cluster.attribution.resolvedPrimaryDomain ?? primary.sourceId),
+          extractSubjectEntity(title, summary, primaryDomain ?? primary.sourceId),
+          primaryDomain,
         )
 
         let bestIdx = -1
@@ -1609,23 +1904,16 @@ export async function runMiddlewareCycle(
         let borderlineIdx = -1
         let borderlineScore = 0
 
-        for (let eIdx = 0; eIdx < recentEvents.length; eIdx += 1) {
-          const ev = recentEvents[eIdx]!
+        for (let eIdx = 0; eIdx < activeRecentEvents.length; eIdx += 1) {
+          const ev = activeRecentEvents[eIdx]!
           const existingTitle = nonEmptyString(ev.record.title) ?? ev.clusterId
           // Never fold a contradicting/reversing event (e.g. "cancels" vs "confirms" or price change)
           // into the prior announcement cluster — reversals must become distinct beliefs for L3.
           if (isPotentialContradictionPair(existingTitle, title)) continue
 
-          const { shared, jaccard } = tokenOverlap(newTokens, ev.titleTokens)
-          const sameEntity = Boolean(newEntityKey && ev.entityKey && newEntityKey === ev.entityKey)
+          const lex = isStrongCrossCycleLexicalMatch(newTokens, ev.titleTokens, newEntityKey, ev.entityKey)
 
-          const strongLexical =
-            jaccard >= 0.45 ||
-            (shared >= 2 && jaccard >= 0.28) ||
-            (sameEntity && shared >= 2) ||
-            (shared >= 3 && jaccard >= 0.2)
-
-          if (strongLexical) {
+          if (lex.matched) {
             const existingSynthetic: ClusterableSignal = {
               signalId: `existing:${ev.clusterId}`,
               sourceId: nonEmptyString(ev.record.primarySourceId) ?? 'existing',
@@ -1635,13 +1923,13 @@ export async function runMiddlewareCycle(
             }
             const guardCheck = validateMergeGroup([existingSynthetic, primary])
             if (!guardCheck.allowed) continue
-            const score = jaccard + shared * 0.1 + (sameEntity ? 0.15 : 0)
+            const score = lex.jaccard + lex.shared * 0.1 + (lex.sameEntity ? 0.15 : 0)
             if (score > bestScore) {
               bestScore = score
               bestIdx = eIdx
             }
-          } else if (options.llmConfig && (sameEntity || shared >= 1)) {
-            const score = jaccard + shared * 0.1 + (sameEntity ? 0.2 : 0)
+          } else if (options.llmConfig && (lex.sameEntity || lex.shared >= 2)) {
+            const score = lex.jaccard + lex.shared * 0.1 + (lex.sameEntity ? 0.2 : 0)
             if (score > borderlineScore) {
               borderlineScore = score
               borderlineIdx = eIdx
@@ -1652,7 +1940,7 @@ export async function runMiddlewareCycle(
         if (bestIdx >= 0) {
           directMatches.set(cIdx, { existingIdx: bestIdx, method: 'lexical_merge' })
         } else if (borderlineIdx >= 0 && llmBorderlineCandidates.length < 25) {
-          const ev = recentEvents[borderlineIdx]!
+          const ev = activeRecentEvents[borderlineIdx]!
           llmBorderlineCandidates.push({
             newIdx: cIdx,
             existingIdx: borderlineIdx,
@@ -1673,7 +1961,7 @@ export async function runMiddlewareCycle(
         )
         for (const [newIdx, existingIdx] of llmMatches.entries()) {
           const cluster = clusters[newIdx]!
-          const ev = recentEvents[existingIdx]!
+          const ev = activeRecentEvents[existingIdx]!
           const existingSynthetic: ClusterableSignal = {
             signalId: `existing:${ev.clusterId}`,
             sourceId: nonEmptyString(ev.record.primarySourceId) ?? 'existing',
@@ -1688,84 +1976,198 @@ export async function runMiddlewareCycle(
       }
     }
 
-    // Apply cross-cycle folds & build event records
+    // Helper: fold a newly formed cluster into an existing ActiveIntelEvent (cross-cycle or intra-cycle)
+    const foldClusterIntoActiveEvent = (
+      ev: ActiveIntelEvent,
+      c: EventCluster<ClusterableSignal>,
+      method: 'canonical_url' | 'lexical_merge' | 'llm_semantic',
+    ): Record<string, unknown> => {
+      const firstSeenAt = resolveClusterFirstSeenAt(c, ev.firstSeenAt, startedAt)
+      const newUniqueSignals = c.signals.filter((s) => !ev.signalIds.includes(s.signalId))
+      for (const s of newUniqueSignals) ev.signalIds.push(s.signalId)
+
+      let addedNewSource = false
+      for (const s of c.signals) {
+        const sigUrl = s.canonicalUrl ?? s.url
+        const sigHost = sigUrl ? normalizeHost(sigUrl) ?? undefined : undefined
+        if (sigHost && !ev.primaryDomains.includes(sigHost)) ev.primaryDomains.push(sigHost)
+        const sigStreamId = nonEmptyString(s.rawPayload?.streamId)
+        const pubSource = resolveDistinctPublisherSource(s.sourceId, sigStreamId, sigHost)
+        if (!ev.sources.includes(pubSource)) {
+          ev.sources.push(pubSource)
+          addedNewSource = true
+        }
+        const camp = nonEmptyString(s.campTag)
+        if (camp) {
+          if (!ev.campTags.includes(camp)) ev.campTags.push(camp)
+          ev.campCounts[camp] = (ev.campCounts[camp] ?? 0) + (newUniqueSignals.includes(s) ? 1 : 0)
+          if (ev.campCounts[camp] === 0) ev.campCounts[camp] = 1
+          const list = ev.campSources[camp] ?? []
+          if (!list.includes(pubSource)) list.push(pubSource)
+          ev.campSources[camp] = list
+        }
+      }
+      const cTitle = nonEmptyString(c.primary.title) ?? ''
+      for (const tok of tokenizeForCrossCycle(cTitle)) ev.titleTokens.add(tok)
+
+      const addedCount = Math.max(newUniqueSignals.length, addedNewSource ? 1 : 0)
+      ev.signalCount = Math.max(ev.signalCount + addedCount, ev.signalIds.length)
+      ev.echoCount = Math.max(ev.echoCount + addedCount, ev.sources.length)
+      ev.firstSeenAt = firstSeenAt
+      if (c.primary.credibilityTier !== undefined) {
+        ev.credibilityTier =
+          ev.credibilityTier !== undefined
+            ? Math.min(ev.credibilityTier, c.primary.credibilityTier)
+            : c.primary.credibilityTier
+      }
+
+      const combinedSignals = buildBridgingSignalsFromActiveEvent(ev)
+      const recomputedBridging = evaluateBridging(combinedSignals, bridgingPolicy)
+      const effectiveMergeMethod =
+        method === 'llm_semantic'
+          ? 'llm_semantic'
+          : method === 'canonical_url' && ev.record.mergeMethod !== 'llm_semantic'
+            ? 'canonical_url'
+            : ev.record.mergeMethod === 'llm_semantic'
+              ? 'llm_semantic'
+              : 'lexical_merge'
+
+      const updatedRecord: Record<string, unknown> = {
+        ...ev.record,
+        clusterId: ev.clusterId,
+        signalCount: ev.signalCount,
+        echoCount: ev.echoCount,
+        sources: [...ev.sources],
+        primaryDomains: [...ev.primaryDomains],
+        signalIds: [...ev.signalIds],
+        campTags: [...ev.campTags],
+        ...(ev.campTags[0] ? { campTag: nonEmptyString(ev.record.campTag) ?? ev.campTags[0] } : {}),
+        campCounts: { ...ev.campCounts },
+        campSources: { ...ev.campSources },
+        mergeMethod: effectiveMergeMethod,
+        bridgingStatus: recomputedBridging.status,
+        bridgingMultiplier: recomputedBridging.multiplier,
+        isBridged: recomputedBridging.multiplier > 1,
+        ...(ev.credibilityTier !== undefined ? { credibilityTier: ev.credibilityTier } : {}),
+        firstSeenAt,
+        observedAt: startedAt,
+      }
+      ev.record = updatedRecord
+      ev.dirty = true
+      return updatedRecord
+    }
+
+    // Apply cross-cycle & intra-cycle folds & build event records
     const clusterFirstSeenMap = new Map<string, string>()
     const clusterEffectiveIdMap = new Map<number, string>()
-    const mergedEventRecords: Record<string, unknown>[] = []
+    const newActiveEvents: ActiveIntelEvent[] = []
     const mergedExistingByClusterId = new Map<string, Record<string, unknown>>()
+
+    for (const ev of activeRecentEvents) {
+      if (ev.dirty) mergedExistingByClusterId.set(ev.clusterId, ev.record)
+    }
 
     for (let cIdx = 0; cIdx < clusters.length; cIdx += 1) {
       const c = clusters[cIdx]!
       const match = directMatches.get(cIdx)
       if (match) {
-        const ev = recentEvents[match.existingIdx]!
-        const firstSeenAt = resolveClusterFirstSeenAt(c, ev.firstSeenAt, startedAt)
-        clusterFirstSeenMap.set(ev.clusterId, firstSeenAt)
+        const ev = activeRecentEvents[match.existingIdx]!
+        const updatedRecord = foldClusterIntoActiveEvent(ev, c, match.method)
+        clusterFirstSeenMap.set(ev.clusterId, ev.firstSeenAt)
         clusterEffectiveIdMap.set(cIdx, ev.clusterId)
-
-        const newUniqueSignals = c.signals.filter((s) => !ev.signalIds.includes(s.signalId))
-        for (const s of newUniqueSignals) ev.signalIds.push(s.signalId)
-        for (const src of c.sources) {
-          if (!ev.sources.includes(src)) ev.sources.push(src)
-        }
-        for (const s of c.signals) {
-          const camp = nonEmptyString(s.campTag)
-          if (camp) {
-            if (!ev.campTags.includes(camp)) ev.campTags.push(camp)
-            ev.campCounts[camp] = (ev.campCounts[camp] ?? 0) + (newUniqueSignals.includes(s) ? 1 : 0)
-            if (ev.campCounts[camp] === 0) ev.campCounts[camp] = 1
-          }
-        }
-        const addedCount = Math.max(newUniqueSignals.length, c.signals.some((s) => !ev.sources.includes(s.sourceId)) ? 1 : 0)
-        ev.signalCount = Math.max(ev.signalCount + addedCount, ev.signalIds.length)
-        ev.echoCount = Math.max(ev.echoCount + addedCount, ev.sources.length)
-        ev.firstSeenAt = firstSeenAt
-        if (c.primary.credibilityTier !== undefined) {
-          ev.credibilityTier =
-            ev.credibilityTier !== undefined
-              ? Math.min(ev.credibilityTier, c.primary.credibilityTier)
-              : c.primary.credibilityTier
-        }
-
-        const combinedSignals = buildCombinedBridgingSignals(ev, newUniqueSignals)
-        const recomputedBridging = evaluateBridging(combinedSignals, bridgingPolicy)
-        const effectiveMergeMethod =
-          match.method === 'llm_semantic'
-            ? 'llm_semantic'
-            : match.method === 'canonical_url' && ev.record.mergeMethod !== 'llm_semantic'
-              ? 'canonical_url'
-              : ev.record.mergeMethod === 'llm_semantic'
-                ? 'llm_semantic'
-                : 'lexical_merge'
-
-        const updatedRecord: Record<string, unknown> = {
-          ...ev.record,
-          clusterId: ev.clusterId,
-          signalCount: ev.signalCount,
-          echoCount: ev.echoCount,
-          sources: [...ev.sources],
-          signalIds: [...ev.signalIds],
-          campTags: [...ev.campTags],
-          ...(ev.campTags[0] ? { campTag: nonEmptyString(ev.record.campTag) ?? ev.campTags[0] } : {}),
-          campCounts: { ...ev.campCounts },
-          mergeMethod: effectiveMergeMethod,
-          bridgingStatus: recomputedBridging.status,
-          bridgingMultiplier: recomputedBridging.multiplier,
-          ...(ev.credibilityTier !== undefined ? { credibilityTier: ev.credibilityTier } : {}),
-          firstSeenAt,
-          observedAt: startedAt,
-        }
-        ev.record = updatedRecord
-        ev.dirty = true
         mergedExistingByClusterId.set(ev.clusterId, updatedRecord)
         crossCycleFoldedCount += c.signals.length
-      } else {
-        const firstSeenAt = resolveClusterFirstSeenAt(c, existingFirstSeenByClusterId.get(c.clusterId), startedAt)
-        clusterFirstSeenMap.set(c.clusterId, firstSeenAt)
-        clusterEffectiveIdMap.set(cIdx, c.clusterId)
-        mergedEventRecords.push(buildClusterEventRecord(c, new Set(), firstSeenAt, startedAt))
+        continue
       }
+
+      // Intra-cycle lexical fold: check against earlier new clusters created in this same cycle
+      // (catches cross-camp / multi-publisher coverage of the same story when running deterministically).
+      const primary = c.primary
+      const title = nonEmptyString(primary.title) ?? primary.bodyText?.slice(0, 120) ?? c.clusterId
+      const summary = (primary.bodyText ?? '').slice(0, 300)
+      const primaryUrl = c.attribution.resolvedPrimaryUrl ?? primary.canonicalUrl ?? primary.url
+      const normUrl = primaryUrl ? (normalizeUrlForIdentity(primaryUrl) ?? primaryUrl) : undefined
+      const primaryDomain =
+        c.attribution.resolvedPrimaryDomain ?? (primaryUrl ? normalizeHost(primaryUrl) ?? undefined : undefined)
+      const newTokens = tokenizeForCrossCycle(title)
+      const newEntityKey = normalizeEntityMatchKey(
+        extractSubjectEntity(title, summary, primaryDomain ?? primary.sourceId),
+        primaryDomain,
+      )
+
+      let intraMatch: { ev: ActiveIntelEvent; method: 'canonical_url' | 'lexical_merge' } | null = null
+      for (const existingNew of newActiveEvents) {
+        const existingTitle = nonEmptyString(existingNew.record.title) ?? existingNew.clusterId
+        const sameUrl = Boolean(normUrl && existingNew.normalizedUrl && normUrl === existingNew.normalizedUrl)
+        if (!sameUrl) {
+          if (isPotentialContradictionPair(existingTitle, title)) continue
+          const lex = isStrongCrossCycleLexicalMatch(
+            newTokens,
+            existingNew.titleTokens,
+            newEntityKey,
+            existingNew.entityKey,
+          )
+          if (!lex.matched) continue
+        }
+        const existingSynthetic: ClusterableSignal = {
+          signalId: `new:${existingNew.clusterId}`,
+          sourceId: nonEmptyString(existingNew.record.primarySourceId) ?? 'new',
+          title: existingTitle,
+          bodyText: nonEmptyString(existingNew.record.summary) ?? '',
+          ...(nonEmptyString(existingNew.record.primaryUrl) ? { canonicalUrl: String(existingNew.record.primaryUrl) } : {}),
+        }
+        if (!validateMergeGroup([existingSynthetic, primary]).allowed) continue
+        intraMatch = { ev: existingNew, method: sameUrl ? 'canonical_url' : 'lexical_merge' }
+        break
+      }
+
+      if (intraMatch) {
+        foldClusterIntoActiveEvent(intraMatch.ev, c, intraMatch.method)
+        clusterFirstSeenMap.set(intraMatch.ev.clusterId, intraMatch.ev.firstSeenAt)
+        clusterEffectiveIdMap.set(cIdx, intraMatch.ev.clusterId)
+        crossCycleFoldedCount += c.signals.length
+        continue
+      }
+
+      const firstSeenAt = resolveClusterFirstSeenAt(c, existingFirstSeenByClusterId.get(c.clusterId), startedAt)
+      clusterFirstSeenMap.set(c.clusterId, firstSeenAt)
+      clusterEffectiveIdMap.set(cIdx, c.clusterId)
+      const rec = buildClusterEventRecord(c, new Set(), firstSeenAt, startedAt)
+      const campTags = Array.isArray(rec.campTags) ? (rec.campTags as string[]) : []
+      const campCounts = isPlainObject(rec.campCounts) ? { ...(rec.campCounts as Record<string, number>) } : {}
+      const campSources = isPlainObject(rec.campSources)
+        ? Object.fromEntries(
+            Object.entries(rec.campSources as Record<string, string[]>).map(([k, v]) => [k, [...v]]),
+          )
+        : {}
+      const primaryDomains = Array.isArray(rec.primaryDomains) ? [...(rec.primaryDomains as string[])] : []
+      const sources = Array.isArray(rec.sources) ? [...(rec.sources as string[])] : [primary.sourceId]
+      const signalIds = Array.isArray(rec.signalIds) ? [...(rec.signalIds as string[])] : [primary.signalId]
+      newActiveEvents.push({
+        clusterId: c.clusterId,
+        record: rec,
+        ...(normUrl ? { normalizedUrl: normUrl } : {}),
+        ...(primaryDomain ? { primaryDomain } : {}),
+        primaryDomains,
+        ...(newEntityKey ? { entityKey: newEntityKey } : {}),
+        titleTokens: newTokens,
+        sources,
+        campTags,
+        campCounts,
+        campSources,
+        signalIds,
+        signalCount: c.signals.length,
+        echoCount: c.attribution.echoCount,
+        firstSeenAt,
+        publishedAt: primary.publishedAt ?? startedAt,
+        ...(parseCredibilityTier(rec.credibilityTier) !== undefined
+          ? { credibilityTier: parseCredibilityTier(rec.credibilityTier) }
+          : {}),
+        dirty: true,
+      })
     }
+
+    const mergedEventRecords = newActiveEvents.map((ev) => ev.record)
 
     // L4: blindspot detection across the active 48h event pool (fresh <= 72h events covered exclusively by 1 camp)
     const allEventRecordsToWrite = [...mergedExistingByClusterId.values(), ...mergedEventRecords]
@@ -1773,7 +2175,7 @@ export async function runMiddlewareCycle(
     if (declaredCamps.length >= 2) {
       const blindspotCutoffMs = startedMs - BLINDSPOT_MAX_AGE_HOURS * 3_600_000
       const poolById = new Map<string, Record<string, unknown>>()
-      for (const ev of recentEvents) poolById.set(ev.clusterId, ev.record)
+      for (const ev of activeRecentEvents) poolById.set(ev.clusterId, ev.record)
       for (const rec of allEventRecordsToWrite) {
         const cid = nonEmptyString(rec.clusterId)
         if (cid) poolById.set(cid, rec)
@@ -1784,30 +2186,36 @@ export async function runMiddlewareCycle(
         return pubMs === null || pubMs >= blindspotCutoffMs
       })
 
-      const poolEventsForDetector = freshPoolRecords.map((rec) => {
-        const campCounts: Record<string, number> = {}
-        if (isPlainObject(rec.campCounts)) {
-          for (const [k, v] of Object.entries(rec.campCounts)) {
-            if (typeof v === 'number' && Number.isFinite(v) && v > 0) campCounts[k] = v
+      const poolEventsForDetector = freshPoolRecords
+        .filter((rec) => {
+          const title = nonEmptyString(rec.title) ?? ''
+          const summary = nonEmptyString(rec.summary) ?? ''
+          return !isRoutineSecFiling({ title, summary })
+        })
+        .map((rec) => {
+          const campCounts: Record<string, number> = {}
+          if (isPlainObject(rec.campCounts)) {
+            for (const [k, v] of Object.entries(rec.campCounts)) {
+              if (typeof v === 'number' && Number.isFinite(v) && v > 0) campCounts[k] = v
+            }
           }
-        }
-        if (Object.keys(campCounts).length === 0) {
-          const tags = Array.isArray(rec.campTags)
-            ? rec.campTags.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
-            : nonEmptyString(rec.campTag)
-              ? [nonEmptyString(rec.campTag)!]
-              : []
-          const sigCount = typeof rec.signalCount === 'number' && rec.signalCount > 0 ? rec.signalCount : 1
-          if (tags.length === 1) campCounts[tags[0]!] = sigCount
-          else for (const t of tags) campCounts[t] = 1
-        }
-        return {
-          eventId: nonEmptyString(rec.clusterId) ?? 'unknown',
-          title: nonEmptyString(rec.title) ?? nonEmptyString(rec.clusterId) ?? 'Untitled',
-          campCounts,
-          signalCount: typeof rec.signalCount === 'number' ? rec.signalCount : 1,
-        }
-      })
+          if (Object.keys(campCounts).length === 0) {
+            const tags = Array.isArray(rec.campTags)
+              ? rec.campTags.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+              : nonEmptyString(rec.campTag)
+                ? [nonEmptyString(rec.campTag)!]
+                : []
+            const sigCount = typeof rec.signalCount === 'number' && rec.signalCount > 0 ? rec.signalCount : 1
+            if (tags.length === 1) campCounts[tags[0]!] = sigCount
+            else for (const t of tags) campCounts[t] = 1
+          }
+          return {
+            eventId: nonEmptyString(rec.clusterId) ?? 'unknown',
+            title: nonEmptyString(rec.title) ?? nonEmptyString(rec.clusterId) ?? 'Untitled',
+            campCounts,
+            signalCount: typeof rec.signalCount === 'number' ? rec.signalCount : 1,
+          }
+        })
 
       blindspots = detectBlindspots(poolEventsForDetector, {
         declaredCamps,
@@ -1818,11 +2226,14 @@ export async function runMiddlewareCycle(
         if (b.eventId) blindspotClusterIds.add(b.eventId)
       }
 
-      // Also include high-signal fresh Tier-1 single-camp events (covered exclusively by 1 declared camp, 0 by others)
+      // Also include high-signal fresh Tier-1 single-camp events (excluding routine SEC Form 3/4/5/6-K)
       const declaredSet = new Set(declaredCamps)
       for (const rec of freshPoolRecords) {
         const cid = nonEmptyString(rec.clusterId)
         if (!cid || blindspotClusterIds.has(cid)) continue
+        const title = nonEmptyString(rec.title) ?? cid
+        const summary = nonEmptyString(rec.summary) ?? ''
+        if (isRoutineSecFiling({ title, summary })) continue
         const tier = parseCredibilityTier(rec.credibilityTier)
         if (tier !== 1) continue
         const tags = Array.isArray(rec.campTags)
@@ -1834,7 +2245,6 @@ export async function runMiddlewareCycle(
         const leadingCamp = tags[0]!
         const silentCamps = declaredCamps.filter((c) => c !== leadingCamp)
         if (silentCamps.length === 0) continue
-        const title = nonEmptyString(rec.title) ?? cid
         const campCounts: Record<string, number> = {}
         for (const c of declaredCamps) campCounts[c] = c === leadingCamp ? (typeof rec.signalCount === 'number' ? rec.signalCount : 1) : 0
         blindspotClusterIds.add(cid)
@@ -1859,12 +2269,33 @@ export async function runMiddlewareCycle(
 
     const eventRecords = allEventRecordsToWrite
 
-    if (knowledge && !dryRun && eventRecords.length > 0) {
-      const writeRes = knowledge.schemas.writeRecords(INTEL_EVENTS_SCHEMA_ID, eventRecords, {
-        sourceId: 'middleware:cycle',
-        observedAt: startedAt,
-      })
-      recordsWritten += writeRes.inserted + writeRes.updated + writeRes.versioned
+    if (knowledge && !dryRun && (eventRecords.length > 0 || absorbedClusterIds.length > 0)) {
+      if (eventRecords.length > 0) {
+        if (!knowledge.schemas.getSchema(INTEL_EVENTS_SCHEMA_ID)) {
+          knowledge.schemas.registerSchema({
+            schemaId: INTEL_EVENTS_SCHEMA_ID,
+            name: 'Intelligence Events',
+            description: 'Deduplicated L2/L4 intelligence event clusters produced by Stream middleware cycles.',
+            primaryKey: 'clusterId',
+            updatePolicy: 'upsert',
+            jsonSchema: INTEL_EVENTS_JSON_SCHEMA,
+          })
+        }
+        const writeRes = knowledge.schemas.writeRecords(INTEL_EVENTS_SCHEMA_ID, eventRecords, {
+          sourceId: 'middleware:cycle',
+          observedAt: startedAt,
+        })
+        recordsWritten += writeRes.inserted + writeRes.updated + writeRes.versioned
+      }
+
+      if (absorbedClusterIds.length > 0) {
+        const softDeleteStmt = knowledge.db.prepare(
+          `UPDATE knowledge_records SET deleted_at = ? WHERE schema_id = ? AND record_key = ? AND deleted_at IS NULL`,
+        )
+        for (const absorbedId of absorbedClusterIds) {
+          softDeleteStmt.run(startedAt, INTEL_EVENTS_SCHEMA_ID, absorbedId)
+        }
+      }
 
       for (let cIdx = 0; cIdx < clusters.length; cIdx += 1) {
         const cluster = clusters[cIdx]!

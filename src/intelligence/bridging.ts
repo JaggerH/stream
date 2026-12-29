@@ -180,6 +180,72 @@ export function resolveBridgingPolicy(policy: BridgingPolicy = {}): ResolvedBrid
   }
 }
 
+const GENERIC_BRIDGING_SOURCE_ID_RE =
+  /^(?:(?:@[\w-]+\/)?(?:feed|rss|rsshub|stream)(?:[:/](?:feed-url|catalog-diff|generic-feed|rss|rsshub|unknown))?|feed-url|catalog-diff|generic-feed|rss|rsshub|unknown|prior)$/i
+
+/** Returns true when a sourceId is a shared generic adapter/plugin identifier rather than a specific publisher/stream. */
+export function isGenericBridgingSourceId(raw: string | undefined | null): boolean {
+  if (typeof raw !== 'string') return true
+  const trimmed = raw.trim()
+  if (!trimmed) return true
+  return GENERIC_BRIDGING_SOURCE_ID_RE.test(trimmed)
+}
+
+function extractBridgingHost(raw: unknown): string | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null
+  try {
+    const parsed = new URL(raw.trim())
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      const host = parsed.hostname.toLowerCase().replace(/^www\./, '').replace(/\.$/, '')
+      return host || null
+    }
+  } catch {
+    // ignore invalid URLs
+  }
+  return null
+}
+
+function resolveDistinctSourceKey(signal: BridgingSignal, index: number): string {
+  const rawSourceId = typeof signal.sourceId === 'string' ? signal.sourceId.trim() : ''
+  if (rawSourceId && !isGenericBridgingSourceId(rawSourceId)) {
+    return rawSourceId.toLowerCase()
+  }
+
+  const extra = signal as Record<string, unknown>
+  const rawPayload =
+    extra.rawPayload && typeof extra.rawPayload === 'object'
+      ? (extra.rawPayload as Record<string, unknown>)
+      : null
+  const streamId =
+    (typeof extra.streamId === 'string' && extra.streamId.trim()) ||
+    (typeof rawPayload?.streamId === 'string' && rawPayload.streamId.trim()) ||
+    ''
+  if (streamId && !isGenericBridgingSourceId(streamId)) {
+    return streamId.toLowerCase()
+  }
+
+  const rawPrimaryDomain =
+    typeof extra.primaryDomain === 'string'
+      ? extra.primaryDomain.trim().toLowerCase().replace(/^www\./, '').replace(/\.$/, '')
+      : ''
+  const domain =
+    rawPrimaryDomain ||
+    extractBridgingHost(extra.canonicalUrl) ||
+    extractBridgingHost(extra.url) ||
+    ''
+  if (domain) {
+    return `domain:${domain}`
+  }
+
+  if (rawSourceId) {
+    return rawSourceId.toLowerCase()
+  }
+  if (typeof signal.signalId === 'string' && signal.signalId.trim()) {
+    return `sig:${signal.signalId.trim()}`
+  }
+  return `idx:${index}`
+}
+
 /** Extract the declared-camp token from a signal, accepting `camp`, `campTag`, `camp_tag`. */
 export function extractSignalCamp(signal: BridgingSignal): string | null {
   const raw = signal.camp ?? signal.campTag ?? signal.camp_tag
@@ -311,12 +377,7 @@ export function evaluateBridging(
       if (bucket.seenIds.has(signal.signalId)) continue
       bucket.seenIds.add(signal.signalId)
     }
-    const sourceKey =
-      typeof signal.sourceId === 'string' && signal.sourceId.trim()
-        ? signal.sourceId.trim().toLowerCase()
-        : typeof signal.signalId === 'string' && signal.signalId.trim()
-          ? `sig:${signal.signalId.trim()}`
-          : `idx:${i}`
+    const sourceKey = resolveDistinctSourceKey(signal, i)
     bucket.sources.add(sourceKey)
     bucket.samples += 1
     bucket.ratios.push(signalApproval(signal))

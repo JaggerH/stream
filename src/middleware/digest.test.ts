@@ -9,7 +9,11 @@ import { parseCliArgs } from '../install/cli.ts'
 import { runDigestCommand } from '../install/middleware-cli.ts'
 import { KnowledgeMiddlewareStore } from '../knowledge/index.ts'
 import { detectCrossDayContradictions } from './contradiction.ts'
-import { buildDailyDigest, renderDailyDigestMarkdown } from './digest.ts'
+import {
+  buildDailyDigest,
+  buildGuaranteedSummary,
+  renderDailyDigestMarkdown,
+} from './digest.ts'
 import {
   PRIMARY_EVENT_CARDS_JSON_SCHEMA,
   PRIMARY_EVENT_CARDS_SCHEMA_ID,
@@ -328,5 +332,253 @@ describe('daily >=95% compression digest + firstSeenAt lead-time ledger', () => 
     expect(digest.blindspotCard).not.toBeNull()
     expect(digest.blindspotCard!.id).toBe('evt-fresh-empty-summary')
     expect(digest.blindspotCard!.summary.trim().length).toBeGreaterThan(0)
+  })
+
+  it('M5.2 Fix 1: hard-filters off-topic generalist essays out of Top 8 when on-track candidates exist', () => {
+    const nowIso = '2026-12-29T12:00:00.000Z'
+
+    const offTopicEssays = [
+      {
+        clusterId: 'off-1',
+        title: 'Cutting the digital cord: why families are taking weekend retreats',
+        summary: 'A personal essay about disconnecting from smartphones during summer vacations.',
+        primaryUrl: 'https://general.example.com/digital-cord',
+        primaryDomain: 'general.example.com',
+        primarySourceId: 'ws-media',
+        campTag: 'wall_street_media',
+        credibilityTier: 1,
+        signalCount: 8,
+        echoCount: 8,
+        publishedAt: '2026-12-29T11:00:00.000Z',
+        firstSeenAt: '2026-12-29T11:00:00.000Z',
+        observedAt: '2026-12-29T11:30:00.000Z',
+      },
+      {
+        clusterId: 'off-2',
+        title: 'Cuban drones spotted near coastal fishing villages',
+        summary: 'Local maritime patrol observers report recreational drone flights near the harbor.',
+        primaryUrl: 'https://general.example.com/cuban-drones',
+        primaryDomain: 'general.example.com',
+        primarySourceId: 'ws-media',
+        campTag: 'wall_street_media',
+        credibilityTier: 1,
+        signalCount: 7,
+        echoCount: 7,
+        publishedAt: '2026-12-29T11:05:00.000Z',
+        firstSeenAt: '2026-12-29T11:05:00.000Z',
+        observedAt: '2026-12-29T11:35:00.000Z',
+      },
+      {
+        clusterId: 'off-3',
+        title: "'Metropolis' movie classic returns to art-house theaters",
+        summary: 'Film historians celebrate the restored silent cinema masterpiece with live orchestra.',
+        primaryUrl: 'https://critic.example.com/metropolis-classic',
+        primaryDomain: 'critic.example.com',
+        primarySourceId: 'critic-feed',
+        campTag: 'skeptical_critic',
+        credibilityTier: 1,
+        signalCount: 6,
+        echoCount: 6,
+        publishedAt: '2026-12-29T11:10:00.000Z',
+        firstSeenAt: '2026-12-29T11:10:00.000Z',
+        observedAt: '2026-12-29T11:40:00.000Z',
+      },
+      {
+        clusterId: 'off-4',
+        title: 'Is talking to yourself madness? Psychologists weigh in',
+        summary: 'Behavioral researchers explain why self-directed speech can help everyday focus.',
+        primaryUrl: 'https://magazine.example.com/talking-to-yourself',
+        primaryDomain: 'magazine.example.com',
+        primarySourceId: 'untagged-mag',
+        credibilityTier: 1,
+        signalCount: 6,
+        echoCount: 6,
+        publishedAt: '2026-12-29T11:15:00.000Z',
+        firstSeenAt: '2026-12-29T11:15:00.000Z',
+        observedAt: '2026-12-29T11:45:00.000Z',
+      },
+    ]
+
+    const onTrackHeadlines = [
+      'Semiconductor Foundry Expands 2nm Wafer Lithography Capacity For GPUs',
+      'Hyperscaler Raises Datacenter Capex Guidance To $95B For Liquid Cooling',
+      'Open-Source Reasoning Model Cuts Inference Token Pricing By Half',
+      'Photonic Interconnect Startup Closes $140M Series B Venture Round',
+      'HBM4 Memory Supply Tightens Across Cloud Accelerator Clusters',
+      'Nuclear Utility Signs 500MW Substation Power Agreement For Compute Campus',
+      'Autonomous Robotics Lab Unveils Tactile Warehouse Manipulation Policy',
+      'Compiler Kernel Runtime Delivers 2.4x Faster Quantized LLM Decoding',
+    ]
+    const onTrackStories = onTrackHeadlines.map((title, idx) => ({
+      clusterId: `on-${idx + 1}`,
+      title,
+      summary: `Substantive industry briefing covering ${title.toLowerCase()} with verified supply-chain and capital metrics.`,
+      primaryUrl: `https://semi${idx + 1}.example.com/story-${idx + 1}`,
+      primaryDomain: `semi${idx + 1}.example.com`,
+      primarySourceId: `semi-${idx + 1}`,
+      campTag: idx % 2 === 0 ? 'supply_chain' : 'wall_street_media',
+      credibilityTier: 2,
+      signalCount: 1,
+      echoCount: 1,
+      publishedAt: '2026-12-29T09:00:00.000Z',
+      firstSeenAt: '2026-12-29T09:00:00.000Z',
+      observedAt: '2026-12-29T10:00:00.000Z',
+    }))
+
+    store.schemas.writeRecords('intel_events', [...offTopicEssays, ...onTrackStories], {
+      observedAt: '2026-12-29T11:45:00.000Z',
+    })
+
+    const digest = buildDailyDigest(store, { hours: 24, limit: 8, nowIso })
+    expect(digest.cards).toHaveLength(8)
+    expect(digest.cards.every((c) => c.onTrack)).toBe(true)
+    expect(digest.cards.every((c) => c.relevanceScore > 0)).toBe(true)
+    const titles = digest.cards.map((c) => c.title).join(' | ')
+    expect(titles).not.toContain('Cutting the digital cord')
+    expect(titles).not.toContain('Cuban drones')
+    expect(titles).not.toContain('Metropolis')
+    expect(titles).not.toContain('talking to yourself')
+  })
+
+  it('M5.2 Fix 2: retroactively enriches bare SEC titles/summaries and excludes routine Form 4/6-K from blindspotCard', () => {
+    const nowIso = '2026-12-29T12:00:00.000Z'
+
+    store.schemas.writeRecords(
+      'intel_events',
+      [
+        {
+          clusterId: 'sec-form4-bare',
+          title: '4 - Statement of changes in beneficial ownership of securities',
+          summary: '0001046179-26-000886 2026-12-28 https://www.sec.gov/Archives/edgar/data/1046179/000104617926000886/0001046179-26-000886-index.htm',
+          primaryUrl: 'https://www.sec.gov/Archives/edgar/data/1046179/000104617926000886/0001046179-26-000886-index.htm',
+          primaryDomain: 'sec.gov',
+          sourceLabel: 'ACME SEMICONDUCTOR CORP (0001046179) (Filer)',
+          primarySourceId: 'sec-edgar-acme',
+          campTag: 'regulator_sec',
+          credibilityTier: 1,
+          isBlindspot: true,
+          signalCount: 5,
+          echoCount: 5,
+          publishedAt: '2026-12-28T20:00:00.000Z',
+          firstSeenAt: '2026-12-29T08:00:00.000Z',
+          observedAt: '2026-12-29T11:00:00.000Z',
+        },
+        {
+          clusterId: 'sec-6k-bare',
+          title: '6-K - Report of foreign issuer',
+          summary: 'Acc-no: 0001046179-26-000887 https://www.sec.gov/Archives/edgar/data/1046179/000104617926000887/index.htm',
+          primaryUrl: 'https://www.sec.gov/Archives/edgar/data/1046179/000104617926000887/index.htm',
+          primaryDomain: 'sec.gov',
+          primarySourceId: 'sec-edgar-cik',
+          campTag: 'regulator_sec',
+          credibilityTier: 1,
+          isBlindspot: true,
+          signalCount: 4,
+          echoCount: 4,
+          publishedAt: '2026-12-28T21:00:00.000Z',
+          firstSeenAt: '2026-12-29T08:30:00.000Z',
+          observedAt: '2026-12-29T11:05:00.000Z',
+        },
+        {
+          clusterId: 'real-blindspot-8k',
+          title: 'GridPower Corp Announces $2B Datacenter Nuclear PPA In Form 8-K',
+          summary: 'GridPower Corp disclosed a twenty-year dedicated nuclear power purchase agreement supplying 600MW to hyperscale AI clusters.',
+          primaryUrl: 'https://gridpower.example.com/releases/nuclear-ppa',
+          primaryDomain: 'gridpower.example.com',
+          primarySourceId: 'energy-wire',
+          campTag: 'energy_infra',
+          credibilityTier: 1,
+          isBlindspot: true,
+          signalCount: 2,
+          echoCount: 2,
+          publishedAt: '2026-12-29T06:00:00.000Z',
+          firstSeenAt: '2026-12-29T06:30:00.000Z',
+          observedAt: '2026-12-29T10:30:00.000Z',
+        },
+      ],
+      { observedAt: '2026-12-29T11:05:00.000Z' },
+    )
+
+    const digest = buildDailyDigest(store, { hours: 24, limit: 8, nowIso })
+    const form4Card = digest.cards.find((c) => c.id === 'sec-form4-bare')!
+    expect(form4Card).toBeDefined()
+    expect(form4Card.title).toBe('[ACME SEMICONDUCTOR CORP] 4 - Statement of changes in beneficial ownership of securities')
+    expect(form4Card.summary).not.toContain('https://www.sec.gov/Archives/')
+    expect(form4Card.summary.length).toBeGreaterThanOrEqual(35)
+
+    const sixKCard = digest.cards.find((c) => c.id === 'sec-6k-bare')!
+    expect(sixKCard).toBeDefined()
+    expect(sixKCard.title).toContain('[SEC CIK 1046179]')
+    expect(sixKCard.summary).not.toContain('https://www.sec.gov/Archives/')
+
+    // blindspotCard MUST skip routine Form 4 and Form 6-K and select the substantive GridPower 8-K event
+    expect(digest.blindspotCard).not.toBeNull()
+    expect(digest.blindspotCard!.id).toBe('real-blindspot-8k')
+  })
+
+  it('M5.2 Fix 3: prevents over-merging unrelated articles sharing generic tokens (AI/Taiwan/2026) and rejects stub summaries like Credit: DIGITIMES', () => {
+    const nowIso = '2026-12-29T12:00:00.000Z'
+
+    // Direct unit check on buildGuaranteedSummary rejecting 17-char photo credit stub
+    const fixedStub = buildGuaranteedSummary(
+      { summary: 'Credit: DIGITIMES', publishedAt: '2026-12-29T08:00:00.000Z' },
+      {
+        title: 'Foundry Consortium Unveils Gel-State Battery Packaging Line',
+        primaryDomain: 'supply.example.com',
+        sourceSchema: 'intel_events',
+      },
+    )
+    expect(fixedStub).not.toMatch(/^Credit:/i)
+    expect(fixedStub.length).toBeGreaterThanOrEqual(35)
+
+    store.schemas.writeRecords(
+      'intel_events',
+      [
+        {
+          clusterId: 'unrelated-1',
+          title: 'Foxconn unveils gel-state battery technology in Taiwan AI push 2026',
+          summary: 'Credit: DIGITIMES',
+          primaryUrl: 'https://supply.example.com/news/gel-state-battery',
+          primaryDomain: 'supply.example.com',
+          entity: 'supply.example.com',
+          primarySourceId: 'supply-feed',
+          campTag: 'supply_chain',
+          credibilityTier: 2,
+          signalCount: 1,
+          echoCount: 1,
+          publishedAt: '2026-12-29T08:00:00.000Z',
+          firstSeenAt: '2026-12-29T08:00:00.000Z',
+          observedAt: '2026-12-29T10:00:00.000Z',
+        },
+        {
+          clusterId: 'unrelated-2',
+          title: 'Taiwan tech firms see record AI listings in 2026 capital markets',
+          summary: 'Photo: Archive',
+          primaryUrl: 'https://supply.example.com/news/record-ai-listings',
+          primaryDomain: 'supply.example.com',
+          entity: 'supply.example.com',
+          primarySourceId: 'supply-feed',
+          campTag: 'supply_chain',
+          credibilityTier: 2,
+          signalCount: 1,
+          echoCount: 1,
+          publishedAt: '2026-12-29T08:30:00.000Z',
+          firstSeenAt: '2026-12-29T08:30:00.000Z',
+          observedAt: '2026-12-29T10:15:00.000Z',
+        },
+      ],
+      { observedAt: '2026-12-29T10:15:00.000Z' },
+    )
+
+    const digest = buildDailyDigest(store, { hours: 24, limit: 8, nowIso })
+    // Must stay 2 distinct consolidated events, NEVER collapsed into a mega-cluster!
+    expect(digest.stats.rawEventCount).toBe(2)
+    expect(digest.stats.consolidatedEventCount).toBe(2)
+    expect(digest.cards).toHaveLength(2)
+    for (const card of digest.cards) {
+      expect(card.mergedCount).toBe(1)
+      expect(card.summary.length).toBeGreaterThanOrEqual(35)
+      expect(card.summary).not.toMatch(/^(?:Credit|Photo):/i)
+    }
   })
 })

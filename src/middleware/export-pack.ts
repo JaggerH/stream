@@ -376,11 +376,20 @@ function collectPrimaryCapitalRows(
     return true
   }
 
+  const byCompanyHighestPrio = new Map<string, number>()
+
   const upsertRow = (row: PrimaryCapitalBetRow, priority: number): void => {
-    const key = `${row.investor.toLowerCase()}::${normalizeCompanyGroupKey(row.company)}`
+    const companyKey = normalizeCompanyGroupKey(row.company)
+    // Skip lower-priority raw portfolio rows when an enriched primary_event_card already exists
+    // for the same normalized company (even if investor label differs from monitorId).
+    if (priority === 1 && (byCompanyHighestPrio.get(companyKey) ?? 0) >= 3) {
+      return
+    }
+    const key = `${row.investor.toLowerCase()}::${companyKey}`
     const existing = byKey.get(key)
     if (!existing) {
       byKey.set(key, row)
+      byCompanyHighestPrio.set(companyKey, Math.max(byCompanyHighestPrio.get(companyKey) ?? 0, priority))
       return
     }
     const existingPrio =
@@ -394,6 +403,7 @@ function collectPrimaryCapitalRows(
         ...row,
         date: row.date < existing.date ? row.date : existing.date,
       })
+      byCompanyHighestPrio.set(companyKey, Math.max(byCompanyHighestPrio.get(companyKey) ?? 0, priority))
     }
   }
 
@@ -403,7 +413,17 @@ function collectPrimaryCapitalRows(
     for (const r of rows) {
       const d = r.data
       if (!passesRelevanceAndAmount(d)) continue
-      const realDate = pickFirstValidIsoDate([d.eventDate, d.filingDate, d.firstSeenAt, r.observedAt])
+      const realDate = pickFirstValidIsoDate([
+        d.eventDate,
+        d.event_date,
+        d.filingDate,
+        d.filing_date,
+        d.publishedAt,
+        d.published_at,
+        d.firstSeenAt,
+        d.observedAt,
+        r.observedAt,
+      ])
       if (!dateWithinRange(realDate, cutoffMs, nowMs)) continue
       const cleanUrl = nonEmptyString(d.companyUrl) ? sanitizeUrl(String(d.companyUrl)) : null
       const investor = sanitizePublicText(nonEmptyString(d.investor) ?? nonEmptyString(d.sourceMonitorId) ?? 'Monitor')
@@ -447,15 +467,16 @@ function collectPrimaryCapitalRows(
             nonEmptyString(d.company) ??
             nonEmptyString(d.issuer) ??
             nonEmptyString(d.entityName) ??
+            nonEmptyString(d.entity_name) ??
             nonEmptyString(d.title) ??
             r.recordKey,
         )
         const groupKey = normalizeCompanyGroupKey(
           nonEmptyString(d.issuer_norm) ?? nonEmptyString(d.issuerNorm) ?? companyDisplay,
         )
-        const reportDate = pickFirstValidIsoDate([d.reportDate, d.report_date, d.filingDate, d.filedAt, d.firstSeenAt, r.observedAt])
+        const reportDate = pickFirstValidIsoDate([d.reportDate, d.report_date, d.filingDate, d.filing_date, d.filedAt, d.filed_at, d.firstSeenAt, r.observedAt])
         if (!reportDate) continue
-        const filingDate = pickFirstValidIsoDate([d.filingDate, d.filedAt, d.filing_date]) ?? undefined
+        const filingDate = pickFirstValidIsoDate([d.filingDate, d.filedAt, d.filing_date, d.filed_at]) ?? undefined
         const firstSeenAt = pickFirstValidIsoDate([d.firstSeenAt]) ?? undefined
         const point: NportQuarterPoint = {
           reportDate: reportDate.slice(0, 10),
@@ -475,13 +496,46 @@ function collectPrimaryCapitalRows(
         continue
       }
 
-      const realDate = pickFirstValidIsoDate([d.filingDate, d.filedAt, d.reportDate, d.firstSeenAt, r.observedAt])
+      const realDate = pickFirstValidIsoDate([
+        d.filingDate,
+        d.filing_date,
+        d.filedAt,
+        d.filed_at,
+        d.publishedAt,
+        d.published_at,
+        d.reportDate,
+        d.report_date,
+        d.firstSeenAt,
+        r.observedAt,
+      ])
       if (!dateWithinRange(realDate, cutoffMs, nowMs)) continue
       const company = sanitizePublicText(
-        nonEmptyString(d.company) ?? nonEmptyString(d.issuer) ?? nonEmptyString(d.entityName) ?? nonEmptyString(d.title) ?? r.recordKey,
+        nonEmptyString(d.company) ??
+          nonEmptyString(d.companyName) ??
+          nonEmptyString(d.company_name) ??
+          nonEmptyString(d.issuer) ??
+          nonEmptyString(d.issuerName) ??
+          nonEmptyString(d.issuer_name) ??
+          nonEmptyString(d.entityName) ??
+          nonEmptyString(d.entity_name) ??
+          nonEmptyString(d.title) ??
+          r.recordKey,
       )
-      const formLabel = sanitizePublicText(nonEmptyString(d.investor) ?? nonEmptyString(d.form) ?? nonEmptyString(d.filingType) ?? 'SEC Filing')
-      const roundAndAmount = sanitizePublicText(nonEmptyString(d.roundAndAmount) ?? nonEmptyString(d.amount) ?? '未披露')
+      const formLabel = sanitizePublicText(
+        nonEmptyString(d.investor) ??
+          nonEmptyString(d.form) ??
+          nonEmptyString(d.formType) ??
+          nonEmptyString(d.form_type) ??
+          nonEmptyString(d.filingType) ??
+          nonEmptyString(d.filing_type) ??
+          'SEC Filing',
+      )
+      const numericAmt = extractAmountUsd(d)
+      const roundAndAmount = sanitizePublicText(
+        nonEmptyString(d.roundAndAmount) ??
+          nonEmptyString(d.amount) ??
+          (numericAmt !== null && numericAmt > 0 ? formatUsdCompact(numericAmt) : '未披露'),
+      )
       const plainSummaryZh = sanitizePublicText(
         nonEmptyString(d.plainSummaryZh) ??
           nonEmptyString(d.summary) ??
@@ -581,14 +635,24 @@ function collectPrimaryCapitalRows(
     }
   }
 
-  // 3. primary_portfolios (raw catalog additions if not yet enriched)
+  // 3. primary_portfolios (raw catalog additions ONLY — exclude baseline dumps and non-addition diffs)
   if (knowledge.schemas.getSchema('primary_portfolios')) {
     const rows = knowledge.schemas.queryRecords('primary_portfolios', { limit: 2000, sortDir: 'desc' })
     for (const r of rows) {
       const d = r.data
       if (!passesRelevanceAndAmount(d)) continue
-      if (nonEmptyString(d.action) && d.action !== 'added') continue
-      const realDate = pickFirstValidIsoDate([d.eventDate, d.firstSeenAt, d.observedAt, r.observedAt])
+      if (d.isBaseline === true || d.baseline === true || d.is_baseline === true) continue
+      const action = nonEmptyString(d.action)?.toLowerCase()
+      if (action !== 'added') continue
+      const realDate = pickFirstValidIsoDate([
+        d.eventDate,
+        d.event_date,
+        d.publishedAt,
+        d.published_at,
+        d.firstSeenAt,
+        d.observedAt,
+        r.observedAt,
+      ])
       if (!dateWithinRange(realDate, cutoffMs, nowMs)) continue
       const rawUrl = nonEmptyString(d.canonicalUrl) ?? nonEmptyString(d.url)
       const cleanUrl = rawUrl ? sanitizeUrl(rawUrl) : null
