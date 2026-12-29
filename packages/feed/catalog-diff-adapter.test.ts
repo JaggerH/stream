@@ -449,4 +449,113 @@ describe('CatalogDiffAdapter (@streamapp/feed/catalog-diff)', () => {
       itemStore.close()
     }
   })
+
+  it('html-next-data strips volatile engagement counters, defaults emit_on_modify=false, persists snapshots across restarts, and produces deterministic ids for DedupStore', async () => {
+    let playCount = 100
+    let clapCount = 20
+    let episodes = [
+      {
+        eid: 'ep-1001',
+        title: 'Episode 1: GPU Memory Bandwidth',
+        pubDate: '2026-05-01T08:00:00Z',
+        shownotes: 'Deep dive into HBM economics.',
+        playCount,
+        clapCount,
+        commentCount: 5,
+        favoriteCount: 12,
+        updatedAt: '2026-05-01T09:00:00Z',
+      },
+      {
+        eid: 'ep-1002',
+        title: 'Episode 2: Optical Interconnects',
+        pubDate: '2026-05-02T08:00:00Z',
+        shownotes: 'Co-packaged optics roadmap.',
+        playCount: playCount + 50,
+        clapCount: clapCount + 10,
+        commentCount: 8,
+        favoriteCount: 20,
+        updatedAt: '2026-05-02T09:00:00Z',
+      },
+    ]
+
+    const renderHtml = () =>
+      `<!doctype html><html><body><script id="__NEXT_DATA__" type="application/json">${JSON.stringify({
+        props: { pageProps: { show: { episodes } } },
+      })}</script></body></html>`
+
+    const snapshotDir = join(dir, 'next-data-snaps')
+    const params = {
+      url: 'https://podcast.example.com/show/infra',
+      extract_mode: 'html-next-data',
+      items_path: 'props.pageProps.show.episodes',
+      id_field: 'eid',
+      url_template: 'https://podcast.example.com/episode/{eid}',
+      published_field: 'pubDate',
+      summary_field: 'shownotes',
+      initial_limit: 10,
+    }
+
+    const adapter1 = new CatalogDiffAdapter({ snapshotDir }, async () => renderHtml())
+    const t1 = await adapter1.fetch(params, catalogManifest)
+    expect(t1.items).toHaveLength(2)
+    expect((t1.items[0] as Record<string, unknown>).guid).toBe('ep-1002')
+    expect((t1.items[0] as Record<string, unknown>).id).toBe('ep-1002')
+
+    // Hourly tick 2: volatile engagement counters + updatedAt + even description mutate on all existing episodes
+    playCount += 500
+    clapCount += 80
+    episodes = episodes.map((ep) => ({
+      ...ep,
+      playCount: ep.playCount + 500,
+      clapCount: ep.clapCount + 80,
+      commentCount: ep.commentCount + 7,
+      favoriteCount: ep.favoriteCount + 15,
+      updatedAt: '2026-05-03T12:00:00Z',
+      shownotes: `${ep.shownotes} (minor edit)`,
+    }))
+
+    // Simulate process restart with fresh adapter loading snapshot from disk -> 0 duplicates emitted!
+    const adapter2 = new CatalogDiffAdapter({ snapshotDir }, async () => renderHtml())
+    const t2 = await adapter2.fetch(params, catalogManifest)
+    expect(t2.items).toEqual([])
+
+    // Hourly tick 3: 1 genuinely new episode added -> ONLY that episode is emitted with deterministic guid
+    episodes = [
+      ...episodes,
+      {
+        eid: 'ep-1003',
+        title: 'Episode 3: Grid Transformers',
+        pubDate: '2026-05-04T08:00:00Z',
+        shownotes: 'Power bottlenecks in hyperscale deployments.',
+        playCount: 10,
+        clapCount: 2,
+        commentCount: 0,
+        favoriteCount: 1,
+        updatedAt: '2026-05-04T08:05:00Z',
+      },
+    ]
+    const t3 = await adapter2.fetch(params, catalogManifest)
+    expect(t3.items).toHaveLength(1)
+    expect((t3.items[0] as Record<string, unknown>).guid).toBe('ep-1003')
+    expect((t3.items[0] as Record<string, unknown>).catalog_action).toBe('added')
+
+    // Even if snapshot directory were wiped completely, deterministic guid guarantees DedupStore rejects all duplicates
+    const dedup = new DedupStore(join(dir, 'dedup-next.db'))
+    try {
+      const firstStreamItems = [...t1.items, ...t3.items].map((it) =>
+        makeStreamItem('stream-podcast', 'catalog-diff', it, undefined, '@streamapp/feed/catalog-diff'),
+      )
+      dedup.addMany(firstStreamItems.map((it) => ({ id: it.id, streamId: 'stream-podcast' })))
+
+      const freshNoSnap = new CatalogDiffAdapter({}, async () => renderHtml())
+      const replayed = await freshNoSnap.fetch(params, catalogManifest)
+      expect(replayed.items).toHaveLength(3)
+      const replayedIds = replayed.items.map(
+        (it) => makeStreamItem('stream-podcast', 'catalog-diff', it, undefined, '@streamapp/feed/catalog-diff').id,
+      )
+      expect(replayedIds.every((id) => dedup.has(id))).toBe(true)
+    } finally {
+      dedup.close()
+    }
+  })
 })

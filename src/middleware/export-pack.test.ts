@@ -296,4 +296,104 @@ describe('sanitized pinned-post export pack (30d table, 24h digest, OPML 2.0)', 
     expect(existsSync(join(outDir, 'curated-sources.opml'))).toBe(true)
     expect(readFileSync(join(outDir, 'curated-sources.opml'), 'utf8')).toContain('<opml version="2.0">')
   })
+
+  it('consolidates multi-quarter N-PORT rows into 1 row per normalized company with QoQ price delta, uses real dates, and filters irrelevant/tiny records', () => {
+    const nowIso = '2026-12-10T12:00:00.000Z'
+
+    store.schemas.writeRecords(
+      'primary_sec_filings',
+      [
+        // 3 quarters of N-PORT marks for the same normalized company -> MUST collapse into ONE row
+        {
+          filingId: 'nport-q1',
+          filingType: 'n_port',
+          issuer_norm: 'Orbital AI',
+          company: 'Orbital AI Inc.',
+          reportDate: '2026-03-31',
+          filingDate: '2026-05-20',
+          totalValueUsd: 65_000_000,
+          pricePerShare: 289.0,
+          nFunds: 3,
+          supplyChainLayer: 'foundation_model',
+        },
+        {
+          filingId: 'nport-q2',
+          filingType: 'n_port',
+          issuer_norm: 'Orbital AI',
+          company: 'ORBITAL AI CORP',
+          reportDate: '2026-06-30',
+          filingDate: '2026-08-20',
+          totalValueUsd: 78_500_000,
+          pricePerShare: 334.0,
+          nFunds: 4,
+          supplyChainLayer: 'foundation_model',
+        },
+        {
+          filingId: 'nport-q3',
+          filingType: 'n_port',
+          issuer_norm: 'Orbital AI',
+          company: 'Orbital AI',
+          reportDate: '2026-09-30',
+          filingDate: '2026-11-28',
+          totalValueUsd: 87_800_000,
+          pricePerShare: 355.5,
+          nFunds: 6,
+          supplyChainLayer: 'foundation_model',
+        },
+        // Off-track record marked relevant: false -> MUST be excluded
+        {
+          filingId: 'formd-irrelevant',
+          filingType: 'form_d',
+          form: 'Form D',
+          company: 'Local Coffee Roasters LLC',
+          amount: '$5000000',
+          filingDate: '2026-12-01',
+          relevant: false,
+        },
+        // Tiny Form D below minAmountUsd -> MUST be excluded when minAmountUsd is set
+        {
+          filingId: 'formd-tiny',
+          filingType: 'form_d',
+          form: 'Form D',
+          company: 'Tiny Seed Co',
+          amount: '$250000',
+          filingDate: '2026-12-02',
+        },
+        // Legitimate large Form D -> MUST be kept and sorted by real filingDate (2026-12-05 > 2026-09-30)
+        {
+          filingId: 'formd-large',
+          filingType: 'form_d',
+          form: 'Form D',
+          company: 'Hyperion Photonic Fab',
+          amount: '$95M',
+          filingDate: '2026-12-05',
+          summary: 'Form D financing for photonic wafer fab.',
+        },
+      ],
+      { observedAt: '2026-12-10T10:00:00.000Z' },
+    )
+
+    const pack = buildPinnedExportPack({
+      knowledge: store,
+      dataDir: dir,
+      days: 30,
+      hours: 24,
+      minAmountUsd: 1_000_000,
+      nowIso,
+    })
+
+    expect(pack.primaryCapitalTable).toHaveLength(2)
+    // Sorted by real date descending: Form D (2026-12-05) before N-PORT latest reportDate (2026-09-30, NOT observedAt 2026-12-10!)
+    expect(pack.primaryCapitalTable[0]!.company).toBe('Hyperion Photonic Fab')
+    expect(pack.primaryCapitalTable[0]!.date).toBe('2026-12-05')
+
+    const nportRow = pack.primaryCapitalTable[1]!
+    expect(nportRow.company).toBe('Orbital AI')
+    expect(nportRow.date).toBe('2026-09-30')
+    expect(nportRow.investor).toContain('6 funds')
+    expect(nportRow.roundAndAmount).toContain('N-PORT $87.8M')
+    expect(nportRow.roundAndAmount).toContain('$289.0 → $334.0 → $355.5/sh (+6.4% QoQ)')
+    expect(nportRow.plainSummaryZh).toContain('6 只基金持有')
+    expect(nportRow.plainSummaryZh).toContain('+6.4% QoQ')
+  })
 })

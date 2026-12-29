@@ -93,6 +93,13 @@ if (opts.command && opts.command.kind !== 'serve') {
       port: opts.port,
       dataDir: opts.dataDir,
     })
+  } else if (opts.command.kind === 'eval-accuracy') {
+    const { runEvalAccuracyCommand } = await import('./middleware-cli.ts')
+    process.exitCode = await runEvalAccuracyCommand(opts.command, {
+      env: process.env,
+      port: opts.port,
+      dataDir: opts.dataDir,
+    })
   } else if (opts.command.kind === 'skills-install') {
     const { runSkillsInstallCommand } = await import('./middleware-cli.ts')
     process.exitCode = await runSkillsInstallCommand(opts.command, {

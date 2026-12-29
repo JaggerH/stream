@@ -51,6 +51,8 @@ export interface BuildPinnedExportPackOptions {
   channel?: string
   /** Optional namespace for L3 contradictions. */
   namespace?: string
+  /** Optional minimum USD deal/holding amount filter for primary capital rows. */
+  minAmountUsd?: number
   /** Optional reference ISO timestamp for deterministic runs/tests. */
   nowIso?: string
 }
@@ -235,27 +237,147 @@ function parseIsoMs(value: unknown): number | null {
   return Number.isFinite(ms) ? ms : null
 }
 
-function recordWithinRange(row: StoredRecord, cutoffMs: number, nowMs: number): boolean {
-  const timestamps = [
-    parseIsoMs(row.data.firstSeenAt),
-    parseIsoMs(row.data.observedAt),
-    parseIsoMs(row.observedAt),
-    parseIsoMs(row.updatedAt),
-  ].filter((ms): ms is number => ms !== null)
-  if (timestamps.length === 0) return false
-  return timestamps.some((ms) => ms >= cutoffMs && ms <= nowMs)
+const NPORT_FILING_RE = /^n[_-]?port/i
+
+function isNportFiling(data: Record<string, unknown>): boolean {
+  for (const raw of [data.filingType, data.filing_type, data.form, data.formType, data.form_type]) {
+    const s = nonEmptyString(raw)
+    if (s && NPORT_FILING_RE.test(s.replace(/\s+/g, '_'))) return true
+  }
+  return false
+}
+
+function normalizeCompanyGroupKey(raw: string): string {
+  const cleaned = raw
+    .toLowerCase()
+    .replace(/\b(?:inc|incorporated|corp|corporation|llc|ltd|limited|co|company|pbc|lp|holdings|group)\b\.?/g, ' ')
+    .replace(/[^a-z0-9\u4e00-\u9fff]+/g, ' ')
+    .trim()
+  return cleaned || raw.trim().toLowerCase()
+}
+
+function parseFiniteNumber(raw: unknown): number | null {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    if (!trimmed) return null
+    const compact = /^\$?\s*([0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?)\s*([kmb])?\b/i.exec(trimmed)
+    if (compact) {
+      const base = Number(compact[1]!.replace(/,/g, ''))
+      if (!Number.isFinite(base)) return null
+      const unit = compact[2]?.toLowerCase()
+      if (unit === 'b') return base * 1_000_000_000
+      if (unit === 'm') return base * 1_000_000
+      if (unit === 'k') return base * 1_000
+      return base
+    }
+    const plain = Number(trimmed.replace(/[$,\s]/g, ''))
+    return Number.isFinite(plain) ? plain : null
+  }
+  return null
+}
+
+function extractAmountUsd(data: Record<string, unknown>): number | null {
+  for (const key of [
+    'totalValueUsd',
+    'total_value_usd',
+    'valueUsd',
+    'value_usd',
+    'marketValueUsd',
+    'amountUsd',
+    'amount_usd',
+    'valUsd',
+    'offeringAmountUsd',
+    'totalOfferingAmount',
+    'amount',
+    'roundAndAmount',
+  ]) {
+    const val = parseFiniteNumber(data[key])
+    if (val !== null && val >= 0) return val
+  }
+  return null
+}
+
+function extractPricePerShare(data: Record<string, unknown>): number | null {
+  for (const key of ['pricePerShare', 'price_per_share', 'sharePrice', 'share_price', 'pps', 'markPrice']) {
+    const val = parseFiniteNumber(data[key])
+    if (val !== null && val > 0) return val
+  }
+  const valueUsd = extractAmountUsd(data)
+  const shares = parseFiniteNumber(data.shares ?? data.totalShares ?? data.balance)
+  if (valueUsd !== null && valueUsd > 0 && shares !== null && shares > 0) {
+    return valueUsd / shares
+  }
+  return null
+}
+
+function extractNFunds(data: Record<string, unknown>): number | null {
+  for (const key of ['nFunds', 'n_funds', 'fundCount', 'fund_count', 'fundsCount']) {
+    const val = parseFiniteNumber(data[key])
+    if (val !== null && val > 0) return Math.round(val)
+  }
+  return null
+}
+
+function formatUsdCompact(usd: number): string {
+  if (usd >= 1_000_000_000) return `$${(usd / 1_000_000_000).toFixed(2).replace(/\.?0+$/, '')}B`
+  if (usd >= 1_000_000) return `$${(usd / 1_000_000).toFixed(1).replace(/\.0$/, '')}M`
+  if (usd >= 1_000) return `$${(usd / 1_000).toFixed(0)}K`
+  return `$${usd.toFixed(0)}`
+}
+
+function formatSharePrice(price: number): string {
+  return price >= 10 ? price.toFixed(1) : price.toFixed(2)
+}
+
+function pickFirstValidIsoDate(candidates: ReadonlyArray<unknown>): string | null {
+  for (const raw of candidates) {
+    const iso = nonEmptyString(raw)
+    if (!iso) continue
+    if (parseIsoMs(iso) !== null) return iso
+  }
+  return null
+}
+
+function dateWithinRange(dateIso: string | null, cutoffMs: number, nowMs: number): boolean {
+  if (!dateIso) return false
+  const ms = parseIsoMs(dateIso)
+  return ms !== null && ms >= cutoffMs && ms <= nowMs
+}
+
+interface NportQuarterPoint {
+  reportDate: string
+  filingDate?: string
+  firstSeenAt?: string
+  companyDisplay: string
+  valueUsd: number | null
+  pricePerShare: number | null
+  nFunds: number | null
+  supplyChainLayer?: string
+  url?: string
+  plainSummaryZh?: string
 }
 
 function collectPrimaryCapitalRows(
   knowledge: KnowledgeMiddlewareStore,
   days: number,
   nowMs: number,
+  minAmountUsd?: number,
 ): PrimaryCapitalBetRow[] {
   const cutoffMs = nowMs - days * 86_400_000
   const byKey = new Map<string, PrimaryCapitalBetRow>()
 
+  const passesRelevanceAndAmount = (data: Record<string, unknown>): boolean => {
+    if (data.relevant === false) return false
+    if (typeof minAmountUsd === 'number' && Number.isFinite(minAmountUsd) && minAmountUsd > 0) {
+      const amt = extractAmountUsd(data)
+      if (amt !== null && amt < minAmountUsd) return false
+    }
+    return true
+  }
+
   const upsertRow = (row: PrimaryCapitalBetRow, priority: number): void => {
-    const key = `${row.investor.toLowerCase()}::${row.company.toLowerCase()}`
+    const key = `${row.investor.toLowerCase()}::${normalizeCompanyGroupKey(row.company)}`
     const existing = byKey.get(key)
     if (!existing) {
       byKey.set(key, row)
@@ -279,19 +401,26 @@ function collectPrimaryCapitalRows(
   if (knowledge.schemas.getSchema('primary_event_cards')) {
     const rows = knowledge.schemas.queryRecords('primary_event_cards', { limit: 2000, sortDir: 'desc' })
     for (const r of rows) {
-      if (!recordWithinRange(r, cutoffMs, nowMs)) continue
       const d = r.data
-      const dateRaw = nonEmptyString(d.firstSeenAt) ?? r.observedAt
+      if (!passesRelevanceAndAmount(d)) continue
+      const realDate = pickFirstValidIsoDate([d.eventDate, d.filingDate, d.firstSeenAt, r.observedAt])
+      if (!dateWithinRange(realDate, cutoffMs, nowMs)) continue
       const cleanUrl = nonEmptyString(d.companyUrl) ? sanitizeUrl(String(d.companyUrl)) : null
+      const investor = sanitizePublicText(nonEmptyString(d.investor) ?? nonEmptyString(d.sourceMonitorId) ?? 'Monitor')
+      const company = sanitizePublicText(nonEmptyString(d.company) ?? r.recordKey)
+      const roundAndAmount = sanitizePublicText(nonEmptyString(d.roundAndAmount) ?? '未披露')
+      const plainSummaryZh = sanitizePublicText(
+        nonEmptyString(d.plainSummaryZh) ?? nonEmptyString(d.evidence) ?? `${investor} backed ${company}.`,
+      )
       upsertRow(
         {
-          date: dateRaw.slice(0, 10),
-          investor: sanitizePublicText(nonEmptyString(d.investor) ?? nonEmptyString(d.sourceMonitorId) ?? 'Monitor'),
-          company: sanitizePublicText(nonEmptyString(d.company) ?? r.recordKey),
-          roundAndAmount: sanitizePublicText(nonEmptyString(d.roundAndAmount) ?? '未披露'),
+          date: realDate!.slice(0, 10),
+          investor,
+          company,
+          roundAndAmount,
           instrumentType: sanitizePublicText(nonEmptyString(d.instrumentType) ?? 'unknown'),
           supplyChainLayer: sanitizePublicText(nonEmptyString(d.supplyChainLayer) ?? 'other'),
-          plainSummaryZh: sanitizePublicText(nonEmptyString(d.plainSummaryZh) ?? ''),
+          plainSummaryZh,
           sourceSchema: 'primary_event_cards',
           ...(cleanUrl ? { url: cleanUrl } : {}),
         },
@@ -300,29 +429,155 @@ function collectPrimaryCapitalRows(
     }
   }
 
-  // 2. primary_sec_filings
+  // 2. primary_sec_filings (separate quarterly N-PORT consolidation vs discrete filings like Form D)
   if (knowledge.schemas.getSchema('primary_sec_filings')) {
     const rows = knowledge.schemas.queryRecords('primary_sec_filings', { limit: 2000, sortDir: 'desc' })
+    const nportByCompany = new Map<string, NportQuarterPoint[]>()
+
     for (const r of rows) {
-      if (!recordWithinRange(r, cutoffMs, nowMs)) continue
       const d = r.data
-      const dateRaw = nonEmptyString(d.filedAt) ?? nonEmptyString(d.firstSeenAt) ?? r.observedAt
+      if (!passesRelevanceAndAmount(d)) continue
       const rawUrl = nonEmptyString(d.url) ?? nonEmptyString(d.canonicalUrl) ?? nonEmptyString(d.filingUrl)
       const cleanUrl = rawUrl ? sanitizeUrl(rawUrl) : null
+
+      if (isNportFiling(d)) {
+        const companyDisplay = sanitizePublicText(
+          nonEmptyString(d.issuer_norm) ??
+            nonEmptyString(d.issuerNorm) ??
+            nonEmptyString(d.company) ??
+            nonEmptyString(d.issuer) ??
+            nonEmptyString(d.entityName) ??
+            nonEmptyString(d.title) ??
+            r.recordKey,
+        )
+        const groupKey = normalizeCompanyGroupKey(
+          nonEmptyString(d.issuer_norm) ?? nonEmptyString(d.issuerNorm) ?? companyDisplay,
+        )
+        const reportDate = pickFirstValidIsoDate([d.reportDate, d.report_date, d.filingDate, d.filedAt, d.firstSeenAt, r.observedAt])
+        if (!reportDate) continue
+        const filingDate = pickFirstValidIsoDate([d.filingDate, d.filedAt, d.filing_date]) ?? undefined
+        const firstSeenAt = pickFirstValidIsoDate([d.firstSeenAt]) ?? undefined
+        const point: NportQuarterPoint = {
+          reportDate: reportDate.slice(0, 10),
+          ...(filingDate ? { filingDate } : {}),
+          ...(firstSeenAt ? { firstSeenAt } : {}),
+          companyDisplay,
+          valueUsd: extractAmountUsd(d),
+          pricePerShare: extractPricePerShare(d),
+          nFunds: extractNFunds(d),
+          ...(nonEmptyString(d.supplyChainLayer) ? { supplyChainLayer: sanitizePublicText(String(d.supplyChainLayer)) } : {}),
+          ...(cleanUrl ? { url: cleanUrl } : {}),
+          ...(nonEmptyString(d.plainSummaryZh) ? { plainSummaryZh: sanitizePublicText(String(d.plainSummaryZh)) } : {}),
+        }
+        const list = nportByCompany.get(groupKey)
+        if (list) list.push(point)
+        else nportByCompany.set(groupKey, [point])
+        continue
+      }
+
+      const realDate = pickFirstValidIsoDate([d.filingDate, d.filedAt, d.reportDate, d.firstSeenAt, r.observedAt])
+      if (!dateWithinRange(realDate, cutoffMs, nowMs)) continue
+      const company = sanitizePublicText(
+        nonEmptyString(d.company) ?? nonEmptyString(d.issuer) ?? nonEmptyString(d.entityName) ?? nonEmptyString(d.title) ?? r.recordKey,
+      )
+      const formLabel = sanitizePublicText(nonEmptyString(d.investor) ?? nonEmptyString(d.form) ?? nonEmptyString(d.filingType) ?? 'SEC Filing')
+      const roundAndAmount = sanitizePublicText(nonEmptyString(d.roundAndAmount) ?? nonEmptyString(d.amount) ?? '未披露')
+      const plainSummaryZh = sanitizePublicText(
+        nonEmptyString(d.plainSummaryZh) ??
+          nonEmptyString(d.summary) ??
+          nonEmptyString(d.title) ??
+          `${company} ${formLabel} (${roundAndAmount}).`,
+      )
       upsertRow(
         {
-          date: dateRaw.slice(0, 10),
-          investor: sanitizePublicText(nonEmptyString(d.investor) ?? nonEmptyString(d.form) ?? 'SEC Filing'),
-          company: sanitizePublicText(nonEmptyString(d.company) ?? nonEmptyString(d.issuer) ?? nonEmptyString(d.title) ?? r.recordKey),
-          roundAndAmount: sanitizePublicText(nonEmptyString(d.roundAndAmount) ?? nonEmptyString(d.amount) ?? '未披露'),
+          date: realDate!.slice(0, 10),
+          investor: formLabel,
+          company,
+          roundAndAmount,
           instrumentType: sanitizePublicText(nonEmptyString(d.instrumentType) ?? 'equity'),
           supplyChainLayer: sanitizePublicText(nonEmptyString(d.supplyChainLayer) ?? 'other'),
-          plainSummaryZh: sanitizePublicText(nonEmptyString(d.plainSummaryZh) ?? nonEmptyString(d.summary) ?? nonEmptyString(d.title) ?? ''),
+          plainSummaryZh,
           sourceSchema: 'primary_sec_filings',
           ...(cleanUrl ? { url: cleanUrl } : {}),
         },
         2,
       )
+    }
+
+    // Consolidate each company's N-PORT quarters into ONE single row ordered by reportDate ascending
+    for (const [groupKey, rawPoints] of nportByCompany.entries()) {
+      // Deduplicate same reportDate by keeping the richest/largest holding snapshot
+      const byQuarter = new Map<string, NportQuarterPoint>()
+      for (const pt of rawPoints) {
+        const prev = byQuarter.get(pt.reportDate)
+        if (
+          !prev ||
+          (pt.nFunds ?? 0) > (prev.nFunds ?? 0) ||
+          ((pt.nFunds ?? 0) === (prev.nFunds ?? 0) && (pt.valueUsd ?? 0) > (prev.valueUsd ?? 0))
+        ) {
+          byQuarter.set(pt.reportDate, pt)
+        }
+      }
+      const quarters = [...byQuarter.values()].sort((a, b) => a.reportDate.localeCompare(b.reportDate))
+      if (quarters.length === 0) continue
+      const latest = quarters[quarters.length - 1]!
+
+      // Include company if its latest filingDate, reportDate, or firstSeenAt is within the lookback window
+      const freshnessAnchor = latest.filingDate ?? latest.reportDate ?? latest.firstSeenAt ?? null
+      const inRange =
+        dateWithinRange(freshnessAnchor, cutoffMs, nowMs) ||
+        dateWithinRange(latest.reportDate, cutoffMs, nowMs) ||
+        (latest.firstSeenAt ? dateWithinRange(latest.firstSeenAt, cutoffMs, nowMs) : false)
+      if (!inRange) continue
+
+      const pricedQuarters = quarters.filter((q): q is NportQuarterPoint & { pricePerShare: number } => q.pricePerShare !== null)
+      const latestValStr = latest.valueUsd !== null ? formatUsdCompact(latest.valueUsd) : '未披露'
+
+      let qoqStr = ''
+      let priceTrailStr = ''
+      if (pricedQuarters.length >= 2) {
+        const prevPrice = pricedQuarters[pricedQuarters.length - 2]!.pricePerShare
+        const currPrice = pricedQuarters[pricedQuarters.length - 1]!.pricePerShare
+        const deltaPct = prevPrice > 0 ? ((currPrice - prevPrice) / prevPrice) * 100 : 0
+        const sign = deltaPct >= 0 ? '+' : ''
+        qoqStr = `${sign}${deltaPct.toFixed(1)}% QoQ`
+        priceTrailStr = `${pricedQuarters.map((q) => `$${formatSharePrice(q.pricePerShare)}`).join(' → ')}/sh (${qoqStr})`
+      } else if (pricedQuarters.length === 1) {
+        priceTrailStr = `$${formatSharePrice(pricedQuarters[0]!.pricePerShare)}/sh`
+      }
+
+      const roundAndAmount = priceTrailStr
+        ? `N-PORT ${latestValStr} · ${priceTrailStr}`
+        : `N-PORT ${latestValStr}`
+
+      const fundsLabel = latest.nFunds ? ` (${latest.nFunds} funds)` : ''
+      const investor = `SEC N-PORT${fundsLabel}`
+      const summaryParts: string[] = [
+        `SEC N-PORT 季度公允价值持仓 ${latestValStr}${latest.nFunds ? `（${latest.nFunds} 只基金持有）` : ''}`,
+      ]
+      if (priceTrailStr) {
+        summaryParts.push(`每股估值 ${priceTrailStr}`)
+      } else if (quarters.length >= 2) {
+        const prevVal = quarters[quarters.length - 2]!.valueUsd
+        if (prevVal && prevVal > 0 && latest.valueUsd !== null) {
+          const valDelta = ((latest.valueUsd - prevVal) / prevVal) * 100
+          const sign = valDelta >= 0 ? '+' : ''
+          summaryParts.push(`季度持仓估值环比 ${sign}${valDelta.toFixed(1)}% QoQ`)
+        }
+      }
+      const plainSummaryZh = sanitizePublicText(`${summaryParts.join('，')}。`)
+
+      byKey.set(`sec-nport::${groupKey}`, {
+        date: latest.reportDate,
+        investor,
+        company: latest.companyDisplay,
+        roundAndAmount,
+        instrumentType: 'n_port_mark',
+        supplyChainLayer: latest.supplyChainLayer ?? 'other',
+        plainSummaryZh,
+        sourceSchema: 'primary_sec_filings',
+        ...(latest.url ? { url: latest.url } : {}),
+      })
     }
   }
 
@@ -330,21 +585,28 @@ function collectPrimaryCapitalRows(
   if (knowledge.schemas.getSchema('primary_portfolios')) {
     const rows = knowledge.schemas.queryRecords('primary_portfolios', { limit: 2000, sortDir: 'desc' })
     for (const r of rows) {
-      if (!recordWithinRange(r, cutoffMs, nowMs)) continue
       const d = r.data
+      if (!passesRelevanceAndAmount(d)) continue
       if (nonEmptyString(d.action) && d.action !== 'added') continue
-      const dateRaw = nonEmptyString(d.firstSeenAt) ?? nonEmptyString(d.observedAt) ?? r.observedAt
+      const realDate = pickFirstValidIsoDate([d.eventDate, d.firstSeenAt, d.observedAt, r.observedAt])
+      if (!dateWithinRange(realDate, cutoffMs, nowMs)) continue
       const rawUrl = nonEmptyString(d.canonicalUrl) ?? nonEmptyString(d.url)
       const cleanUrl = rawUrl ? sanitizeUrl(rawUrl) : null
+      const investor = sanitizePublicText(nonEmptyString(d.investor) ?? nonEmptyString(d.monitorId) ?? nonEmptyString(d.sourceId) ?? 'Portfolio')
+      const company = sanitizePublicText(nonEmptyString(d.company) ?? nonEmptyString(d.title) ?? nonEmptyString(d.recordKey) ?? r.recordKey)
       upsertRow(
         {
-          date: dateRaw.slice(0, 10),
-          investor: sanitizePublicText(nonEmptyString(d.investor) ?? nonEmptyString(d.monitorId) ?? nonEmptyString(d.sourceId) ?? 'Portfolio'),
-          company: sanitizePublicText(nonEmptyString(d.company) ?? nonEmptyString(d.title) ?? nonEmptyString(d.recordKey) ?? r.recordKey),
+          date: realDate!.slice(0, 10),
+          investor,
+          company,
           roundAndAmount: sanitizePublicText(nonEmptyString(d.roundAndAmount) ?? '未披露'),
           instrumentType: sanitizePublicText(nonEmptyString(d.instrumentType) ?? 'unknown'),
           supplyChainLayer: sanitizePublicText(nonEmptyString(d.supplyChainLayer) ?? 'other'),
-          plainSummaryZh: sanitizePublicText(nonEmptyString(d.plainSummaryZh) ?? nonEmptyString(d.bodyText)?.slice(0, 160) ?? ''),
+          plainSummaryZh: sanitizePublicText(
+            nonEmptyString(d.plainSummaryZh) ??
+              nonEmptyString(d.bodyText)?.slice(0, 160) ??
+              `${investor} portfolio addition: ${company}.`,
+          ),
           sourceSchema: 'primary_portfolios',
           ...(cleanUrl ? { url: cleanUrl } : {}),
         },
@@ -704,7 +966,7 @@ export function buildPinnedExportPack(opts: BuildPinnedExportPackOptions): Pinne
 
   try {
     const primaryCapitalTable = knowledge
-      ? collectPrimaryCapitalRows(knowledge, days, nowMs)
+      ? collectPrimaryCapitalRows(knowledge, days, nowMs, opts.minAmountUsd)
       : []
 
     const rawDigest: DailyDigest = knowledge

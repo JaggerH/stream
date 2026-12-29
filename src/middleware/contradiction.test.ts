@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ItemStore } from '../item-store.ts'
 import { KnowledgeMiddlewareStore } from '../knowledge/index.ts'
-import { detectCrossDayContradictions } from './contradiction.ts'
+import { detectCrossDayContradictions, extractSubjectEntity } from './contradiction.ts'
 import { runMiddlewareCycle } from './cycle.ts'
 
 describe('L3 cross-day contradiction detection & upsertBelief camp_tag backfill', () => {
@@ -215,5 +215,80 @@ describe('L3 cross-day contradiction detection & upsertBelief camp_tag backfill'
     const superseded = store.beliefs.get('b-day1-launch')!
     expect(superseded.supersededBy).toBeTruthy()
     expect(superseded.lifecycle).toBe('superseded')
+  })
+
+  it('extracts canonical subject entities across different outlets so cross-outlet cross-day contradictions match in runMiddlewareCycle', async () => {
+    expect(
+      extractSubjectEntity('Breaking: Acme Photonics announces free open-source driver SDK', undefined, 'outlet-a.example.com'),
+    ).toBe('Acme Photonics')
+    expect(
+      extractSubjectEntity('星河智算宣布全面开源推理引擎', undefined, 'cn-news.example.com'),
+    ).toBe('星河智算')
+    expect(extractSubjectEntity('something lowercase without proper noun', undefined, 'www.fallback.example.com')).toBe(
+      'fallback.example.com',
+    )
+
+    // Day 1: outlet-a reports Acme Photonics confirms free open-source driver SDK
+    const itemStore1 = new ItemStore(join(dir, 'cache.db'))
+    itemStore1.addMany(
+      [
+        {
+          id: 'cross-outlet-day1',
+          stream_id: 'stream-outlet-a',
+          source_id: 'outlet-a',
+          source_type: 'rsshub-bridge',
+          source_route: '/feed',
+          title: 'Acme Photonics confirms free open-source driver SDK will stay open for all users',
+          url: 'https://outlet-a.example.com/acme-sdk-free',
+          body_text: 'Official statement from Acme Photonics on open-source SDK.',
+          fetched_at: '2026-05-01T09:00:00.000Z',
+          timestamp: '2026-05-01T08:30:00.000Z',
+          raw: {},
+        },
+      ],
+      'post',
+    )
+    itemStore1.close()
+
+    const r1 = await runMiddlewareCycle({
+      dataDir: dir,
+      sinceHours: 24,
+      now: () => '2026-05-01T10:00:00.000Z',
+    })
+    expect(r1.beliefsWritten).toBe(1)
+
+    // Day 3: DIFFERENT outlet-b reports Acme Photonics cancels free open-source driver SDK
+    const itemStore2 = new ItemStore(join(dir, 'cache.db'))
+    itemStore2.addMany(
+      [
+        {
+          id: 'cross-outlet-day3',
+          stream_id: 'stream-outlet-b',
+          source_id: 'outlet-b',
+          source_type: 'rsshub-bridge',
+          source_route: '/feed',
+          title: 'Exclusive: Acme Photonics cancels free open-source driver SDK and switches to paid enterprise license',
+          url: 'https://outlet-b.example.com/acme-sdk-canceled',
+          body_text: 'Acme Photonics reverses stance and discontinues free SDK.',
+          fetched_at: '2026-05-03T09:00:00.000Z',
+          timestamp: '2026-05-03T08:30:00.000Z',
+          raw: {},
+        },
+      ],
+      'post',
+    )
+    itemStore2.close()
+
+    const r2 = await runMiddlewareCycle({
+      dataDir: dir,
+      sinceHours: 24,
+      now: () => '2026-05-03T10:00:00.000Z',
+    })
+    expect(r2.contradictionsDetected).toBe(1)
+
+    const beliefs = store.beliefs.queryGraph({ namespace: 'default', includeHistory: true })
+    const acmeBeliefs = beliefs.filter((b) => b.entityName === 'Acme Photonics')
+    expect(acmeBeliefs).toHaveLength(2)
+    expect(acmeBeliefs.some((b) => b.supersededBy !== null)).toBe(true)
   })
 })

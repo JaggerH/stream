@@ -1,6 +1,6 @@
 import type { LlmClientConfig } from '../intelligence/index.ts'
 import type { Belief, KnowledgeMiddlewareStore } from '../knowledge/index.ts'
-import { isPlainObject, nonEmptyString } from './internal.ts'
+import { isPlainObject, nonEmptyString, slugify } from './internal.ts'
 
 export interface ContradictionRecord {
   priorBeliefId: string
@@ -127,6 +127,25 @@ function extractNormalizedPrices(text: string): string[] {
     }
   }
   return out
+}
+
+export function isPotentialContradictionPair(priorText: string, newText: string): boolean {
+  const priorNeg = NEGATIVE_STANCE_RE.test(priorText)
+  const priorPos = POSITIVE_STANCE_RE.test(priorText)
+  const newNeg = NEGATIVE_STANCE_RE.test(newText)
+  const newPos = POSITIVE_STANCE_RE.test(newText)
+  if ((priorPos && !priorNeg && newNeg) || (priorNeg && !priorPos && newPos && !newNeg)) {
+    return true
+  }
+  if (PRICING_CONTEXT_RE.test(priorText) && PRICING_CONTEXT_RE.test(newText)) {
+    const p1 = extractNormalizedPrices(priorText)
+    const p2 = extractNormalizedPrices(newText)
+    if (p1.length > 0 && p2.length > 0) {
+      const s1 = new Set(p1)
+      if (p2.some((p) => !s1.has(p))) return true
+    }
+  }
+  return false
 }
 
 function evaluateHeuristicContradiction(
@@ -275,6 +294,86 @@ async function callContradictionLlm(
   return { contradicts, confidence, reason }
 }
 
+const GENERIC_NON_ENTITY_LEADS = new Set([
+  'the', 'a', 'an', 'this', 'that', 'these', 'those', 'new', 'latest', 'breaking', 'exclusive',
+  'report', 'reports', 'coverage', 'update', 'updates', 'updated', 'analysis', 'opinion', 'review',
+  'how', 'why', 'what', 'when', 'where', 'who', 'which', 'watch', 'live', 'today', 'here', 'there',
+  'after', 'before', 'during', 'under', 'over', 'into', 'from', 'with', 'without', 'inside',
+  'first', 'second', 'third', 'major', 'top', 'best', 'more', 'most', 'some', 'many', 'all',
+  'quarterly', 'annual', 'daily', 'weekly', 'monthly', 'global', 'local', 'official', 'internal',
+  'companion', 'note', 'notes', 'summary', 'digest', 'roundup', 'brief', 'alert', 'notice',
+])
+
+const EDITORIAL_PREFIX_RE =
+  /^(?:\[[^\]]+\]\s*|(?:breaking|exclusive|report|coverage|update|updated|analysis|opinion|review|live|watch|alert)\s*[:—–-]\s*)+/i
+
+const ENGLISH_SUBJECT_VERB_RE =
+  /^([A-Z][A-Za-z0-9&'.-]*(?:\s+(?:[A-Z][A-Za-z0-9&'.-]*|of|&)){0,3})\s+(?:announces?|announced|launches?|launched|releases?|released|cancels?|canceled|cancelled|halts?|halted|stops?|stopped|delays?|delayed|postpones?|postponed|reverses?|reversed|revokes?|revoked|plans?|planned|confirms?|confirmed|denies?|denied|rejects?|rejected|raises?|raised|cuts?|cut|lowers?|lowered|drops?|dropped|increases?|increased|acquires?|acquired|files?|filed|opens?|opened|closes?|closed|shuts?|shut|suspends?|suspended|abandons?|abandoned|enables?|enabled|disables?|disabled|bans?|banned|blocks?|blocked|removes?|removed|keeps?|kept|moves?|moved|shifts?|shifted|rolls?|rolled|introduces?|introduced|unveils?|unveiled|publishes?|published|reports?|reported|says?|said|scraps?|scrapped|pulls?|pulled|walks?|walked|kills?|killed|discontinues?|discontinued|expands?|expanded|starts?|started|ends?|ended|hires?|hired|names?|named|taps?|tapped|backs?|backed|leads?|led|invests?|invested|partners?|partnered|sues?|sued|faces?|faced|wins?|won|loses?|lost|sets?|set|prices?|priced|charges?|charged|requires?|required|mandates?|mandated|is|are|was|were|will|has|have|to)\b/
+
+const ENGLISH_POSSESSIVE_LEAD_RE =
+  /^([A-Z][A-Za-z0-9&'.-]*(?:\s+[A-Z][A-Za-z0-9&'.-]*){0,2})['’]s\b/
+
+const COLON_OR_DASH_LEAD_RE =
+  /^([A-Z][A-Za-z0-9&'.-]*(?:\s+[A-Z][A-Za-z0-9&'.-]*){0,2})\s*(?::|—|–|\s-\s)/
+
+const CJK_SUBJECT_VERB_RE =
+  /^([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff·.-]{1,14}?)(?:宣布|发布|推出|取消|停止|暂停|下线|放弃|推迟|延期|涨价|降价|开源|闭源|收购|融资|确认|否认|上线|关闭|回应|撤回|启用|禁用|封禁|移除|计划|正式|开启|结束)/
+
+function cleanExtractedEntity(raw: string): string | null {
+  const trimmed = raw
+    .replace(/^['"“”‘’(\[]+|['"“”‘’)\],.;:!?]+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!trimmed || trimmed.length < 2 || trimmed.length > 64) return null
+  const words = trimmed.split(' ')
+  if (words.every((w) => GENERIC_NON_ENTITY_LEADS.has(w.toLowerCase()))) return null
+  if (GENERIC_NON_ENTITY_LEADS.has(words[0]!.toLowerCase())) {
+    const rest = words.slice(1).join(' ').trim()
+    if (rest.length >= 2 && /^[A-Z\u4e00-\u9fff]/.test(rest)) {
+      return cleanExtractedEntity(rest)
+    }
+    return null
+  }
+  return trimmed
+}
+
+function tryExtractEntityFromSentence(rawText: string): string | null {
+  const cleaned = rawText.replace(/\s+/g, ' ').trim().replace(EDITORIAL_PREFIX_RE, '').trim()
+  if (!cleaned) return null
+
+  for (const re of [ENGLISH_SUBJECT_VERB_RE, ENGLISH_POSSESSIVE_LEAD_RE, COLON_OR_DASH_LEAD_RE, CJK_SUBJECT_VERB_RE]) {
+    const m = re.exec(cleaned)
+    if (m && m[1]) {
+      const candidate = cleanExtractedEntity(m[1])
+      if (candidate) return candidate
+    }
+  }
+  return null
+}
+
+/**
+ * Extract a canonical subject entity from an event title/summary using generic
+ * grammatical and structural proper-noun rules (zero hardcoded entity/site lists),
+ * falling back to the cleaned `primaryDomain` when no proper-noun subject is found.
+ */
+export function extractSubjectEntity(
+  title: string,
+  summary?: string,
+  primaryDomain?: string,
+): string {
+  const fromTitle = nonEmptyString(title) ? tryExtractEntityFromSentence(title) : null
+  if (fromTitle) return fromTitle
+
+  const cleanSummary = nonEmptyString(summary)
+  const fromSummary = cleanSummary
+    ? tryExtractEntityFromSentence(cleanSummary.split(/[.!?\n。！？]/)[0] ?? cleanSummary)
+    : null
+  if (fromSummary) return fromSummary
+
+  const domain = nonEmptyString(primaryDomain)?.toLowerCase().replace(/^www\./, '')
+  return domain ?? 'unknown'
+}
+
 function findPriorActiveBeliefs(
   store: KnowledgeMiddlewareStore,
   newBelief: Belief,
@@ -287,6 +386,29 @@ function findPriorActiveBeliefs(
   const earliestIso = new Date(newMs - lookbackMs).toISOString()
   const latestIso = new Date(newMs - minGapMs).toISOString()
 
+  const metaDomain = nonEmptyString(newBelief.metadata?.primaryDomain)?.toLowerCase().replace(/^www\./, '')
+  const metaDomainSlugId = metaDomain ? `entity:${slugify(metaDomain, 'source')}` : null
+  const entityTokenLower = newBelief.entityName.trim().toLowerCase()
+  const entityDomainPrefix =
+    entityTokenLower.length >= 3 && !entityTokenLower.includes('.') && !entityTokenLower.includes(' ')
+      ? `${entityTokenLower}.%`
+      : null
+
+  const matchClauses: string[] = [
+    'LOWER(entity_id) = LOWER(?)',
+    'LOWER(entity_name) = LOWER(?)',
+  ]
+  const matchParams: unknown[] = [newBelief.entityId, newBelief.entityName]
+
+  if (metaDomain && metaDomainSlugId) {
+    matchClauses.push('LOWER(entity_id) = LOWER(?)', 'LOWER(entity_name) = LOWER(?)')
+    matchParams.push(metaDomainSlugId, metaDomain)
+  }
+  if (entityDomainPrefix) {
+    matchClauses.push('LOWER(entity_name) LIKE ?')
+    matchParams.push(entityDomainPrefix)
+  }
+
   const rows = store.db
     .prepare(
       `SELECT id FROM knowledge_beliefs
@@ -294,7 +416,7 @@ function findPriorActiveBeliefs(
           AND id != ?
           AND superseded_by IS NULL
           AND lifecycle IN ('active', 'stale')
-          AND (LOWER(entity_id) = LOWER(?) OR LOWER(entity_name) = LOWER(?))
+          AND (${matchClauses.join(' OR ')})
           AND recorded_at >= ?
           AND recorded_at <= ?
         ORDER BY recorded_at DESC
@@ -303,8 +425,7 @@ function findPriorActiveBeliefs(
     .all(
       newBelief.namespace,
       newBelief.id,
-      newBelief.entityId,
-      newBelief.entityName,
+      ...matchParams,
       earliestIso,
       latestIso,
     ) as Array<{ id: string }>

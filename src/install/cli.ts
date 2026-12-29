@@ -85,6 +85,14 @@ export type CliCommand =
       outDir?: string
       json: boolean
     }
+  | {
+      kind: 'eval-accuracy'
+      hours: number
+      days: number
+      channel?: string
+      namespace?: string
+      format: 'json' | 'markdown'
+    }
   | { kind: 'skills-install'; url?: string; token?: string; hosts?: SkillHost[]; json: boolean }
   | { kind: 'add'; name: string; version?: string; restart?: RestartFlag }
   | { kind: 'remove'; name: string; restart?: RestartFlag }
@@ -112,6 +120,7 @@ const SUBCOMMANDS = [
   'cycle',
   'digest',
   'export-pack',
+  'eval-accuracy',
   'skills',
   'add',
   'remove',
@@ -729,6 +738,73 @@ export function parseCliArgs(argv: string[]): CliOptions {
           ...(outDir ? { outDir } : {}),
           json,
         }
+      } else if (a === 'eval-accuracy') {
+        let hours = 24
+        let days = 30
+        let channel: string | undefined
+        let namespace: string | undefined
+        let format: 'json' | 'markdown' = 'json'
+        let bad = false
+        while (i + 1 < argv.length) {
+          const raw = argv[i + 1]!
+          const [f, inl] = splitFlag(raw)
+          if (f === '--json') { format = 'json'; i++; continue }
+          if (
+            f === '--data'
+            || f === '--data-dir'
+            || f === '--hours'
+            || f === '--days'
+            || f === '--channel'
+            || f === '--namespace'
+            || f === '--format'
+          ) {
+            const val = inl ?? argv[i + 2]
+            if (!val || (inl === undefined && val.startsWith('-'))) {
+              out.error = `${f} 需要一个值`
+              bad = true
+              break
+            }
+            if (f === '--data' || f === '--data-dir') out.dataDir = resolve(val)
+            else if (f === '--channel') channel = val.trim()
+            else if (f === '--namespace') namespace = val.trim()
+            else if (f === '--hours') {
+              const n = Number(val)
+              if (!Number.isFinite(n) || n <= 0) {
+                out.error = '--hours 必须是正数'
+                bad = true
+                break
+              }
+              hours = n
+            } else if (f === '--days') {
+              const n = Number(val)
+              if (!Number.isInteger(n) || n < 1) {
+                out.error = '--days 必须是正整数'
+                bad = true
+                break
+              }
+              days = n
+            } else if (f === '--format') {
+              if (val !== 'json' && val !== 'markdown') {
+                out.error = '--format 只支持 json 或 markdown'
+                bad = true
+                break
+              }
+              format = val
+            }
+            i += inl === undefined ? 2 : 1
+            continue
+          }
+          break
+        }
+        if (bad) continue
+        out.command = {
+          kind: 'eval-accuracy',
+          hours,
+          days,
+          ...(channel ? { channel } : {}),
+          ...(namespace ? { namespace } : {}),
+          format,
+        }
       } else if (a === 'skills') {
         const verb = argv[i + 1]
         if (verb !== 'install') {
@@ -960,6 +1036,9 @@ Usage:
                      [--channel <id-or-label>] [--namespace <ns>] [--format json|markdown|opml]
                      [--out-dir <dir>] [--json]
                                             Export sanitized pinned-post pack (30-day table, 24h digest, OPML 2.0)
+  stream eval-accuracy [--data-dir <dir>] [--hours <n>] [--days <n>] [--channel <id-or-label>]
+                       [--namespace <ns>] [--format json|markdown] [--json]
+                                            Run reproducible 100-point Accuracy Rubric v1.0 evaluation (target >= 85)
   stream skills install [--url <baseUrl>] [--token <tok>] [--hosts claude-code,codex] [--json]
                                             Install Stream agent skills (POST /api/skills/install or local fallback)
   stream add <pkg>[@<ver>] [--restart|--no-restart]

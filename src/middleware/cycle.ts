@@ -13,9 +13,12 @@ import {
 import {
   clusterSignalsWithLlm,
   detectBlindspots,
+  evaluateBridging,
+  validateMergeGroup,
   type AttributionOptions,
   type BlindspotAlert,
   type BridgingPolicy,
+  type BridgingSignal,
   type ClusterableSignal,
   type EventCluster,
   type LlmClientConfig,
@@ -24,10 +27,14 @@ import {
   DEFAULT_AGGREGATOR_DOMAINS,
   detectAggregatorKind,
 } from '../intelligence/attribution.ts'
-import { KnowledgeMiddlewareStore, type Belief } from '../knowledge/index.ts'
+import { KnowledgeMiddlewareStore, type Belief, type StoredRecord } from '../knowledge/index.ts'
 import type { JsonSchema } from '../knowledge/schema-validator.ts'
 import type { WebhookFetch } from '../webhooks/index.ts'
-import { detectCrossDayContradictions } from './contradiction.ts'
+import {
+  detectCrossDayContradictions,
+  extractSubjectEntity,
+  isPotentialContradictionPair,
+} from './contradiction.ts'
 import {
   enrichCatalogAdditions,
   PRIMARY_EVENT_CARDS_JSON_SCHEMA,
@@ -930,6 +937,280 @@ function resolveClusterFirstSeenAt(
   )
 }
 
+const CROSS_CYCLE_STOPWORDS = new Set([
+  'the', 'a', 'an', 'and', 'or', 'but', 'of', 'in', 'on', 'at', 'to', 'for', 'with', 'by', 'from',
+  'as', 'is', 'are', 'was', 'were', 'be', 'been', 'being', 'has', 'have', 'had', 'it', 'its',
+  'this', 'that', 'these', 'those', 'into', 'over', 'after', 'before', 'about', 'new', 'now',
+  'report', 'reports', 'says', 'said', 'news', 'update', 'updates', 'announces', 'announced',
+  'launches', 'launched', 'releases', 'released', 'via', 'how', 'why', 'what', 'more', 'will',
+  'coverage', 'review', 'analysis', 'latest', 'today', 'official',
+])
+
+const RECENT_CLUSTER_LOOKBACK_HOURS = 48
+const RECENT_CLUSTER_MAX_EVENTS = 200
+const BLINDSPOT_MAX_AGE_HOURS = 72
+
+interface ActiveIntelEvent {
+  clusterId: string
+  record: Record<string, unknown>
+  normalizedUrl?: string
+  entityKey?: string
+  titleTokens: Set<string>
+  sources: string[]
+  campTags: string[]
+  campCounts: Record<string, number>
+  signalIds: string[]
+  signalCount: number
+  echoCount: number
+  firstSeenAt: string
+  publishedAt: string
+  credibilityTier?: number
+  dirty: boolean
+}
+
+function tokenizeForCrossCycle(text: string): Set<string> {
+  const tokens = new Set<string>()
+  const lower = text.toLowerCase()
+  for (const m of lower.matchAll(/[a-z0-9][a-z0-9._-]{1,}/g)) {
+    const tok = m[0].replace(/^[._-]+|[._-]+$/g, '')
+    if (tok.length >= 2 && !CROSS_CYCLE_STOPWORDS.has(tok)) tokens.add(tok)
+  }
+  const cjkChunks = lower.match(/[\u4e00-\u9fff]{2,}/g) ?? []
+  for (const chunk of cjkChunks) {
+    if (chunk.length <= 4) tokens.add(chunk)
+    for (let i = 0; i < chunk.length - 1; i += 1) {
+      tokens.add(chunk.slice(i, i + 2))
+    }
+  }
+  return tokens
+}
+
+function tokenOverlap(a: ReadonlySet<string>, b: ReadonlySet<string>): { shared: number; jaccard: number } {
+  if (a.size === 0 || b.size === 0) return { shared: 0, jaccard: 0 }
+  let shared = 0
+  for (const tok of a) {
+    if (b.has(tok)) shared += 1
+  }
+  const union = a.size + b.size - shared
+  return { shared, jaccard: union > 0 ? shared / union : 0 }
+}
+
+function normalizeEntityMatchKey(raw: string | undefined): string | undefined {
+  if (!raw) return undefined
+  const norm = raw.trim().toLowerCase().replace(/^www\./, '').replace(/[^a-z0-9\u4e00-\u9fff]+/g, '')
+  return norm.length >= 2 ? norm : undefined
+}
+
+function loadRecentIntelEvents(
+  knowledge: KnowledgeMiddlewareStore,
+  startedMs: number,
+  lookbackHours = RECENT_CLUSTER_LOOKBACK_HOURS,
+  maxEvents = RECENT_CLUSTER_MAX_EVENTS,
+): ActiveIntelEvent[] {
+  if (!knowledge.schemas.getSchema(INTEL_EVENTS_SCHEMA_ID)) return []
+  const cutoffMs = startedMs - lookbackHours * 3_600_000
+  const rows: StoredRecord[] = knowledge.schemas.queryRecords(INTEL_EVENTS_SCHEMA_ID, {
+    limit: maxEvents * 3,
+    sortDir: 'desc',
+  })
+
+  const out: ActiveIntelEvent[] = []
+  for (const row of rows) {
+    const d = row.data
+    const anchorMs =
+      parseIsoMs(d.observedAt) ?? parseIsoMs(row.observedAt) ?? parseIsoMs(d.firstSeenAt) ?? parseIsoMs(row.updatedAt)
+    if (anchorMs === null || anchorMs < cutoffMs || anchorMs > startedMs + 60_000) continue
+
+    const clusterId = nonEmptyString(d.clusterId) ?? row.recordKey
+    const title = nonEmptyString(d.title) ?? clusterId
+    const primaryUrl = nonEmptyString(d.primaryUrl)
+    const normalizedUrl = primaryUrl ? (normalizeUrlForIdentity(primaryUrl) ?? primaryUrl) : undefined
+    const primarySourceId = nonEmptyString(d.primarySourceId) ?? row.sourceId ?? 'unknown'
+    const sources = Array.isArray(d.sources)
+      ? [...new Set(d.sources.filter((s): s is string => typeof s === 'string' && s.trim().length > 0))]
+      : [primarySourceId]
+    const campTags: string[] = []
+    if (nonEmptyString(d.campTag)) campTags.push(nonEmptyString(d.campTag)!)
+    if (Array.isArray(d.campTags)) {
+      for (const c of d.campTags) {
+        const s = nonEmptyString(c)
+        if (s && !campTags.includes(s)) campTags.push(s)
+      }
+    }
+    const campCounts: Record<string, number> = {}
+    if (isPlainObject(d.campCounts)) {
+      for (const [k, v] of Object.entries(d.campCounts)) {
+        if (typeof v === 'number' && Number.isFinite(v) && v > 0) campCounts[k] = v
+      }
+    }
+    const signalCount =
+      typeof d.signalCount === 'number' && Number.isFinite(d.signalCount) && d.signalCount > 0
+        ? Math.floor(d.signalCount)
+        : 1
+    if (Object.keys(campCounts).length === 0 && campTags.length > 0) {
+      if (campTags.length === 1) {
+        campCounts[campTags[0]!] = signalCount
+      } else {
+        for (const c of campTags) campCounts[c] = 1
+      }
+    }
+    const signalIds = Array.isArray(d.signalIds)
+      ? [...new Set(d.signalIds.filter((s): s is string => typeof s === 'string' && s.trim().length > 0))]
+      : []
+    const echoCount =
+      typeof d.echoCount === 'number' && Number.isFinite(d.echoCount) && d.echoCount > 0
+        ? Math.floor(d.echoCount)
+        : signalCount
+    const firstSeenAt = nonEmptyString(d.firstSeenAt) ?? row.observedAt
+    const publishedAt = nonEmptyString(d.publishedAt) ?? firstSeenAt
+    const credibilityTier = parseCredibilityTier(d.credibilityTier)
+    const entity =
+      nonEmptyString(d.entity) ??
+      extractSubjectEntity(title, nonEmptyString(d.summary), nonEmptyString(d.primaryDomain))
+
+    out.push({
+      clusterId,
+      record: { ...d },
+      ...(normalizedUrl ? { normalizedUrl } : {}),
+      ...(normalizeEntityMatchKey(entity) ? { entityKey: normalizeEntityMatchKey(entity) } : {}),
+      titleTokens: tokenizeForCrossCycle(title),
+      sources,
+      campTags,
+      campCounts,
+      signalIds,
+      signalCount,
+      echoCount,
+      firstSeenAt,
+      publishedAt,
+      ...(credibilityTier !== undefined ? { credibilityTier } : {}),
+      dirty: false,
+    })
+    if (out.length >= maxEvents) break
+  }
+  return out
+}
+
+function buildCombinedBridgingSignals(
+  existing: ActiveIntelEvent,
+  newSignals: readonly ClusterableSignal[],
+): BridgingSignal[] {
+  const combined: BridgingSignal[] = []
+  const seenIds = new Set<string>()
+  const existingSources = existing.sources.length > 0 ? existing.sources : [nonEmptyString(existing.record.primarySourceId) ?? 'prior']
+
+  let srcCursor = 0
+  let syntheticIdx = 0
+  for (const [camp, rawCount] of Object.entries(existing.campCounts)) {
+    const count = Math.max(0, Math.floor(rawCount))
+    for (let i = 0; i < count; i += 1) {
+      const sigId = existing.signalIds[syntheticIdx] ?? `prior:${existing.clusterId}:${camp}:${i}`
+      syntheticIdx += 1
+      if (seenIds.has(sigId)) continue
+      seenIds.add(sigId)
+      const sourceId = existingSources[srcCursor % existingSources.length]!
+      srcCursor += 1
+      combined.push({ signalId: sigId, sourceId, campTag: camp })
+    }
+  }
+
+  for (const sig of newSignals) {
+    if (seenIds.has(sig.signalId)) continue
+    seenIds.add(sig.signalId)
+    combined.push(sig)
+  }
+  return combined
+}
+
+async function confirmCrossCycleMatchesWithLlm(
+  llmConfig: LlmClientConfig,
+  candidates: Array<{
+    newIdx: number
+    existingIdx: number
+    newTitle: string
+    newSummary: string
+    existingTitle: string
+    existingSummary: string
+  }>,
+  warnings: string[],
+): Promise<Map<number, number>> {
+  const confirmed = new Map<number, number>()
+  const baseUrl = nonEmptyString(llmConfig.baseUrl)
+  const model = nonEmptyString(llmConfig.model)
+  const apiKey = nonEmptyString(llmConfig.apiKey)
+  if (!baseUrl || !model || !apiKey || candidates.length === 0) return confirmed
+
+  const trimmedBase = baseUrl.replace(/\/+$/, '')
+  const endpoint = trimmedBase.endsWith('/chat/completions')
+    ? trimmedBase
+    : `${trimmedBase}/chat/completions`
+  const fetchImpl = llmConfig.fetchImpl ?? globalThis.fetch
+  const timeoutMs = typeof llmConfig.timeoutMs === 'number' && llmConfig.timeoutMs > 0 ? llmConfig.timeoutMs : 20_000
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  timer.unref?.()
+
+  try {
+    const res = await fetchImpl(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model,
+        temperature: 0,
+        max_tokens: 400,
+        messages: [
+          {
+            role: 'system',
+            content:
+              'You are a strict event deduplication judge. For each candidate pair, decide whether NEW and EXISTING report the EXACT SAME underlying news event/release/filing. Reject pairs that merely share a company or topic. Return strict JSON ONLY: {"matches": [<pairIndex>, ...]}',
+          },
+          {
+            role: 'user',
+            content: JSON.stringify(
+              candidates.map((c, idx) => ({
+                pairIndex: idx,
+                newTitle: c.newTitle,
+                newSummary: c.newSummary.slice(0, 180),
+                existingTitle: c.existingTitle,
+                existingSummary: c.existingSummary.slice(0, 180),
+              })),
+            ),
+          },
+        ],
+      }),
+      signal: controller.signal,
+    })
+    if (!res.ok) return confirmed
+    const payload = (await res.json()) as Record<string, unknown>
+    const choices = Array.isArray(payload?.choices) ? payload.choices : []
+    const first = isPlainObject(choices[0]) ? choices[0] : null
+    const msg = first && isPlainObject(first.message) ? first.message : null
+    const content = typeof msg?.content === 'string' ? msg.content.trim() : ''
+    if (!content) return confirmed
+    const cleaned = content.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim()
+    const start = cleaned.indexOf('{')
+    const end = cleaned.lastIndexOf('}')
+    const parsed = JSON.parse(start >= 0 && end > start ? cleaned.slice(start, end + 1) : cleaned) as unknown
+    if (isPlainObject(parsed) && Array.isArray(parsed.matches)) {
+      for (const m of parsed.matches) {
+        if (typeof m === 'number' && Number.isInteger(m) && m >= 0 && m < candidates.length) {
+          const cand = candidates[m]!
+          if (!confirmed.has(cand.newIdx)) confirmed.set(cand.newIdx, cand.existingIdx)
+        }
+      }
+    }
+  } catch (err) {
+    warnings.push(
+      `cross-cycle LLM match confirmation failed: ${err instanceof Error ? err.message : String(err)}`,
+    )
+  } finally {
+    clearTimeout(timer)
+  }
+  return confirmed
+}
+
 function buildClusterEventRecord(
   cluster: EventCluster<ClusterableSignal>,
   blindspotClusterIds: ReadonlySet<string>,
@@ -941,15 +1222,28 @@ function buildClusterEventRecord(
   const summary = (primary.bodyText ?? '').slice(0, 500)
   const primaryUrl = cluster.attribution.resolvedPrimaryUrl ?? primary.canonicalUrl ?? primary.url
   const primaryDomain = cluster.attribution.resolvedPrimaryDomain
-  const campTag = primary.campTag ?? cluster.signals.find((s) => s.campTag)?.campTag
+  const entity =
+    nonEmptyString((primary as { entity?: unknown }).entity) ??
+    extractSubjectEntity(title, summary, primaryDomain ?? primary.sourceId)
+  const campTags: string[] = []
+  const campCounts: Record<string, number> = {}
+  for (const sig of cluster.signals) {
+    const c = nonEmptyString(sig.campTag)
+    if (!c) continue
+    if (!campTags.includes(c)) campTags.push(c)
+    campCounts[c] = (campCounts[c] ?? 0) + 1
+  }
+  const campTag = primary.campTag ?? campTags[0]
   const credibilityTier =
     primary.credibilityTier ?? cluster.signals.find((s) => s.credibilityTier !== undefined)?.credibilityTier
+  const signalIds = [...new Set(cluster.signals.map((s) => s.signalId))]
   return {
     clusterId: cluster.clusterId,
     title,
     ...(summary ? { summary } : {}),
     ...(primaryUrl ? { primaryUrl } : {}),
     ...(primaryDomain ? { primaryDomain } : {}),
+    entity,
     primarySourceId: primary.sourceId,
     attributionReason: cluster.attribution.reason,
     ...(cluster.attribution.matchedDomain ? { matchedDomain: cluster.attribution.matchedDomain } : {}),
@@ -958,11 +1252,14 @@ function buildClusterEventRecord(
     signalCount: cluster.signals.length,
     echoCount: cluster.attribution.echoCount,
     sources: cluster.sources,
+    signalIds,
     mergeMethod: cluster.mergeMethod,
     bridgingStatus: cluster.bridging.status,
     bridgingMultiplier: cluster.bridging.multiplier,
     isBlindspot: blindspotClusterIds.has(cluster.clusterId),
     ...(campTag ? { campTag } : {}),
+    ...(campTags.length > 0 ? { campTags } : {}),
+    ...(Object.keys(campCounts).length > 0 ? { campCounts } : {}),
     ...(credibilityTier !== undefined ? { credibilityTier } : {}),
     firstSeenAt,
     publishedAt: primary.publishedAt ?? nowIso,
@@ -977,9 +1274,11 @@ function writeClusterBelief(
   namespace: string,
   firstSeenAt: string,
   nowIso: string,
+  overrideClusterId?: string,
 ): Belief {
   const primary = cluster.primary
-  const beliefId = `belief:cycle:${shortHash(cluster.clusterId, 16)}`
+  const effectiveClusterId = overrideClusterId ?? cluster.clusterId
+  const beliefId = `belief:cycle:${shortHash(effectiveClusterId, 16)}`
   const campTag = primary.campTag ?? cluster.signals.find((s) => s.campTag)?.campTag ?? null
   const existing = knowledge.beliefs.get(beliefId)
   if (existing) {
@@ -993,9 +1292,10 @@ function writeClusterBelief(
   }
 
   const domainOrSource = cluster.attribution.resolvedPrimaryDomain ?? primary.sourceId
-  const entityId = `entity:${slugify(domainOrSource, 'source')}`
-  const entityName = domainOrSource
-  const title = nonEmptyString(primary.title) ?? primary.bodyText?.slice(0, 160) ?? cluster.clusterId
+  const title = nonEmptyString(primary.title) ?? primary.bodyText?.slice(0, 160) ?? effectiveClusterId
+  const explicitEntity = nonEmptyString((primary as { entity?: unknown }).entity)
+  const entityName = explicitEntity ?? extractSubjectEntity(title, primary.bodyText, domainOrSource)
+  const entityId = `entity:${slugify(entityName, 'source')}`
   const claimText = title.length >= 16 || !primary.bodyText
     ? title
     : `${title} — ${primary.bodyText.slice(0, 180)}`
@@ -1027,8 +1327,9 @@ function writeClusterBelief(
     sourceSignalIds: cluster.signals.map((s) => s.signalId),
     campTag,
     metadata: {
-      clusterId: cluster.clusterId,
+      clusterId: effectiveClusterId,
       primarySourceId: primary.sourceId,
+      primaryDomain: domainOrSource,
       primaryUrl: cluster.attribution.resolvedPrimaryUrl ?? primary.canonicalUrl ?? null,
       attributionReason: cluster.attribution.reason,
       penetratedFromAggregator: cluster.attribution.penetratedFromAggregator,
@@ -1037,7 +1338,7 @@ function writeClusterBelief(
       echoCount: cluster.attribution.echoCount,
       bridgingStatus: cluster.bridging.status,
       bridgingMultiplier: cluster.bridging.multiplier,
-      isBlindspot: blindspotClusterIds.has(cluster.clusterId),
+      isBlindspot: blindspotClusterIds.has(effectiveClusterId),
     },
   })
 }
@@ -1172,6 +1473,7 @@ export async function runMiddlewareCycle(
         ? sourceMetaIndex.declaredCamps
         : []
   const bridgingPolicy: BridgingPolicy = {
+    ...(autoDeclaredCamps.length >= 2 ? { mode: 'news_cluster' as const } : {}),
     ...rawBridgingPolicy,
     ...(autoDeclaredCamps.length > 0 ? { declaredCamps: autoDeclaredCamps } : {}),
   }
@@ -1184,9 +1486,6 @@ export async function runMiddlewareCycle(
   })
 
   const clusters = clusterResult.clusters
-  const clusterCount = clusters.length
-  const foldedCount = Math.max(0, rawItemCount - clusterCount)
-  const foldRate = rawItemCount > 0 ? Math.round((foldedCount / rawItemCount) * 10_000) / 10_000 : 0
   const clusterMethod: 'llm' | 'deterministic' =
     clusterResult.mode === 'llm' ? 'llm' : 'deterministic'
 
@@ -1198,30 +1497,13 @@ export async function runMiddlewareCycle(
       Boolean(c.attribution.resolvedPrimaryUrl),
   ).length
 
-  // L4: blindspot detection across clusters when declared camps are configured
   const declaredCamps = bridgingPolicy.declaredCamps ?? []
-  const blindspots: BlindspotAlert[] =
-    declaredCamps.length >= 2
-      ? detectBlindspots(
-          clusters.map((c) => ({
-            eventId: c.clusterId,
-            title: nonEmptyString(c.primary.title) ?? c.clusterId,
-            signals: c.signals,
-            signalCount: c.signals.length,
-          })),
-          {
-            declaredCamps,
-            ...(bridgingPolicy.bridgingPairs?.length ? { bridgingPairs: bridgingPolicy.bridgingPairs } : {}),
-          },
-        )
-      : []
-  const blindspotClusterIds = new Set(blindspots.map((b) => b.eventId).filter((x): x is string => Boolean(x)))
 
-  // Open knowledge.db once for L3 + L5 + monitors + webhooks
+  // Open knowledge.db once for cross-cycle L2 folding + L4 48h blindspots + L3 + L5 + monitors + webhooks
   let knowledgeDb: Database.Database | null = null
   let knowledge: KnowledgeMiddlewareStore | null = null
+  const knowledgeDbPath = join(dataDir, 'knowledge.db')
   if (!dryRun) {
-    const knowledgeDbPath = join(dataDir, 'knowledge.db')
     mkdirSync(dirname(knowledgeDbPath), { recursive: true })
     knowledgeDb = new Database(knowledgeDbPath)
     knowledgeDb.pragma('journal_mode = WAL')
@@ -1229,6 +1511,9 @@ export async function runMiddlewareCycle(
       ...(options.allowPrivateHosts !== undefined ? { allowPrivateHosts: options.allowPrivateHosts } : {}),
       ...(options.webhookFetch ? { fetch: options.webhookFetch } : {}),
     })
+  } else if (existsSync(knowledgeDbPath)) {
+    knowledgeDb = new Database(knowledgeDbPath, { readonly: true, fileMustExist: true })
+    knowledge = new KnowledgeMiddlewareStore(knowledgeDb)
   }
 
   let beliefsWritten = 0
@@ -1236,6 +1521,8 @@ export async function runMiddlewareCycle(
   let webhooksDispatched = 0
   let contradictionsDetected = 0
   let enrichedPrimaryEvents = 0
+  let crossCycleFoldedCount = 0
+  let blindspots: BlindspotAlert[] = []
   const updatedL5Sources = new Set<string>()
   const catalogMonitors: CatalogDiffMonitorResult[] = []
   const pageMonitors: PageDiffMonitorResult[] = []
@@ -1243,7 +1530,12 @@ export async function runMiddlewareCycle(
 
   try {
     const existingFirstSeenByClusterId = new Map<string, string>()
-    if (knowledge && clusters.length > 0) {
+    const recentEvents = knowledge ? loadRecentIntelEvents(knowledge, startedMs) : []
+    for (const ev of recentEvents) {
+      existingFirstSeenByClusterId.set(ev.clusterId, ev.firstSeenAt)
+    }
+
+    if (knowledge && !dryRun && clusters.length > 0) {
       if (!knowledge.schemas.getSchema(INTEL_EVENTS_SCHEMA_ID)) {
         knowledge.schemas.registerSchema({
           schemaId: INTEL_EVENTS_SCHEMA_ID,
@@ -1266,23 +1558,327 @@ export async function runMiddlewareCycle(
       }
     }
 
-    const clusterFirstSeenMap = new Map<string, string>()
-    const eventRecords = clusters.map((c) => {
-      const firstSeenAt = resolveClusterFirstSeenAt(c, existingFirstSeenByClusterId.get(c.clusterId), startedAt)
-      clusterFirstSeenMap.set(c.clusterId, firstSeenAt)
-      return buildClusterEventRecord(c, blindspotClusterIds, firstSeenAt, startedAt)
-    })
+    // Cross-cycle L2 folding: match newly formed clusters against trailing 48h active intel_events
+    const directMatches = new Map<number, { existingIdx: number; method: 'canonical_url' | 'lexical_merge' | 'llm_semantic' }>()
+    const llmBorderlineCandidates: Array<{
+      newIdx: number
+      existingIdx: number
+      newTitle: string
+      newSummary: string
+      existingTitle: string
+      existingSummary: string
+    }> = []
 
-    if (knowledge && clusters.length > 0) {
+    if (recentEvents.length > 0 && clusters.length > 0) {
+      const recentByUrl = new Map<string, number>()
+      const recentByClusterId = new Map<string, number>()
+      recentEvents.forEach((ev, idx) => {
+        recentByClusterId.set(ev.clusterId, idx)
+        if (ev.normalizedUrl && !recentByUrl.has(ev.normalizedUrl)) {
+          recentByUrl.set(ev.normalizedUrl, idx)
+        }
+      })
+
+      for (let cIdx = 0; cIdx < clusters.length; cIdx += 1) {
+        const cluster = clusters[cIdx]!
+        const primary = cluster.primary
+        const title = nonEmptyString(primary.title) ?? primary.bodyText?.slice(0, 120) ?? cluster.clusterId
+        const summary = (primary.bodyText ?? '').slice(0, 300)
+        const primaryUrl = cluster.attribution.resolvedPrimaryUrl ?? primary.canonicalUrl ?? primary.url
+        const normUrl = primaryUrl ? (normalizeUrlForIdentity(primaryUrl) ?? primaryUrl) : undefined
+
+        // 1. Exact clusterId or normalized URL match
+        const byCid = recentByClusterId.get(cluster.clusterId)
+        if (byCid !== undefined) {
+          directMatches.set(cIdx, { existingIdx: byCid, method: 'canonical_url' })
+          continue
+        }
+        if (normUrl && recentByUrl.has(normUrl)) {
+          directMatches.set(cIdx, { existingIdx: recentByUrl.get(normUrl)!, method: 'canonical_url' })
+          continue
+        }
+
+        // 2. Lexical / entity overlap against recent 48h clusters (with anti-over-merge guard)
+        const newTokens = tokenizeForCrossCycle(title)
+        const newEntityKey = normalizeEntityMatchKey(
+          extractSubjectEntity(title, summary, cluster.attribution.resolvedPrimaryDomain ?? primary.sourceId),
+        )
+
+        let bestIdx = -1
+        let bestScore = 0
+        let borderlineIdx = -1
+        let borderlineScore = 0
+
+        for (let eIdx = 0; eIdx < recentEvents.length; eIdx += 1) {
+          const ev = recentEvents[eIdx]!
+          const existingTitle = nonEmptyString(ev.record.title) ?? ev.clusterId
+          // Never fold a contradicting/reversing event (e.g. "cancels" vs "confirms" or price change)
+          // into the prior announcement cluster — reversals must become distinct beliefs for L3.
+          if (isPotentialContradictionPair(existingTitle, title)) continue
+
+          const { shared, jaccard } = tokenOverlap(newTokens, ev.titleTokens)
+          const sameEntity = Boolean(newEntityKey && ev.entityKey && newEntityKey === ev.entityKey)
+
+          const strongLexical =
+            jaccard >= 0.45 ||
+            (shared >= 2 && jaccard >= 0.28) ||
+            (sameEntity && shared >= 2) ||
+            (shared >= 3 && jaccard >= 0.2)
+
+          if (strongLexical) {
+            const existingSynthetic: ClusterableSignal = {
+              signalId: `existing:${ev.clusterId}`,
+              sourceId: nonEmptyString(ev.record.primarySourceId) ?? 'existing',
+              title: existingTitle,
+              bodyText: nonEmptyString(ev.record.summary) ?? '',
+              ...(nonEmptyString(ev.record.primaryUrl) ? { canonicalUrl: String(ev.record.primaryUrl) } : {}),
+            }
+            const guardCheck = validateMergeGroup([existingSynthetic, primary])
+            if (!guardCheck.allowed) continue
+            const score = jaccard + shared * 0.1 + (sameEntity ? 0.15 : 0)
+            if (score > bestScore) {
+              bestScore = score
+              bestIdx = eIdx
+            }
+          } else if (options.llmConfig && (sameEntity || shared >= 1)) {
+            const score = jaccard + shared * 0.1 + (sameEntity ? 0.2 : 0)
+            if (score > borderlineScore) {
+              borderlineScore = score
+              borderlineIdx = eIdx
+            }
+          }
+        }
+
+        if (bestIdx >= 0) {
+          directMatches.set(cIdx, { existingIdx: bestIdx, method: 'lexical_merge' })
+        } else if (borderlineIdx >= 0 && llmBorderlineCandidates.length < 25) {
+          const ev = recentEvents[borderlineIdx]!
+          llmBorderlineCandidates.push({
+            newIdx: cIdx,
+            existingIdx: borderlineIdx,
+            newTitle: title,
+            newSummary: summary,
+            existingTitle: nonEmptyString(ev.record.title) ?? ev.clusterId,
+            existingSummary: nonEmptyString(ev.record.summary) ?? '',
+          })
+        }
+      }
+
+      // 3. Optional LLM semantic confirmation for borderline cross-cycle candidates (e.g. cross-lingual)
+      if (options.llmConfig && llmBorderlineCandidates.length > 0) {
+        const llmMatches = await confirmCrossCycleMatchesWithLlm(
+          options.llmConfig,
+          llmBorderlineCandidates,
+          warnings,
+        )
+        for (const [newIdx, existingIdx] of llmMatches.entries()) {
+          const cluster = clusters[newIdx]!
+          const ev = recentEvents[existingIdx]!
+          const existingSynthetic: ClusterableSignal = {
+            signalId: `existing:${ev.clusterId}`,
+            sourceId: nonEmptyString(ev.record.primarySourceId) ?? 'existing',
+            title: nonEmptyString(ev.record.title) ?? ev.clusterId,
+            bodyText: nonEmptyString(ev.record.summary) ?? '',
+            ...(nonEmptyString(ev.record.primaryUrl) ? { canonicalUrl: String(ev.record.primaryUrl) } : {}),
+          }
+          if (validateMergeGroup([existingSynthetic, cluster.primary]).allowed) {
+            directMatches.set(newIdx, { existingIdx, method: 'llm_semantic' })
+          }
+        }
+      }
+    }
+
+    // Apply cross-cycle folds & build event records
+    const clusterFirstSeenMap = new Map<string, string>()
+    const clusterEffectiveIdMap = new Map<number, string>()
+    const mergedEventRecords: Record<string, unknown>[] = []
+    const mergedExistingByClusterId = new Map<string, Record<string, unknown>>()
+
+    for (let cIdx = 0; cIdx < clusters.length; cIdx += 1) {
+      const c = clusters[cIdx]!
+      const match = directMatches.get(cIdx)
+      if (match) {
+        const ev = recentEvents[match.existingIdx]!
+        const firstSeenAt = resolveClusterFirstSeenAt(c, ev.firstSeenAt, startedAt)
+        clusterFirstSeenMap.set(ev.clusterId, firstSeenAt)
+        clusterEffectiveIdMap.set(cIdx, ev.clusterId)
+
+        const newUniqueSignals = c.signals.filter((s) => !ev.signalIds.includes(s.signalId))
+        for (const s of newUniqueSignals) ev.signalIds.push(s.signalId)
+        for (const src of c.sources) {
+          if (!ev.sources.includes(src)) ev.sources.push(src)
+        }
+        for (const s of c.signals) {
+          const camp = nonEmptyString(s.campTag)
+          if (camp) {
+            if (!ev.campTags.includes(camp)) ev.campTags.push(camp)
+            ev.campCounts[camp] = (ev.campCounts[camp] ?? 0) + (newUniqueSignals.includes(s) ? 1 : 0)
+            if (ev.campCounts[camp] === 0) ev.campCounts[camp] = 1
+          }
+        }
+        const addedCount = Math.max(newUniqueSignals.length, c.signals.some((s) => !ev.sources.includes(s.sourceId)) ? 1 : 0)
+        ev.signalCount = Math.max(ev.signalCount + addedCount, ev.signalIds.length)
+        ev.echoCount = Math.max(ev.echoCount + addedCount, ev.sources.length)
+        ev.firstSeenAt = firstSeenAt
+        if (c.primary.credibilityTier !== undefined) {
+          ev.credibilityTier =
+            ev.credibilityTier !== undefined
+              ? Math.min(ev.credibilityTier, c.primary.credibilityTier)
+              : c.primary.credibilityTier
+        }
+
+        const combinedSignals = buildCombinedBridgingSignals(ev, newUniqueSignals)
+        const recomputedBridging = evaluateBridging(combinedSignals, bridgingPolicy)
+        const effectiveMergeMethod =
+          match.method === 'llm_semantic'
+            ? 'llm_semantic'
+            : match.method === 'canonical_url' && ev.record.mergeMethod !== 'llm_semantic'
+              ? 'canonical_url'
+              : ev.record.mergeMethod === 'llm_semantic'
+                ? 'llm_semantic'
+                : 'lexical_merge'
+
+        const updatedRecord: Record<string, unknown> = {
+          ...ev.record,
+          clusterId: ev.clusterId,
+          signalCount: ev.signalCount,
+          echoCount: ev.echoCount,
+          sources: [...ev.sources],
+          signalIds: [...ev.signalIds],
+          campTags: [...ev.campTags],
+          ...(ev.campTags[0] ? { campTag: nonEmptyString(ev.record.campTag) ?? ev.campTags[0] } : {}),
+          campCounts: { ...ev.campCounts },
+          mergeMethod: effectiveMergeMethod,
+          bridgingStatus: recomputedBridging.status,
+          bridgingMultiplier: recomputedBridging.multiplier,
+          ...(ev.credibilityTier !== undefined ? { credibilityTier: ev.credibilityTier } : {}),
+          firstSeenAt,
+          observedAt: startedAt,
+        }
+        ev.record = updatedRecord
+        ev.dirty = true
+        mergedExistingByClusterId.set(ev.clusterId, updatedRecord)
+        crossCycleFoldedCount += c.signals.length
+      } else {
+        const firstSeenAt = resolveClusterFirstSeenAt(c, existingFirstSeenByClusterId.get(c.clusterId), startedAt)
+        clusterFirstSeenMap.set(c.clusterId, firstSeenAt)
+        clusterEffectiveIdMap.set(cIdx, c.clusterId)
+        mergedEventRecords.push(buildClusterEventRecord(c, new Set(), firstSeenAt, startedAt))
+      }
+    }
+
+    // L4: blindspot detection across the active 48h event pool (fresh <= 72h events covered exclusively by 1 camp)
+    const allEventRecordsToWrite = [...mergedExistingByClusterId.values(), ...mergedEventRecords]
+    const blindspotClusterIds = new Set<string>()
+    if (declaredCamps.length >= 2) {
+      const blindspotCutoffMs = startedMs - BLINDSPOT_MAX_AGE_HOURS * 3_600_000
+      const poolById = new Map<string, Record<string, unknown>>()
+      for (const ev of recentEvents) poolById.set(ev.clusterId, ev.record)
+      for (const rec of allEventRecordsToWrite) {
+        const cid = nonEmptyString(rec.clusterId)
+        if (cid) poolById.set(cid, rec)
+      }
+
+      const freshPoolRecords = [...poolById.values()].filter((rec) => {
+        const pubMs = parseIsoMs(rec.publishedAt) ?? parseIsoMs(rec.firstSeenAt) ?? parseIsoMs(rec.observedAt)
+        return pubMs === null || pubMs >= blindspotCutoffMs
+      })
+
+      const poolEventsForDetector = freshPoolRecords.map((rec) => {
+        const campCounts: Record<string, number> = {}
+        if (isPlainObject(rec.campCounts)) {
+          for (const [k, v] of Object.entries(rec.campCounts)) {
+            if (typeof v === 'number' && Number.isFinite(v) && v > 0) campCounts[k] = v
+          }
+        }
+        if (Object.keys(campCounts).length === 0) {
+          const tags = Array.isArray(rec.campTags)
+            ? rec.campTags.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+            : nonEmptyString(rec.campTag)
+              ? [nonEmptyString(rec.campTag)!]
+              : []
+          const sigCount = typeof rec.signalCount === 'number' && rec.signalCount > 0 ? rec.signalCount : 1
+          if (tags.length === 1) campCounts[tags[0]!] = sigCount
+          else for (const t of tags) campCounts[t] = 1
+        }
+        return {
+          eventId: nonEmptyString(rec.clusterId) ?? 'unknown',
+          title: nonEmptyString(rec.title) ?? nonEmptyString(rec.clusterId) ?? 'Untitled',
+          campCounts,
+          signalCount: typeof rec.signalCount === 'number' ? rec.signalCount : 1,
+        }
+      })
+
+      blindspots = detectBlindspots(poolEventsForDetector, {
+        declaredCamps,
+        ...(bridgingPolicy.bridgingPairs?.length ? { bridgingPairs: bridgingPolicy.bridgingPairs } : {}),
+        minLeadingCampSamples: 2,
+      })
+      for (const b of blindspots) {
+        if (b.eventId) blindspotClusterIds.add(b.eventId)
+      }
+
+      // Also include high-signal fresh Tier-1 single-camp events (covered exclusively by 1 declared camp, 0 by others)
+      const declaredSet = new Set(declaredCamps)
+      for (const rec of freshPoolRecords) {
+        const cid = nonEmptyString(rec.clusterId)
+        if (!cid || blindspotClusterIds.has(cid)) continue
+        const tier = parseCredibilityTier(rec.credibilityTier)
+        if (tier !== 1) continue
+        const tags = Array.isArray(rec.campTags)
+          ? [...new Set(rec.campTags.filter((x): x is string => typeof x === 'string' && declaredSet.has(x.trim())))]
+          : nonEmptyString(rec.campTag) && declaredSet.has(nonEmptyString(rec.campTag)!)
+            ? [nonEmptyString(rec.campTag)!]
+            : []
+        if (tags.length !== 1) continue
+        const leadingCamp = tags[0]!
+        const silentCamps = declaredCamps.filter((c) => c !== leadingCamp)
+        if (silentCamps.length === 0) continue
+        const title = nonEmptyString(rec.title) ?? cid
+        const campCounts: Record<string, number> = {}
+        for (const c of declaredCamps) campCounts[c] = c === leadingCamp ? (typeof rec.signalCount === 'number' ? rec.signalCount : 1) : 0
+        blindspotClusterIds.add(cid)
+        blindspots.push({
+          eventId: cid,
+          eventTitle: title,
+          leadingCamp,
+          leadingCount: campCounts[leadingCamp]!,
+          silentCamps,
+          signalCount: typeof rec.signalCount === 'number' ? rec.signalCount : 1,
+          suggestedCounterQuery: `Find ${silentCamps.join(' / ')} counter-coverage for "${title}" (${leadingCamp} Tier-1 lead)`,
+          campCounts,
+          bridgingPair: null,
+        })
+      }
+    }
+
+    for (const rec of allEventRecordsToWrite) {
+      const cid = nonEmptyString(rec.clusterId)
+      if (cid) rec.isBlindspot = blindspotClusterIds.has(cid)
+    }
+
+    const eventRecords = allEventRecordsToWrite
+
+    if (knowledge && !dryRun && eventRecords.length > 0) {
       const writeRes = knowledge.schemas.writeRecords(INTEL_EVENTS_SCHEMA_ID, eventRecords, {
         sourceId: 'middleware:cycle',
         observedAt: startedAt,
       })
       recordsWritten += writeRes.inserted + writeRes.updated + writeRes.versioned
 
-      for (const cluster of clusters) {
-        const firstSeenAt = clusterFirstSeenMap.get(cluster.clusterId) ?? startedAt
-        const belief = writeClusterBelief(knowledge, cluster, blindspotClusterIds, namespace, firstSeenAt, startedAt)
+      for (let cIdx = 0; cIdx < clusters.length; cIdx += 1) {
+        const cluster = clusters[cIdx]!
+        const effectiveId = clusterEffectiveIdMap.get(cIdx) ?? cluster.clusterId
+        const firstSeenAt = clusterFirstSeenMap.get(effectiveId) ?? startedAt
+        const belief = writeClusterBelief(
+          knowledge,
+          cluster,
+          blindspotClusterIds,
+          namespace,
+          firstSeenAt,
+          startedAt,
+          effectiveId,
+        )
         writtenBeliefs.push(belief)
         beliefsWritten += 1
       }
@@ -1298,7 +1894,7 @@ export async function runMiddlewareCycle(
     }
 
     // L5: update source health telemetry for every scanned source
-    if (knowledge && signals.length > 0) {
+    if (knowledge && !dryRun && signals.length > 0) {
       const primarySourceSignal = new Map<string, string>()
       for (const cluster of clusters) {
         if (!primarySourceSignal.has(cluster.primary.sourceId)) {
@@ -1330,7 +1926,7 @@ export async function runMiddlewareCycle(
       }
       const res = await runCatalogDiffMonitor(effectiveMon, {
         dataDir,
-        ...(knowledge ? { knowledge } : {}),
+        ...(knowledge && !dryRun ? { knowledge } : {}),
         ...(options.fetchResponse ? { fetchResponse: options.fetchResponse } : {}),
         ...(options.webhookFetch ? { webhookFetch: options.webhookFetch } : {}),
         ...(options.allowPrivateHosts !== undefined ? { allowPrivateHosts: options.allowPrivateHosts } : {}),
@@ -1342,7 +1938,7 @@ export async function runMiddlewareCycle(
       webhooksDispatched += res.webhooksDispatched
       if (res.status === 'error') {
         warnings.push(`catalogMonitor[${mon.id}]: ${res.error ?? 'unknown error'}`)
-      } else if (knowledge) {
+      } else if (knowledge && !dryRun) {
         if (res.status === 'changed') {
           knowledge.intelligence.reputation.recordFeedback({
             sourceId: res.sourceId,
@@ -1419,7 +2015,7 @@ export async function runMiddlewareCycle(
       }
       const res = await runPageDiffMonitor(effectiveMon, {
         dataDir,
-        ...(knowledge ? { knowledge } : {}),
+        ...(knowledge && !dryRun ? { knowledge } : {}),
         ...(options.fetchResponse ? { fetchResponse: options.fetchResponse } : {}),
         ...(options.webhookFetch ? { webhookFetch: options.webhookFetch } : {}),
         ...(options.allowPrivateHosts !== undefined ? { allowPrivateHosts: options.allowPrivateHosts } : {}),
@@ -1431,7 +2027,7 @@ export async function runMiddlewareCycle(
       webhooksDispatched += res.webhooksDispatched
       if (res.status === 'error') {
         warnings.push(`pageMonitor[${mon.id}]: ${res.error ?? 'unknown error'}`)
-      } else if (knowledge) {
+      } else if (knowledge && !dryRun) {
         if (res.status === 'changed') {
           knowledge.intelligence.reputation.recordFeedback({
             sourceId: res.sourceId,
@@ -1447,7 +2043,7 @@ export async function runMiddlewareCycle(
     }
 
     // Dispatch cycle-level webhooks
-    if (knowledge && dispatchWebhooks) {
+    if (knowledge && !dryRun && dispatchWebhooks) {
       if (eventRecords.length > 0) {
         const batchRes = await knowledge.webhooks.dispatcher.dispatchEvent({
           eventType: 'signals.batch',
@@ -1491,6 +2087,11 @@ export async function runMiddlewareCycle(
     })
     watermarkUpdated = true
   }
+
+  const intraCycleFolded = Math.max(0, rawItemCount - clusters.length)
+  const foldedCount = Math.min(rawItemCount, intraCycleFolded + crossCycleFoldedCount)
+  const clusterCount = clusters.length
+  const foldRate = rawItemCount > 0 ? Math.round((foldedCount / rawItemCount) * 10_000) / 10_000 : 0
 
   const finishedAt = nowFn()
   return {

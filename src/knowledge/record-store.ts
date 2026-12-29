@@ -174,6 +174,26 @@ function parseData(raw: string): Record<string, unknown> {
   }
 }
 
+/**
+ * Preserve the earliest valid `firstSeenAt` timestamp when re-upserting an existing
+ * `(schema_id, record_key)` row so re-ingestion or backfills never move `firstSeenAt` forward.
+ */
+function preserveEarliestFirstSeenAt(
+  existingData: Record<string, unknown>,
+  incomingData: Record<string, unknown>,
+): Record<string, unknown> {
+  const existingFirst = typeof existingData.firstSeenAt === 'string' ? existingData.firstSeenAt.trim() : ''
+  const existingMs = existingFirst ? Date.parse(existingFirst) : Number.NaN
+  if (!Number.isFinite(existingMs)) return incomingData
+
+  const incomingFirst = typeof incomingData.firstSeenAt === 'string' ? incomingData.firstSeenAt.trim() : ''
+  const incomingMs = incomingFirst ? Date.parse(incomingFirst) : Number.NaN
+  if (!Number.isFinite(incomingMs) || existingMs < incomingMs) {
+    return { ...incomingData, firstSeenAt: existingFirst }
+  }
+  return incomingData
+}
+
 function mapSchema(row: SchemaRow): KnowledgeSchema {
   let jsonSchema: JsonSchema = {}
   try {
@@ -647,6 +667,18 @@ export class CustomSchemaStore {
 
       for (const item of prepared) {
         const latestRow = latestStmt.get(schemaId, item.recordKey) as RecordRow | undefined
+        let effectiveData = item.data
+        let effectiveDataJson = item.dataJson
+        let effectiveDataHash = item.dataHash
+        if (latestRow) {
+          const existingData = parseData(latestRow.data_json)
+          const preserved = preserveEarliestFirstSeenAt(existingData, item.data)
+          if (preserved !== item.data) {
+            effectiveData = preserved
+            effectiveDataJson = JSON.stringify(effectiveData)
+            effectiveDataHash = hashData(effectiveData)
+          }
+        }
         if (schema.updatePolicy === 'upsert') {
           if (!latestRow) {
             const rowId = randomUUID()
@@ -656,8 +688,8 @@ export class CustomSchemaStore {
               item.recordKey,
               1,
               1,
-              item.dataJson,
-              item.dataHash,
+              effectiveDataJson,
+              effectiveDataHash,
               sourceId,
               signalId,
               observedAt,
@@ -670,20 +702,20 @@ export class CustomSchemaStore {
               recordKey: item.recordKey,
               version: 1,
               isLatest: true,
-              data: item.data,
-              dataHash: item.dataHash,
+              data: effectiveData,
+              dataHash: effectiveDataHash,
               sourceId,
               signalId,
               observedAt,
               updatedAt,
               deletedAt: null,
             })
-          } else if (latestRow.data_hash === item.dataHash) {
+          } else if (latestRow.data_hash === effectiveDataHash) {
             result.unchanged += 1
           } else {
             updateLatestStmt.run(
-              item.dataJson,
-              item.dataHash,
+              effectiveDataJson,
+              effectiveDataHash,
               sourceId,
               signalId,
               observedAt,
@@ -697,8 +729,8 @@ export class CustomSchemaStore {
               recordKey: item.recordKey,
               version: latestRow.version,
               isLatest: true,
-              data: item.data,
-              dataHash: item.dataHash,
+              data: effectiveData,
+              dataHash: effectiveDataHash,
               sourceId,
               signalId,
               observedAt,
@@ -718,8 +750,8 @@ export class CustomSchemaStore {
             item.recordKey,
             1,
             1,
-            item.dataJson,
-            item.dataHash,
+            effectiveDataJson,
+            effectiveDataHash,
             sourceId,
             signalId,
             observedAt,
@@ -732,15 +764,15 @@ export class CustomSchemaStore {
             recordKey: item.recordKey,
             version: 1,
             isLatest: true,
-            data: item.data,
-            dataHash: item.dataHash,
+            data: effectiveData,
+            dataHash: effectiveDataHash,
             sourceId,
             signalId,
             observedAt,
             updatedAt,
             deletedAt: null,
           })
-        } else if (latestRow.data_hash === item.dataHash) {
+        } else if (latestRow.data_hash === effectiveDataHash) {
           result.unchanged += 1
         } else {
           markNotLatestStmt.run(schemaId, item.recordKey)
@@ -753,8 +785,8 @@ export class CustomSchemaStore {
             item.recordKey,
             version,
             1,
-            item.dataJson,
-            item.dataHash,
+            effectiveDataJson,
+            effectiveDataHash,
             sourceId,
             signalId,
             observedAt,
@@ -768,8 +800,8 @@ export class CustomSchemaStore {
             recordKey: item.recordKey,
             version,
             isLatest: true,
-            data: item.data,
-            dataHash: item.dataHash,
+            data: effectiveData,
+            dataHash: effectiveDataHash,
             sourceId,
             signalId,
             observedAt,

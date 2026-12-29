@@ -24,6 +24,10 @@ import {
 } from '../middleware/digest.ts'
 import { buildPinnedExportPack } from '../middleware/export-pack.ts'
 import {
+  evaluateAccuracy,
+  renderAccuracyEvalMarkdown,
+} from '../middleware/accuracy-eval.ts'
+import {
   runMiddlewareCycle,
   type MiddlewareCycleReport,
   type MonitorsConfig,
@@ -1038,6 +1042,51 @@ export async function runExportPackCommand(
     return 0
   } catch (err) {
     io.stderr(`stream export-pack: ${(err as Error).message}`)
+    return 1
+  }
+}
+
+// ── 9. stream eval-accuracy ──────────────────────────────────────────────────────
+
+export interface EvalAccuracyCommand {
+  kind: 'eval-accuracy'
+  hours: number
+  days: number
+  channel?: string
+  namespace?: string
+  format: 'json' | 'markdown'
+}
+
+export interface EvalAccuracyCommandDeps extends SharedMiddlewareDeps {
+  nowIso?: string
+}
+
+export async function runEvalAccuracyCommand(
+  cmd: EvalAccuracyCommand,
+  deps: EvalAccuracyCommandDeps = {},
+): Promise<number> {
+  const io = deps.io ?? defaultIo
+  const env = deps.env ?? process.env
+  const home = deps.homeDir ?? homedir()
+  const dataDir = resolve(deps.dataDir ?? defaultDataDir(env, home))
+
+  try {
+    const report = evaluateAccuracy({
+      dataDir,
+      hours: cmd.hours,
+      days: cmd.days,
+      ...(cmd.channel ? { channel: cmd.channel } : {}),
+      ...(cmd.namespace ? { namespace: cmd.namespace } : {}),
+      ...(deps.nowIso ? { nowIso: deps.nowIso } : {}),
+    })
+    if (cmd.format === 'markdown') {
+      io.stdout(renderAccuracyEvalMarkdown(report).trimEnd())
+    } else {
+      io.stdout(JSON.stringify(report, null, 2))
+    }
+    return 0
+  } catch (err) {
+    io.stderr(`stream eval-accuracy: ${(err as Error).message}`)
     return 1
   }
 }

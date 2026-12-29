@@ -513,4 +513,53 @@ describe('KnowledgeMiddlewareStore', () => {
     expect(positional.mode).toBe('schema')
     expect(positional.inserted).toBe(1)
   })
+
+  it('preserves earliest firstSeenAt on upsert so re-upserts never move firstSeenAt forward', () => {
+    store.schemas.registerSchema({
+      schemaId: 'lead_time_events',
+      name: 'Lead Time Events',
+      primaryKey: 'id',
+      updatePolicy: 'upsert',
+      jsonSchema: { type: 'object', additionalProperties: true },
+    })
+
+    const t1 = '2026-03-01T08:00:00.000Z'
+    const t2 = '2026-05-10T12:00:00.000Z'
+    const t0 = '2026-02-20T06:00:00.000Z'
+
+    const first = store.schemas.writeRecords(
+      'lead_time_events',
+      [{ id: 'ev-1', title: 'Initial Filing', firstSeenAt: t1 }],
+      { observedAt: t1 },
+    )
+    expect(first.inserted).toBe(1)
+
+    // Re-upserting with a later firstSeenAt MUST keep t1 and count as unchanged
+    const replaySame = store.schemas.writeRecords(
+      'lead_time_events',
+      [{ id: 'ev-1', title: 'Initial Filing', firstSeenAt: t2 }],
+      { observedAt: t2 },
+    )
+    expect(replaySame.unchanged).toBe(1)
+    expect(replaySame.updated).toBe(0)
+    expect(store.schemas.queryRecords('lead_time_events')[0]!.data.firstSeenAt).toBe(t1)
+
+    // Updating another field with a later firstSeenAt MUST still preserve t1
+    const updatedField = store.schemas.writeRecords(
+      'lead_time_events',
+      [{ id: 'ev-1', title: 'Initial Filing (Enriched)', firstSeenAt: t2 }],
+      { observedAt: t2 },
+    )
+    expect(updatedField.updated).toBe(1)
+    expect(store.schemas.queryRecords('lead_time_events')[0]!.data.firstSeenAt).toBe(t1)
+
+    // Supplying an even earlier firstSeenAt IS allowed to backdate to the true earliest sighting
+    const earlier = store.schemas.writeRecords(
+      'lead_time_events',
+      [{ id: 'ev-1', title: 'Initial Filing (Enriched)', firstSeenAt: t0 }],
+      { observedAt: t2 },
+    )
+    expect(earlier.updated).toBe(1)
+    expect(store.schemas.queryRecords('lead_time_events')[0]!.data.firstSeenAt).toBe(t0)
+  })
 })

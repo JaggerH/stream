@@ -237,4 +237,96 @@ describe('daily >=95% compression digest + firstSeenAt lead-time ledger', () => 
     expect(out.join('\n')).toContain('# Daily Intelligence Digest (24h)')
     expect(out.join('\n')).toContain('96.0%')
   })
+
+  it('filters out ancient backfills (>14d publishedAt), excludes quarterly n_port from Top 8 & blindspotCard, and guarantees non-empty summaries', () => {
+    const nowIso = '2026-05-10T12:00:00.000Z'
+    store.schemas.registerSchema({
+      schemaId: 'primary_sec_filings',
+      name: 'Primary SEC Filings',
+      primaryKey: 'filingId',
+      updatePolicy: 'upsert',
+      jsonSchema: { type: 'object', additionalProperties: true },
+    })
+
+    // 1. Ancient 2022 blog backfill freshly upserted today -> MUST be rejected!
+    // 2. Fresh intel event with empty summary "" -> MUST stay and receive guaranteed non-empty summary!
+    store.schemas.writeRecords(
+      'intel_events',
+      [
+        {
+          clusterId: 'evt-ancient-2022',
+          title: '2022 Legacy Blog Archive Post',
+          summary: 'Ancient post backfilled today.',
+          primaryUrl: 'https://archive.example.com/2022-post',
+          primaryDomain: 'archive.example.com',
+          primarySourceId: 'src-archive',
+          signalCount: 5,
+          echoCount: 5,
+          credibilityTier: 1,
+          publishedAt: '2022-03-15T10:00:00.000Z',
+          firstSeenAt: '2026-05-10T09:00:00.000Z',
+          observedAt: '2026-05-10T10:00:00.000Z',
+        },
+        {
+          clusterId: 'evt-fresh-empty-summary',
+          title: 'Solaris Photonic Chip Ships Volume Samples',
+          summary: '',
+          primaryUrl: 'https://solaris.example.com/news/samples',
+          primaryDomain: 'solaris.example.com',
+          primarySourceId: 'src-solaris',
+          signalCount: 2,
+          echoCount: 2,
+          credibilityTier: 1,
+          campTag: 'hardware_lab',
+          isBlindspot: true,
+          publishedAt: '2026-05-10T06:00:00.000Z',
+          firstSeenAt: '2026-05-10T06:30:00.000Z',
+          observedAt: '2026-05-10T10:00:00.000Z',
+        },
+      ],
+      { observedAt: '2026-05-10T10:00:00.000Z' },
+    )
+
+    // 3. Quarterly N-PORT filing (must NOT appear in Top 8 or blindspotCard) + Fresh Form D with empty summary (MAY appear with synthesized summary)
+    store.schemas.writeRecords(
+      'primary_sec_filings',
+      [
+        {
+          filingId: 'nport-stale-1',
+          filingType: 'n_port',
+          company: 'Quarterly Mark Corp',
+          reportDate: '2026-03-31',
+          filingDate: '2026-05-09',
+          summary: '',
+          firstSeenAt: '2026-05-10T08:00:00.000Z',
+        },
+        {
+          filingId: 'formd-fresh-1',
+          filingType: 'form_d',
+          form: 'Form D',
+          company: 'Zephyr Grid Storage',
+          amount: '$120M',
+          filingDate: '2026-05-09T14:00:00.000Z',
+          summary: '',
+          url: 'https://www.sec.gov/Archives/edgar/data/999/formd.xml',
+          firstSeenAt: '2026-05-10T07:00:00.000Z',
+        },
+      ],
+      { observedAt: '2026-05-10T10:00:00.000Z' },
+    )
+
+    const digest = buildDailyDigest(store, { hours: 24, limit: 8, nowIso })
+    const titles = digest.cards.map((c) => c.title)
+    expect(titles.some((t) => t.includes('2022 Legacy Blog Archive'))).toBe(false)
+    expect(titles.some((t) => t.includes('Quarterly Mark Corp'))).toBe(false)
+    expect(titles.some((t) => t.includes('Solaris Photonic Chip'))).toBe(true)
+    expect(titles.some((t) => t.includes('Zephyr Grid Storage'))).toBe(true)
+
+    for (const card of digest.cards) {
+      expect(card.summary.trim().length).toBeGreaterThan(0)
+    }
+    expect(digest.blindspotCard).not.toBeNull()
+    expect(digest.blindspotCard!.id).toBe('evt-fresh-empty-summary')
+    expect(digest.blindspotCard!.summary.trim().length).toBeGreaterThan(0)
+  })
 })

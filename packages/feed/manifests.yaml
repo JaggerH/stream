@@ -122,3 +122,7 @@
       type: string
       required: false
       description: optional field name or dot-path mapped to item summary/text
+    emit_on_modify:
+      type: boolean
+      required: false
+      description: whether to emit modified records on subsequent ticks (default false for html-next-data, true for structured JSON catalogs)
