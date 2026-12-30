@@ -28,6 +28,11 @@ import {
   renderAccuracyEvalMarkdown,
 } from '../middleware/accuracy-eval.ts'
 import {
+  buildApiEconomicsSnapshot,
+  collectApiEconomics,
+  type ApiEconomicsSnapshot,
+} from '../middleware/api-economics.ts'
+import {
   runMiddlewareCycle,
   type MiddlewareCycleReport,
   type MonitorsConfig,
@@ -1088,5 +1093,116 @@ export async function runEvalAccuracyCommand(
   } catch (err) {
     io.stderr(`stream eval-accuracy: ${(err as Error).message}`)
     return 1
+  }
+}
+
+// ── 10. stream collect-api-economics ─────────────────────────────────────────────
+
+export interface CollectApiEconomicsCommand {
+  kind: 'collect-api-economics'
+  baseUrl?: string
+  token?: string
+  db?: string
+  outSnapshot?: string
+  asOf?: string
+  timeoutMs?: number
+  dryRun: boolean
+  json: boolean
+}
+
+export interface CollectApiEconomicsCommandDeps extends SharedMiddlewareDeps {
+  streamFetch?: typeof globalThis.fetch
+  now?: Date | string
+  maxRetries?: number
+  retryDelayMs?: number
+}
+
+function formatApiEconomicsSummary(snapshot: ApiEconomicsSnapshot): string {
+  const lines = [
+    `[stream collect-api-economics] status=${snapshot.status} asOf=${snapshot.asOfDate} month=${snapshot.priceMonth}`,
+    `  openrouter: ok=${snapshot.platforms.openrouter.ok} catalog=${snapshot.catalogCounts.openrouterStandardModels} usage=${snapshot.platforms.openrouter.usageCount}` +
+      (snapshot.indexOpenrouterLatest
+        ? ` all=$${snapshot.indexOpenrouterLatest.allPaidArticleWeightedUsd}/Mtok (${snapshot.indexOpenrouterLatest.all1gwRoicPct}% ${snapshot.indexOpenrouterLatest.allStatusZone}) closed=$${snapshot.indexOpenrouterLatest.closedOnlyArticleWeightedUsd}/Mtok (${snapshot.indexOpenrouterLatest.closed1gwRoicPct}% ${snapshot.indexOpenrouterLatest.closedStatusZone})`
+        : ''),
+    `  requesty:   ok=${snapshot.platforms.requesty.ok} catalog=${snapshot.catalogCounts.requestyModels} weeks=${snapshot.indexRequestyWeekly.length}` +
+      (snapshot.indexRequestyWeekly.length > 0
+        ? (() => {
+            const last = snapshot.indexRequestyWeekly[snapshot.indexRequestyWeekly.length - 1]!
+            return ` latest(${last.periodKey}) all=$${last.allPaidArticleWeightedUsd}/Mtok (${last.all1gwRoicPct}% ${last.allStatusZone}) closed=$${last.closedOnlyArticleWeightedUsd}/Mtok (${last.closed1gwRoicPct}% ${last.closedStatusZone})`
+          })()
+        : ''),
+  ]
+  if (snapshot.sync) {
+    const counts = Object.entries(snapshot.sync.ingested)
+      .map(([id, s]) => `${id}=${s.count}(+${s.inserted}/~${s.updated}/=${s.unchanged})`)
+      .join(', ')
+    lines.push(`  sync(${snapshot.sync.target} -> ${snapshot.sync.location}): ok=${snapshot.sync.ok} ${counts}`)
+  } else {
+    lines.push('  sync: skipped (dry-run or all platforms failed)')
+  }
+  for (const w of snapshot.warnings) {
+    lines.push(`  warn: ${w}`)
+  }
+  for (const e of snapshot.errors) {
+    lines.push(`  error: ${e}`)
+  }
+  return lines.join('\n')
+}
+
+export async function runCollectApiEconomicsCommand(
+  cmd: CollectApiEconomicsCommand,
+  deps: CollectApiEconomicsCommandDeps = {},
+): Promise<number> {
+  const io = deps.io ?? defaultIo
+  const env = deps.env ?? process.env
+
+  let db: Database.Database | null = null
+  try {
+    let store: KnowledgeMiddlewareStore['schemas'] | undefined
+    let storeLocation: string | undefined
+    let baseUrl: string | undefined
+    let token: string | undefined
+
+    if (!cmd.dryRun) {
+      if (cmd.db) {
+        const dbPath = resolve(cmd.db)
+        mkdirSync(dirname(dbPath), { recursive: true })
+        db = new Database(dbPath)
+        const knowledge = new KnowledgeMiddlewareStore(db)
+        store = knowledge.schemas
+        storeLocation = dbPath
+      } else {
+        baseUrl = resolveBackendBaseUrl(cmd.baseUrl, deps)
+        token = resolveApiToken(cmd.token, env)
+      }
+    }
+
+    const result = await collectApiEconomics({
+      ...(deps.now !== undefined ? { now: deps.now } : {}),
+      ...(cmd.asOf ? { asOfDate: cmd.asOf } : {}),
+      ...(deps.fetch ? { fetchImpl: deps.fetch } : {}),
+      ...(deps.streamFetch ? { streamFetchImpl: deps.streamFetch } : {}),
+      ...(cmd.timeoutMs !== undefined ? { timeoutMs: cmd.timeoutMs } : {}),
+      ...(deps.maxRetries !== undefined ? { maxRetries: deps.maxRetries } : {}),
+      ...(deps.retryDelayMs !== undefined ? { retryDelayMs: deps.retryDelayMs } : {}),
+      ...(store ? { store, storeLocation } : {}),
+      ...(baseUrl ? { baseUrl } : {}),
+      ...(token ? { token } : {}),
+      dryRun: cmd.dryRun,
+      ...(cmd.outSnapshot ? { outSnapshotPath: resolve(cmd.outSnapshot) } : {}),
+    })
+
+    const snapshot = buildApiEconomicsSnapshot(result)
+    if (cmd.json) {
+      io.stdout(JSON.stringify(snapshot, null, 2))
+    } else {
+      io.stdout(formatApiEconomicsSummary(snapshot))
+    }
+    return result.ok ? 0 : 1
+  } catch (err) {
+    io.stderr(`stream collect-api-economics: ${(err as Error).message}`)
+    return 1
+  } finally {
+    db?.close()
   }
 }

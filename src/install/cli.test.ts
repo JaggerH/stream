@@ -572,4 +572,62 @@ describe('统一中台子命令解析（init / serve / mcp --profile / import / 
     expect(parseCliArgs(['cycle', '--since-hours', '-5']).error).toMatch(/--since-hours/)
     expect(HELP).toContain('stream cycle')
   })
+
+  it('collect-api-economics [--base-url] [--db] [--out-snapshot] [--as-of] [--timeout-ms] [--dry-run] [--json]', () => {
+    const parsedHttp = parseCliArgs([
+      'collect-api-economics',
+      '--base-url',
+      'http://127.0.0.1:8900',
+      '--token',
+      'tok-1',
+      '--out-snapshot',
+      './out/latest.json',
+      '--as-of',
+      '2026-12-30',
+      '--timeout-ms',
+      '15000',
+      '--json',
+    ])
+    expect(parsedHttp.error).toBeUndefined()
+    expect(parsedHttp.unknown).toEqual([])
+    expect(parsedHttp.command).toEqual({
+      kind: 'collect-api-economics',
+      baseUrl: 'http://127.0.0.1:8900',
+      token: 'tok-1',
+      outSnapshot: resolve('./out/latest.json'),
+      asOf: '2026-12-30',
+      timeoutMs: 15000,
+      dryRun: false,
+      json: true,
+    })
+
+    const parsedDb = parseCliArgs([
+      'collect-api-economics',
+      '--db',
+      './var/knowledge.db',
+      '--dry-run',
+    ])
+    expect(parsedDb.error).toBeUndefined()
+    expect(parsedDb.command).toEqual({
+      kind: 'collect-api-economics',
+      db: resolve('./var/knowledge.db'),
+      dryRun: true,
+      json: false,
+    })
+
+    expect(parseCliArgs(['collect-api-economics', '--help']).help).toBe(true)
+    expect(
+      parseCliArgs([
+        'collect-api-economics',
+        '--base-url',
+        'http://127.0.0.1:8900',
+        '--db',
+        './knowledge.db',
+      ]).error,
+    ).toMatch(/不能同时指定/)
+    expect(parseCliArgs(['collect-api-economics', '--as-of', 'not-a-date']).error).toMatch(
+      /YYYY-MM-DD/,
+    )
+    expect(HELP).toContain('stream collect-api-economics')
+  })
 })
