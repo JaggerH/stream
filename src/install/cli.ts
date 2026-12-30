@@ -93,6 +93,17 @@ export type CliCommand =
       namespace?: string
       format: 'json' | 'markdown'
     }
+  | {
+      kind: 'collect-api-economics'
+      baseUrl?: string
+      token?: string
+      db?: string
+      outSnapshot?: string
+      asOf?: string
+      timeoutMs?: number
+      dryRun: boolean
+      json: boolean
+    }
   | { kind: 'skills-install'; url?: string; token?: string; hosts?: SkillHost[]; json: boolean }
   | { kind: 'add'; name: string; version?: string; restart?: RestartFlag }
   | { kind: 'remove'; name: string; restart?: RestartFlag }
@@ -121,6 +132,7 @@ const SUBCOMMANDS = [
   'digest',
   'export-pack',
   'eval-accuracy',
+  'collect-api-economics',
   'skills',
   'add',
   'remove',
@@ -805,6 +817,77 @@ export function parseCliArgs(argv: string[]): CliOptions {
           ...(namespace ? { namespace } : {}),
           format,
         }
+      } else if (a === 'collect-api-economics') {
+        let baseUrl: string | undefined
+        let token: string | undefined
+        let db: string | undefined
+        let outSnapshot: string | undefined
+        let asOf: string | undefined
+        let timeoutMs: number | undefined
+        let dryRun = false
+        let json = false
+        let bad = false
+        while (i + 1 < argv.length) {
+          const raw = argv[i + 1]!
+          const [f, inl] = splitFlag(raw)
+          if (f === '--dry-run') { dryRun = true; i++; continue }
+          if (f === '--json') { json = true; i++; continue }
+          if (
+            f === '--base-url'
+            || f === '--url'
+            || f === '--token'
+            || f === '--db'
+            || f === '--out-snapshot'
+            || f === '--as-of'
+            || f === '--timeout-ms'
+          ) {
+            const val = inl ?? argv[i + 2]
+            if (!val || (inl === undefined && val.startsWith('-'))) {
+              out.error = `${f} 需要一个值`
+              bad = true
+              break
+            }
+            if (f === '--base-url' || f === '--url') baseUrl = val
+            else if (f === '--token') token = val
+            else if (f === '--db') db = resolve(val)
+            else if (f === '--out-snapshot') outSnapshot = resolve(val)
+            else if (f === '--as-of') {
+              if (!/^\d{4}-\d{2}-\d{2}$/.test(val)) {
+                out.error = '--as-of 必须是 YYYY-MM-DD 格式'
+                bad = true
+                break
+              }
+              asOf = val
+            } else if (f === '--timeout-ms') {
+              const n = Number(val)
+              if (!Number.isInteger(n) || n < 100) {
+                out.error = '--timeout-ms 必须是 >= 100 的整数'
+                bad = true
+                break
+              }
+              timeoutMs = n
+            }
+            i += inl === undefined ? 2 : 1
+            continue
+          }
+          break
+        }
+        if (bad) continue
+        if (baseUrl && db) {
+          out.error = '--base-url 和 --db 不能同时指定（请二选一：HTTP 服务或直连 SQLite）'
+          continue
+        }
+        out.command = {
+          kind: 'collect-api-economics',
+          ...(baseUrl ? { baseUrl } : {}),
+          ...(token ? { token } : {}),
+          ...(db ? { db } : {}),
+          ...(outSnapshot ? { outSnapshot } : {}),
+          ...(asOf ? { asOf } : {}),
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          dryRun,
+          json,
+        }
       } else if (a === 'skills') {
         const verb = argv[i + 1]
         if (verb !== 'install') {
@@ -1039,6 +1122,13 @@ Usage:
   stream eval-accuracy [--data-dir <dir>] [--hours <n>] [--days <n>] [--channel <id-or-label>]
                        [--namespace <ns>] [--format json|markdown] [--json]
                                             Run reproducible 100-point Accuracy Rubric v1.1 evaluation (target >= 85)
+  stream collect-api-economics [--base-url <url>] [--token <tok>] [--db <path>]
+                               [--out-snapshot <path>] [--as-of <YYYY-MM-DD>]
+                               [--timeout-ms <n>] [--dry-run] [--json]
+                                            Collect OpenRouter + Requesty API pricing & usage telemetry,
+                                            compute 1GW GB300 ROIC weighted indices, and idempotently
+                                            upsert api_weighted_index / api_usage_snapshots /
+                                            api_model_prices_monthly custom schemas
   stream skills install [--url <baseUrl>] [--token <tok>] [--hosts claude-code,codex] [--json]
                                             Install Stream agent skills (POST /api/skills/install or local fallback)
   stream add <pkg>[@<ver>] [--restart|--no-restart]

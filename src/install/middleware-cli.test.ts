@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { HELP } from './cli.ts'
 import {
+  runCollectApiEconomicsCommand,
   runCycleCommand,
   runDoctorCommand,
   runImportCommand,
@@ -11,6 +12,7 @@ import {
   runReadCommand,
   runSkillsInstallCommand,
 } from './middleware-cli.ts'
+import { API_ECONOMICS_ENDPOINTS } from '../middleware/api-economics.ts'
 import { ItemStore } from '../item-store.ts'
 
 function captureIo() {
@@ -631,6 +633,100 @@ describe('stream cycle', () => {
     )
     expect(missingCode).toBe(2)
     expect(capMissing.stderr.join('\n')).toContain('source-meta file not found')
+  })
+})
+
+describe('stream collect-api-economics', () => {
+  let dir: string
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'stream-collect-econ-')) })
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
+
+  it('collects offline fixtures into --db and writes --out-snapshot with JSON summary', async () => {
+    const dbPath = join(dir, 'knowledge.db')
+    const snapshotPath = join(dir, 'api-economics-latest.json')
+    const orHtml = `<script>self.__next_f.push([1,${JSON.stringify(
+      JSON.stringify([
+        {
+          date: '2026-12-29',
+          model_permaslug: 'anthropic/claude-opus-5.6',
+          variant: 'standard',
+          total_prompt_tokens: 800,
+          total_completion_tokens: 200,
+          count: 10,
+        },
+      ]),
+    )}])</script>`
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url === API_ECONOMICS_ENDPOINTS.openrouterModels) {
+        return jsonResponse({
+          data: [
+            {
+              id: 'anthropic/claude-opus-5.6',
+              canonical_slug: 'anthropic/claude-opus-5.6',
+              name: 'Claude Opus 5.6',
+              created: 1762732800,
+              pricing: { prompt: '0.000004', completion: '0.00002', input_cache_read: '0.0000002' },
+            },
+          ],
+        })
+      }
+      if (url === API_ECONOMICS_ENDPOINTS.openrouterRankings) {
+        return new Response(orHtml, { status: 200 })
+      }
+      return new Response('outage', { status: 503 })
+    }) as unknown as typeof fetch
+
+    const cap = captureIo()
+    const code = await runCollectApiEconomicsCommand(
+      {
+        kind: 'collect-api-economics',
+        db: dbPath,
+        outSnapshot: snapshotPath,
+        asOf: '2026-12-30',
+        dryRun: false,
+        json: true,
+      },
+      {
+        fetch: fetchMock,
+        io: cap.io,
+        env: {},
+        now: '2026-12-30T10:00:00Z',
+        maxRetries: 0,
+        retryDelayMs: 0,
+      },
+    )
+
+    // Partial success (OpenRouter ok, Requesty 503) exits 0 and persists healthy platform cleanly
+    expect(code).toBe(0)
+    const parsed = JSON.parse(cap.stdout.join('\n'))
+    expect(parsed.status).toBe('partial')
+    expect(parsed.platforms.openrouter.ok).toBe(true)
+    expect(parsed.platforms.requesty.ok).toBe(false)
+    expect(parsed.indexOpenrouterLatest.allPaidArticleWeightedUsd).toBe(4.616)
+    expect(parsed.sync.ok).toBe(true)
+    expect(JSON.parse(readFileSync(snapshotPath, 'utf8')).status).toBe('partial')
+
+    // Dry-run returns 0 without touching DB
+    const capDry = captureIo()
+    const dryCode = await runCollectApiEconomicsCommand(
+      {
+        kind: 'collect-api-economics',
+        asOf: '2026-12-30',
+        dryRun: true,
+        json: false,
+      },
+      {
+        fetch: fetchMock,
+        io: capDry.io,
+        env: {},
+        now: '2026-12-30T10:00:00Z',
+        maxRetries: 0,
+        retryDelayMs: 0,
+      },
+    )
+    expect(dryCode).toBe(0)
+    expect(capDry.stdout.join('\n')).toContain('[stream collect-api-economics] status=partial')
   })
 })
 
