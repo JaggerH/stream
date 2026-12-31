@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import type { Recipe } from './recipe.ts'
+import { resolveRecipeEffectClass, type Recipe, type RecipeEffectClass } from './recipe.ts'
+export { resolveRecipeEffectClass, type RecipeEffectClass }
 import { assertStateIdPrefix, validateStateGraph, type StateGraph } from './state-graph.ts'
 import { validateRecipe } from './recipe-store.ts'
 import { recipeToManifest } from './recipe-manifest.ts'

@@ -312,6 +312,10 @@ export interface SourceManifest {
   uses?: string[]
   /** target-types this source can resolve (target-resolve model); empty = not a provider */
   provides?: string[]
+  /** declared side-effect flags (absent for read-only sources) */
+  effects?: Array<'write' | 'send'>
+  /** optional explicit drift-governance effect class */
+  effectClass?: 'read_only' | 'write_draft' | 'write_external'
   /** failover priority within a target-type (lower = tried first; absent = 100) */
   priority?: number
   /** which fetch param the Target key is placed into when resolving (default: url) */

@@ -1,6 +1,6 @@
 import type { A11yQuery } from './desktop-driver.ts'
 import type { ReadSpec } from './desktop-driver.ts'
-import type { RecipeMeta } from './recipe.ts'
+import type { RecipeEffectClass, RecipeMeta } from './recipe.ts'
 import type { TextWhere } from './desktop-recipe.ts'
 import type { Feature } from './state-graph.ts'
 
@@ -16,6 +16,7 @@ export interface AndroidRecipe {
   version: number
   kind: 'android'
   sourceId: string
+  effectClass?: RecipeEffectClass
   /** Which app to drive: one package name, or candidates tried in order. */
   app: AndroidApp
   /** The screen the recipe starts from, as a feature set. Checked after the first step that opens the app. */

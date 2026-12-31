@@ -1,5 +1,5 @@
 import type { A11yQuery, ReadSpec, AppMatch, InputDelivery } from './desktop-driver.ts'
-import type { RecipeMeta } from './recipe.ts'
+import type { RecipeEffectClass, RecipeMeta } from './recipe.ts'
 import type { Grounding, GroundingKey } from './desktop-grounding.ts'
 
 /**
@@ -15,6 +15,7 @@ export interface DesktopRecipe {
   version: number
   kind: 'desktop'
   sourceId: string
+  effectClass?: RecipeEffectClass
   /** which app/window to control (focus target)。`process` 可以是一组候选（跨平台的名字），见 `ProcessMatch`。 */
   app: RecipeAppMatch
   /**

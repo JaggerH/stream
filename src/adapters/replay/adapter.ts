@@ -21,7 +21,7 @@ import type { RecipeRunOutcome } from '../../replay/recipe-runner.ts'
 import { RecipeBlockedError } from '../../replay/session-recipe-executor.ts'
 import type { RepairLedger } from '../../replay/repair-ledger.ts'
 import type { RepairRunner } from '../../replay/repair-runner.ts'
-import { isCanonicalBrowserRecipe } from '../../replay/recipe.ts'
+import { isCanonicalBrowserRecipe, resolveRecipeEffectClass, type RecipeEffectClass } from '../../replay/recipe.ts'
 import { EnvironmentUnavailableError, type DeclaresFailureCategory } from '../../failure.ts'
 import { sessionPrecheck } from '../../auth/session-precheck.ts'
 import { LOCAL_DEVICE, runOnDevice, type RunPlacement } from '../../devices/run-context.ts'
@@ -339,6 +339,7 @@ export class ReplayAdapter implements Adapter {
     recipeVersion: number,
     ledgerReason: string,
     repairReason: string = ledgerReason,
+    effectClass?: RecipeEffectClass,
   ): void {
     // 诊断问不出来不该掀翻采集本身：这一格没算过，比因为它抛而丢掉整条漂移记录好得多。
     let affected: string[] | undefined
@@ -354,6 +355,7 @@ export class ReplayAdapter implements Adapter {
       void this.deps.repairRunner?.requestRepair({
         sourceId,
         reason: repairReason,
+        ...(effectClass ? { effectClass } : {}),
         affectedSources: st.affectedSources,
       })
     }
@@ -381,7 +383,7 @@ export class ReplayAdapter implements Adapter {
       return items.map((item) => toDataItem(item))
     } catch (e) {
       if (e instanceof ReplayDriftError) {
-        this.noteDrift(manifest.id, recipe.version, e.assertDesc)
+        this.noteDrift(manifest.id, recipe.version, e.assertDesc, e.assertDesc, resolveRecipeEffectClass(recipe))
       }
       throw e
     }
@@ -405,7 +407,7 @@ export class ReplayAdapter implements Adapter {
       // 也**不 recordSuccess**——这一趟确实没拿到东西，不能把连败计数洗掉。
       if (e instanceof ReplayThrottledError) return DECLINED
       if (e instanceof ReplayDriftError) {
-        this.noteDrift(manifest.id, recipe.version, e.assertDesc)
+        this.noteDrift(manifest.id, recipe.version, e.assertDesc, e.assertDesc, resolveRecipeEffectClass(recipe))
       }
       throw e
     }
@@ -467,7 +469,7 @@ export class ReplayAdapter implements Adapter {
     if (result.outcome === 'drift') {
       const reason = result.driftReason ?? 'desktop-recipe drift'
       this.recordSeeContext(manifest.id, result, false)
-      this.noteDrift(manifest.id, recipe.version, reason)
+      this.noteDrift(manifest.id, recipe.version, reason, reason, resolveRecipeEffectClass(recipe))
       throw new ReplayDriftError(reason, 0)
     }
     this.deps.ledger?.recordSuccess(manifest.id)
@@ -551,7 +553,7 @@ export class ReplayAdapter implements Adapter {
       sessionGot = await this.deps.sessionFetch?.(recipe, stringParams, manifest, context?.signal)
     } catch (e) {
       if (e instanceof ReplayDriftError) {
-        this.noteDrift(manifest.id, recipe.version, e.assertDesc)
+        this.noteDrift(manifest.id, recipe.version, e.assertDesc, e.assertDesc, resolveRecipeEffectClass(recipe))
       }
       throw e
     }
@@ -596,6 +598,7 @@ export class ReplayAdapter implements Adapter {
           recipe.version,
           `${reason} [seed=${result.seed} trace=${JSON.stringify(result.trace)}]`,
           reason,
+          resolveRecipeEffectClass(recipe),
         )
         throw new ReplayDriftError(reason, 0)
       }
@@ -610,7 +613,7 @@ export class ReplayAdapter implements Adapter {
       return items.map(toDataItem)
     } catch (e) {
       if (e instanceof ReplayDriftError) {
-        this.noteDrift(manifest.id, recipe.version, e.assertDesc)
+        this.noteDrift(manifest.id, recipe.version, e.assertDesc, e.assertDesc, resolveRecipeEffectClass(recipe))
       }
       throw e // propagate so the scheduler records the (classified) health error too
     }

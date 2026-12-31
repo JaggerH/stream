@@ -8,6 +8,7 @@ import {
   runCollectPrimaryMarketCommand,
   runCycleCommand,
   runDoctorCommand,
+  runExportHotfixCommand,
   runImportCommand,
   runQueryCommand,
   runReadCommand,
@@ -814,6 +815,64 @@ describe('stream collect-primary-market', () => {
     )
     expect(dryCode).toBe(0)
     expect(capDry.stdout.join('\n')).toContain('[stream collect-primary-market] status=ok')
+  })
+})
+
+describe('stream export-hotfix', () => {
+  let dir: string
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'stream-export-hotfix-')) })
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
+
+  it('exports unified diff + patched recipe JSON to --out-dir and marks synced when --mark-synced is set', async () => {
+    const outDir = join(dir, 'patches')
+    const marked: string[] = []
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (url.endsWith('/api/interventions/hotfixes')) {
+        return jsonResponse({ ok: true, count: 1, hotfixes: [{ id: 'hf_abc' }] })
+      }
+      if (url.endsWith('/api/interventions/hotfixes/hf_abc/patch')) {
+        return jsonResponse({
+          ok: true,
+          id: 'hf_abc',
+          sourceId: 'local/acme/feed',
+          pkgName: 'acme',
+          recipePath: '/tmp/acme/feed.recipe.json',
+          previousVersion: 1,
+          newVersion: 2,
+          baseSha256: 'aaa',
+          patchedSha256: 'bbb',
+          status: 'dirty',
+          unifiedDiff: '--- a/acme/feed.recipe.json\n+++ b/acme/feed.recipe.json\n@@ -1,1 +1,1 @@\n-1\n+2\n',
+          patchedJson: '{\n  "version": 2\n}\n',
+        })
+      }
+      if (url.endsWith('/api/interventions/hotfixes/hf_abc/mark-synced') && init?.method === 'POST') {
+        marked.push('hf_abc')
+        return jsonResponse({ ok: true, hotfix: { id: 'hf_abc', status: 'synced' } })
+      }
+      return new Response('not found', { status: 404 })
+    }) as unknown as typeof fetch
+
+    const cap = captureIo()
+    const code = await runExportHotfixCommand(
+      {
+        kind: 'export-hotfix',
+        baseUrl: 'http://127.0.0.1:8900',
+        outDir,
+        markSynced: true,
+        json: true,
+      },
+      { fetch: fetchMock, io: cap.io, env: {} },
+    )
+    expect(code).toBe(0)
+    expect(marked).toEqual(['hf_abc'])
+    const parsed = JSON.parse(cap.stdout.join('\n'))
+    expect(parsed.ok).toBe(true)
+    expect(parsed.count).toBe(1)
+    expect(parsed.hotfixes[0].status).toBe('synced')
+    expect(readFileSync(join(outDir, 'hf_abc.patch'), 'utf8')).toContain('+++ b/acme/feed.recipe.json')
+    expect(readFileSync(join(outDir, 'hf_abc.recipe.json'), 'utf8')).toContain('"version": 2')
   })
 })
 

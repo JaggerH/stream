@@ -45,6 +45,7 @@ export function mountSourceHealthRoutes(app: Hono, deps: SourceHealthRoutesDeps)
     const r = deps.repairs.start({ sourceId, reason, affectedSources: deps.affectedFor(sourceId) })
     if (r === 'unconfigured') return err(c, 503, 'agent-unavailable', '还没配 ai-agent：PUT /api/config/ai-agent 填 command 后再试')
     if (r === 'busy') return err(c, 409, 'repair-busy', '这个源已经有一条修复会话在跑', view.run ? { runId: view.run.id } : {})
+    if (r === 'blocked-by-triage') return err(c, 409, 'triage-blocked', '前置分诊判定为非 recipe 漂移（认证/挑战/环境/瞬时网络故障），已阻止启动自动修复')
     return c.json(r.failed ? { runId: r.runId, failed: true } : { runId: r.runId }, 201)
   })
 }

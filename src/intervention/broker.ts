@@ -6,10 +6,13 @@ import type { RepairJob, RepairProposal, RepairRunner, StateProposal } from '../
 import type { ObservationLedger } from '../replay/observation-ledger.ts'
 import { matchUrlPattern } from '../replay/state-perception-dom.ts'
 import { featureKey, type Feature, type StateDef } from '../replay/state-graph.ts'
+import type { RecipeDriftAlertPayload } from '../webhooks/envelope.ts'
+import { localNameOf } from '../registry/source-id.ts'
 import { askOnce, featureKindAllowed, illegalKindWhy, type AskAnswer, type AskInput } from './ask.ts'
 import { cacheKey, sceneFingerprint } from './fingerprint.ts'
 import { gateStateLike } from './gate.ts'
 import type { InterventionRunStore } from './run-store.ts'
+import { classifyRecipeFailure } from './triage.ts'
 import type { Proposal, RunErrorCode, RunRecord, StopProduced } from './types.ts'
 
 export interface BrokerDeps {
@@ -19,9 +22,11 @@ export interface BrokerDeps {
   llm: () => LlmForTask | undefined
   notify: (e: EventInput) => void
   log?: (...a: unknown[]) => void
+  /** Optional webhook/observer callback fired when drift triage evaluates a recipe failure. */
+  onDriftAlert?: (payload: RecipeDriftAlertPayload) => void | Promise<void>
   /** agent 档（`RepairManager`）。缺席或回 `unconfigured` = 只落一条「该修了」的通知，不开会话。
    *  类型只写这一个方法：Broker 不该拿到取消 / 答权限那些口，它只负责**开**一条。 */
-  repairs?: { start(job: RepairJob): 'unconfigured' | 'busy' | { runId: string; failed?: true } }
+  repairs?: { start(job: RepairJob): 'unconfigured' | 'busy' | 'blocked-by-triage' | { runId: string; failed?: true } }
 }
 
 /** 进 dedupeKey 的短哈希：原文可能很长、还带路径与引号，直接拼会让去重键变成一整段话。 */
@@ -97,11 +102,54 @@ export class InterventionBroker implements RepairRunner {
   requestRepair(job: RepairJob): Promise<void> { return this.neverThrow('requestRepair', () => this.doRequestRepair(job)) }
 
   private doRequestRepair(job: RepairJob): void {
+    // Pre-repair triage gate: classify failure BEFORE spawning any repair agent.
+    const triage = classifyRecipeFailure({
+      errorCode: job.errorCode,
+      message: job.reason,
+      effectClass: job.effectClass,
+      sideEffectDelivered: job.sideEffectDelivered,
+      failedStep: job.failedStep,
+    })
+    const alertPayload: RecipeDriftAlertPayload = {
+      sourceId: job.sourceId,
+      recipeName: job.recipeName ?? localNameOf(job.sourceId),
+      effectClass: triage.effectClass,
+      triage: triage.triage,
+      ...(triage.failedStep ? { failedStep: triage.failedStep } : {}),
+      sideEffectDelivered: triage.sideEffectDelivered,
+      autoRepairAllowed: triage.autoRepairAllowed,
+      autoRerunAllowed: triage.autoRerunAllowed,
+      timestamp: new Date().toISOString(),
+    }
+    if (this.deps.onDriftAlert) {
+      Promise.resolve(this.deps.onDriftAlert(alertPayload)).catch((e) => {
+        this.log(`[intervention] drift alert dispatch failed: ${e instanceof Error ? e.message : String(e)}`)
+      })
+    }
+
     // 连累到的其他源单独点名：它们各自的健康状态是绿的（没人替它们跑过这份 recipe），
     // 不在这里说，就没有任何一处会提到它们哑了。
     const others = (job.affectedSources ?? []).filter((id) => id !== job.sourceId)
     const also = others.length ? `；跟着哑的还有：${others.join('、')}` : ''
+
+    if (!triage.autoRepairAllowed) {
+      this.deps.notify({
+        type: 'intervention.triage-blocked',
+        severity: 'warn',
+        title: `${job.sourceId} 触发前置分诊拦截（${triage.triage}），未启动自动修复`,
+        body: `${job.reason}${also} — ${triage.reason}`,
+        dedupeKey: `intervention.triage-blocked:${job.sourceId}:${triage.triage}:${shortHash(job.reason)}`,
+        ref: { kind: 'stream', id: job.sourceId },
+      })
+      this.log(`[repair-blocked] ${job.sourceId} (${triage.triage}): ${job.reason}`)
+      return
+    }
+
     const r = this.deps.repairs?.start(job) ?? 'unconfigured'
+    if (r === 'blocked-by-triage') {
+      this.log(`[repair-blocked] ${job.sourceId}: repair manager refused to spawn (${triage.triage})`)
+      return
+    }
     if (typeof r === 'object') {
       // 那条 run 一建就是红的（包找不到），没有任何 agent 在跑——照成功那句记就是在骗读日志的人。
       // 通知由 manager 自己发（它才有 runId 和错误码），这里只留一行说得清的日志。

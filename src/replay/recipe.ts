@@ -2,6 +2,47 @@ import type { AuthSpec, Capability, Facility, RuntimeConfigSpec, SourceType } fr
 import type { DesktopRecipe } from './desktop-recipe.ts'
 import type { AndroidRecipe } from './android-recipe.ts'
 
+/**
+ * Effect classification for recipe drift governance and dual-track auto-healing.
+ * - `read_only`: pure observation/harvest with no external side effects (eligible for probed auto-apply + auto-rerun).
+ * - `write_draft`: creates/edits local or server-side drafts (requires human approval; never auto-reruns).
+ * - `write_external`: external write/send/submission side effects (requires human approval; never auto-reruns; anti-resend lock).
+ */
+export const RECIPE_EFFECT_CLASSES = ['read_only', 'write_draft', 'write_external'] as const
+export type RecipeEffectClass = (typeof RECIPE_EFFECT_CLASSES)[number]
+
+/**
+ * Resolve the effective `effectClass` of a recipe or SourceManifest.
+ * 1. Explicit `effectClass` (top-level or `meta.effectClass`) takes precedence.
+ * 2. Otherwise, if `effects` (top-level or `meta.effects`) is empty/absent or contains only `'read'`,
+ *    returns `'read_only'`.
+ * 3. Otherwise defaults conservatively to `'write_external'`.
+ */
+export function resolveRecipeEffectClass(recipeOrManifest: unknown): RecipeEffectClass {
+  if (!recipeOrManifest || typeof recipeOrManifest !== 'object') return 'read_only'
+  const obj = recipeOrManifest as {
+    effectClass?: unknown
+    effects?: unknown
+    meta?: { effectClass?: unknown; effects?: unknown }
+  }
+  const explicit = obj.effectClass ?? obj.meta?.effectClass
+  if (
+    explicit === 'read_only'
+    || explicit === 'write_draft'
+    || explicit === 'write_external'
+  ) {
+    return explicit
+  }
+  const rawEffects = Array.isArray(obj.effects)
+    ? obj.effects
+    : Array.isArray(obj.meta?.effects)
+      ? obj.meta.effects
+      : []
+  const nonReadEffects = rawEffects.filter((e) => typeof e === 'string' && e.trim() !== '' && e !== 'read')
+  if (nonReadEffects.length === 0) return 'read_only'
+  return 'write_external'
+}
+
 /** One in-page fetch template. url/body/header values may contain {param} holes. */
 export interface RecipeRequest {
   url: string
@@ -132,6 +173,8 @@ export interface RecipeMeta {
    * 就得改另一边。
    */
   effects?: Array<'write' | 'send'>
+  /** Explicit drift-governance effect class (overrides `effects` derivation when declared). */
+  effectClass?: RecipeEffectClass
   /**
    * 这一条 recipe 自己的频率闸，**叠在**它所属 facility 那道之上（两道都过才放行，见
    * `FacilityRateLimiter.take`）。不声明 = 只受 facility 那道管。
@@ -198,6 +241,7 @@ export interface FetchRecipe {
   version: number
   kind: 'fetch'
   sourceId: string
+  effectClass?: RecipeEffectClass
   /** which domain's login this fetch needs — the host resolves it and injects the cookie */
   cookieDomain: string
   /** page to establish logged-in context before the fetch (used by Plan 2) */
@@ -231,6 +275,7 @@ export interface HttpRecipe {
   version: number
   kind: 'http'
   sourceId: string
+  effectClass?: RecipeEffectClass
   /**
    * OPTIONAL credential binding: when set, the broker's cookie for this domain rides the
    * request. It MUST cover the request host — enforced at runtime in http-fetch.ts, not
@@ -323,6 +368,7 @@ export interface HtmlRecipe {
   version: number
   kind: 'html'
   sourceId: string
+  effectClass?: RecipeEffectClass
   /** OPTIONAL broker cookie binding, same contract as HttpRecipe.cookieDomain. A STATIC
    *  cookie (e.g. an anti-bot `visitor_test=human`) goes in request.headers instead. */
   cookieDomain?: string
@@ -1222,6 +1268,7 @@ export interface CanonicalBrowserRecipe {
   version: number
   kind: 'browser'
   sourceId: string
+  effectClass?: RecipeEffectClass
   cookieDomain: string
   entryUrl: string
   entryWait?: 'commit' | 'domcontentloaded' | 'load' | 'networkidle'
@@ -1341,6 +1388,7 @@ export interface BrowserRecipe {
   version: number
   kind: 'browser'
   sourceId: string
+  effectClass?: RecipeEffectClass
   cookieDomain: string
   entryUrl: string
   entryWait?: 'commit' | 'domcontentloaded' | 'load' | 'networkidle'

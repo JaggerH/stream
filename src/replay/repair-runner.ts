@@ -1,3 +1,5 @@
+import type { RecipeEffectClass } from './recipe.ts'
+import type { SideEffectDelivered } from '../intervention/triage.ts'
 import type { Scene } from './scene.ts'
 import type { StateDef } from './state-graph.ts'
 
@@ -15,6 +17,16 @@ import type { StateDef } from './state-graph.ts'
 export interface RepairJob {
   sourceId: string
   reason: string
+  /** Optional structured error code for pre-repair triage (e.g. `needs_login`, `stale_ref`, `http_429`). */
+  errorCode?: string
+  /** Optional recipe name (local file stem / identifier) for structured drift alerts. */
+  recipeName?: string
+  /** Effective recipe effect class for dual-track governance. */
+  effectClass?: RecipeEffectClass
+  /** Optional step label where failure occurred. */
+  failedStep?: string
+  /** Anti-resend delivery receipt for write tracks. */
+  sideEffectDelivered?: SideEffectDelivered
   /** 这次隔离连累了哪些 Source（全名，含 `sourceId` 本身）——见 `RepairState.affectedSources`。
    *  缺席 = 没算过。**被共用的 recipe 正是这条线上最容易漏掉的那种**：漂的是 detail，哑的是
    *  home 和 search，而它们各自的健康状态一切正常。 */

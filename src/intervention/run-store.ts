@@ -1,9 +1,9 @@
 import Database from 'better-sqlite3'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type {
-  AgentSession, AnswerRow, AnswerStatus,
+  AgentSession, AnswerRow, AnswerStatus, HotfixRecord, HotfixStatus,
   Proposal, ProposalKind, ProposalStatus, RunErrorCode, RunEvent, RunEventKind, RunKind, RunRecord, RunStatus, Stopped, Usage,
 } from './types.ts'
 import { TERMINAL_RUN_STATUSES } from './types.ts'
@@ -122,6 +122,24 @@ export class InterventionRunStore {
       );
       CREATE INDEX IF NOT EXISTS answers_by_proposal ON answers(proposal_id);
       CREATE INDEX IF NOT EXISTS answers_by_updated ON answers(updated_at);
+      CREATE TABLE IF NOT EXISTS recipe_hotfixes (
+        id TEXT PRIMARY KEY,
+        source_id TEXT NOT NULL,
+        pkg_name TEXT NOT NULL,
+        recipe_path TEXT NOT NULL,
+        proposal_id TEXT NOT NULL,
+        base_sha256 TEXT NOT NULL,
+        patched_sha256 TEXT NOT NULL,
+        previous_version INTEGER NOT NULL,
+        new_version INTEGER NOT NULL,
+        unified_diff TEXT NOT NULL,
+        patched_json TEXT NOT NULL,
+        status TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        synced_at TEXT
+      );
+      CREATE INDEX IF NOT EXISTS recipe_hotfixes_by_status ON recipe_hotfixes(status);
+      CREATE INDEX IF NOT EXISTS recipe_hotfixes_by_source ON recipe_hotfixes(source_id);
     `)
     const cols = (this.db.prepare('PRAGMA table_info(runs)').all() as { name: string }[]).map((c) => c.name)
     if (!cols.includes('agent_session')) this.db.exec('ALTER TABLE runs ADD COLUMN agent_session TEXT')
@@ -394,6 +412,121 @@ export class InterventionRunStore {
    */
   setAnswerStatusByProposal(proposalId: string, status: AnswerStatus): void {
     this.db.prepare('UPDATE answers SET status = ?, updated_at = ? WHERE proposal_id = ?').run(status, this.now(), proposalId)
+  }
+
+  private rowToHotfix(row: Record<string, unknown> | undefined): HotfixRecord | null {
+    if (!row) return null
+    return {
+      id: row.id as string,
+      sourceId: row.source_id as string,
+      pkgName: row.pkg_name as string,
+      recipePath: row.recipe_path as string,
+      proposalId: row.proposal_id as string,
+      baseSha256: row.base_sha256 as string,
+      patchedSha256: row.patched_sha256 as string,
+      previousVersion: row.previous_version as number,
+      newVersion: row.new_version as number,
+      unifiedDiff: row.unified_diff as string,
+      patchedJson: row.patched_json as string,
+      status: row.status as HotfixStatus,
+      createdAt: row.created_at as string,
+      syncedAt: (row.synced_at as string | null) ?? null,
+    }
+  }
+
+  /** Record a runtime recipe hotfix so Git source-of-truth sync-back can export the exact diff. */
+  recordHotfix(input: {
+    sourceId: string
+    pkgName: string
+    recipePath: string
+    proposalId: string
+    baseSha256: string
+    patchedSha256: string
+    previousVersion: number
+    newVersion: number
+    unifiedDiff: string
+    patchedJson: string
+    createdAt?: string
+  }): HotfixRecord {
+    const id = `hf_${randomUUID()}`
+    const createdAt = input.createdAt ?? this.now()
+    this.db.prepare(
+      `INSERT INTO recipe_hotfixes
+        (id, source_id, pkg_name, recipe_path, proposal_id, base_sha256, patched_sha256,
+         previous_version, new_version, unified_diff, patched_json, status, created_at, synced_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'dirty', ?, NULL)`,
+    ).run(
+      id,
+      input.sourceId,
+      input.pkgName,
+      input.recipePath,
+      input.proposalId,
+      input.baseSha256,
+      input.patchedSha256,
+      input.previousVersion,
+      input.newVersion,
+      input.unifiedDiff,
+      input.patchedJson,
+      createdAt,
+    )
+    return this.getHotfix(id)!
+  }
+
+  getHotfix(id: string): HotfixRecord | null {
+    return this.rowToHotfix(
+      this.db.prepare('SELECT * FROM recipe_hotfixes WHERE id = ?').get(id) as Record<string, unknown> | undefined,
+    )
+  }
+
+  listHotfixes(opts?: { all?: boolean; sourceId?: string; pkgName?: string }): HotfixRecord[] {
+    const where: string[] = []
+    const args: unknown[] = []
+    if (!opts?.all) { where.push("status = 'dirty'") }
+    if (opts?.sourceId) { where.push('source_id = ?'); args.push(opts.sourceId) }
+    if (opts?.pkgName) { where.push('pkg_name = ?'); args.push(opts.pkgName) }
+    const sql = `SELECT * FROM recipe_hotfixes ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at DESC, rowid DESC`
+    return (this.db.prepare(sql).all(...args) as Record<string, unknown>[]).map((r) => this.rowToHotfix(r)!)
+  }
+
+  markHotfixSynced(id: string, syncedAt = this.now()): HotfixRecord | null {
+    const existing = this.getHotfix(id)
+    if (!existing) return null
+    this.db.prepare("UPDATE recipe_hotfixes SET status = 'synced', synced_at = ? WHERE id = ?").run(syncedAt, id)
+    return this.getHotfix(id)
+  }
+
+  /**
+   * Reconcile active `dirty` hotfixes against current on-disk file content.
+   * If a normal Git deploy replaced the recipe file cleanly (disk SHA differs from `patchedSha256`),
+   * mark the superseded runtime hotfix as `synced`.
+   */
+  reconcileHotfixes(readFile: (path: string) => string | null, syncedAt = this.now()): { reconciled: string[]; remainingDirty: number } {
+    const dirty = this.listHotfixes({ all: false })
+    const reconciled: string[] = []
+    for (const hf of dirty) {
+      const content = readFile(hf.recipePath)
+      if (content === null) {
+        this.markHotfixSynced(hf.id, syncedAt)
+        reconciled.push(hf.id)
+        continue
+      }
+      const currentSha = createHash('sha256').update(content, 'utf8').digest('hex')
+      if (currentSha !== hf.patchedSha256) {
+        this.markHotfixSynced(hf.id, syncedAt)
+        reconciled.push(hf.id)
+      }
+    }
+    return { reconciled, remainingDirty: this.listHotfixes({ all: false }).length }
+  }
+
+  dirtyPackages(): Set<string> {
+    const rows = this.db.prepare("SELECT DISTINCT pkg_name FROM recipe_hotfixes WHERE status = 'dirty'").all() as { pkg_name: string }[]
+    return new Set(rows.map((r) => r.pkg_name))
+  }
+
+  dirtyRecipePaths(): Set<string> {
+    const rows = this.db.prepare("SELECT DISTINCT recipe_path FROM recipe_hotfixes WHERE status = 'dirty'").all() as { recipe_path: string }[]
+    return new Set(rows.map((r) => r.recipe_path))
   }
 
   close(): void { this.db.close() }

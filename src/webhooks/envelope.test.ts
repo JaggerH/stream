@@ -30,6 +30,8 @@ describe('webhook envelope contract & HMAC signing', () => {
       'beliefs.updated',
       'blindspot.detected',
       'signals.batch',
+      'recipe.drift_alert',
+      'recipe.auto_healed',
     ])
   })
 

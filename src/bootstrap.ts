@@ -711,6 +711,13 @@ export async function bootstrap(
     log,
     ...(opts.mcpEndpoint ? { mcpEndpoint: opts.mcpEndpoint } : {}),
     probe: () => probeFor(kernel),
+    onDriftAlert: async (payload) => {
+      await kernel.knowledge?.webhooks.dispatcher.dispatchEvent({
+        eventType: 'recipe.drift_alert',
+        items: [payload as unknown as Record<string, unknown>],
+        sourceId: payload.sourceId,
+      })
+    },
     // 探索面骑的三个 cdp 动词住 agent 域的 `mcpExtras`，而那个域是装配序上最后一个（下面
     // 第 689 行）——所以这里只能是 thunk，探索真起一条的那一刻才解引用。**三个不全就回
     // undefined**：补齐一半的 surface 会让探索在一张点不动的页面上"成功"跑完一整轮。

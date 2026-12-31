@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Recipe } from './recipe.ts'
-import { isCanonicalBrowserRecipe } from './recipe.ts'
+import { isCanonicalBrowserRecipe, RECIPE_EFFECT_CLASSES } from './recipe.ts'
 import { COMPUTE_CAPABILITIES } from './compute-sandbox.ts'
 import { localSourceIdProblem } from '../registry/source-id.ts'
 import { ELSE_VALUES, validateInterrupt, validateSee, validateTarget, type Else } from './desktop-recipe.ts'
@@ -217,10 +217,25 @@ function validateDisplayMeta(sourceId: string, meta: any): void {
   }
 }
 
+function validateEffectClass(sourceId: string, r: any): void {
+  for (const [label, value] of [
+    ['effectClass', r?.effectClass],
+    ['meta.effectClass', r?.meta?.effectClass],
+  ] as const) {
+    if (value === undefined) continue
+    if (typeof value !== 'string' || !(RECIPE_EFFECT_CLASSES as readonly string[]).includes(value)) {
+      throw new Error(
+        `recipe "${sourceId}": ${label} must be one of ${RECIPE_EFFECT_CLASSES.join(' | ')} (got ${JSON.stringify(value)})`,
+      )
+    }
+  }
+}
+
 function validate(sourceId: string, obj: unknown): Recipe {
   const r = obj as any
   assertLocalSourceId(sourceId, r)
   assertVersion(sourceId, r)
+  validateEffectClass(sourceId, r)
   rejectRetiredTransport(sourceId, r)
   assertLoginIsAction(sourceId, r)
   validateDisplayMeta(sourceId, r?.meta)

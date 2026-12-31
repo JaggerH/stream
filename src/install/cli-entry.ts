@@ -114,6 +114,13 @@ if (opts.command && opts.command.kind !== 'serve') {
       port: opts.port,
       dataDir: opts.dataDir,
     })
+  } else if (opts.command.kind === 'export-hotfix') {
+    const { runExportHotfixCommand } = await import('./middleware-cli.ts')
+    process.exitCode = await runExportHotfixCommand(opts.command, {
+      env: process.env,
+      port: opts.port,
+      dataDir: opts.dataDir,
+    })
   } else if (opts.command.kind === 'skills-install') {
     const { runSkillsInstallCommand } = await import('./middleware-cli.ts')
     process.exitCode = await runSkillsInstallCommand(opts.command, {

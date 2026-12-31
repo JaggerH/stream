@@ -34,7 +34,18 @@
  * 为了防止一个坏掉的**采集**源反复空跑浪费资源，而这里每一次都是用户手动确认过的**一次性**
  * 动作，没有"下一次自动重跑"这回事，隔离一条手动动作没有意义。别把这理解成漏接。
  */
-import { isCanonicalBrowserRecipe, type CanonicalBrowserRecipe, type Recipe } from '../replay/recipe.ts'
+import {
+  isCanonicalBrowserRecipe,
+  resolveRecipeEffectClass,
+  type CanonicalBrowserRecipe,
+  type Recipe,
+  type RecipeEffectClass,
+} from '../replay/recipe.ts'
+import {
+  classifyRecipeFailure,
+  type RecipeFailureTriage,
+  type SideEffectDelivered,
+} from '../intervention/triage.ts'
 import type { EventInput } from '../events/store.ts'
 import type { DesktopDriver } from '../replay/desktop-driver.ts'
 import type { SeeResolver } from '../replay/desktop-see.ts'
@@ -121,6 +132,44 @@ export interface ActionRecipeResult {
   /** 经异步壳跑的那条 run 的 id（`agent-runs.db`，`domain:'action'`）。`running` 时是轮询句柄；
    *  跑完直接回来的结果也带着它，好让"这一次到底是哪条 run"事后可查。同步路径没有这一格。 */
   runId?: string
+  /** Effective drift-governance effect class (`read_only` | `write_draft` | `write_external`). */
+  effectClass?: RecipeEffectClass
+  /** Structured pre-repair failure triage bucket (present on execution failures). */
+  triage?: RecipeFailureTriage
+  /** Anti-resend delivery receipt (`no` | `maybe` | `yes`), present on execution failures. */
+  sideEffectDelivered?: SideEffectDelivered
+  /** Whether pre-repair triage allows generating a candidate v+1 proposal. */
+  autoRepairAllowed?: boolean
+  /** Whether pre-repair triage allows automatic rerun (always false on write tracks). */
+  autoRerunAllowed?: boolean
+}
+
+function actionEffectClass(recipe: Recipe): RecipeEffectClass {
+  if (recipe.effectClass || recipe.meta?.effectClass) return resolveRecipeEffectClass(recipe)
+  if (recipe.meta?.effects?.length) return resolveRecipeEffectClass(recipe)
+  return 'write_external'
+}
+
+function withFailureReceipt(
+  recipe: Recipe,
+  result: ActionRecipeResult,
+  opts: { errorCode?: string; sideEffectDelivered?: SideEffectDelivered } = {},
+): ActionRecipeResult {
+  const effectClass = actionEffectClass(recipe)
+  const triage = classifyRecipeFailure({
+    errorCode: opts.errorCode,
+    message: result.reason,
+    effectClass,
+    sideEffectDelivered: opts.sideEffectDelivered,
+  })
+  return {
+    ...result,
+    effectClass: triage.effectClass,
+    triage: triage.triage,
+    sideEffectDelivered: triage.sideEffectDelivered,
+    autoRepairAllowed: triage.autoRepairAllowed,
+    autoRerunAllowed: triage.autoRerunAllowed,
+  }
 }
 
 /**
@@ -355,10 +404,10 @@ async function executeDesktopAction(
       ...(deps.recipeOverrides && { overrides: deps.recipeOverrides }),
     })
     if (outcome.outcome === 'needsLogin') {
-      return { status: 'needs-login', sourceId, reason: `"${sourceId}" 需要重新登录` }
+      return withFailureReceipt(recipe, { status: 'needs-login', sourceId, reason: `"${sourceId}" 需要重新登录` }, { errorCode: 'needs_login', sideEffectDelivered: 'no' })
     }
     if (outcome.outcome === 'drift') {
-      return { status: 'blocked', sourceId, reason: outcome.driftReason ?? '动作没能确认执行成功（drift）' }
+      return withFailureReceipt(recipe, { status: 'blocked', sourceId, reason: outcome.driftReason ?? '动作没能确认执行成功（drift）' }, { errorCode: 'verification_failed' })
     }
     return {
       status: 'done',
@@ -374,24 +423,24 @@ async function executeDesktopAction(
     // no-desktop：agent 是健康的，坏的是"这趟被人叫停了"。报错成 agent 问题会把用户
     // 引去查 agent，而正确的下一步是看目标应用的实际状态。
     if (e instanceof HostAbortedByUser) {
-      return { status: 'blocked', sourceId, reason: userAbortedReason(e) }
+      return withFailureReceipt(recipe, { status: 'blocked', sourceId, reason: userAbortedReason(e) }, { errorCode: 'host_aborted' })
     }
     if (e instanceof HostRelayDisconnected || e instanceof HostRelayTimeout) {
-      return {
+      return withFailureReceipt(recipe, {
         status: 'no-desktop',
         sourceId,
         reason: 'Stream Desktop 在执行中途断开——动作可能已部分执行，先检查目标应用的实际状态，再决定要不要重试。',
-      }
+      }, { errorCode: 'target_offline' })
     }
     // 排队等桌面会话租约超时（另一条 recipe/单发操作占着没让出来）——和上面那档分开报：
     // agent 本身是健康的，这条动作大概率**还没开始执行**（卡在排队），单纯重试即可，不用去查
     // agent 状态。
     if (e instanceof HostSessionQueueTimeout) {
-      return {
+      return withFailureReceipt(recipe, {
         status: 'no-desktop',
         sourceId,
         reason: SESSION_BUSY_REASON,
-      }
+      }, { errorCode: 'session_conflict', sideEffectDelivered: 'no' })
     }
     throw e
   }
@@ -479,10 +528,10 @@ async function executeBrowserAction(
     // 冷却 / 限速在开标签之前就拦下了：一步没跑。落成带 `retryAfterSec` 的 `wait`，别让它以一条
     // 裸异常冒到 run 的 error 里——那样调用方（模型）只看到「出错了」，不知道这是在等、要等多久。
     if (e instanceof CoolingDownError) {
-      return { status: 'wait', sourceId, reason: e.message, retryAfterSec: Math.ceil(e.remainingMs / 1000) }
+      return withFailureReceipt(recipe, { status: 'wait', sourceId, reason: e.message, retryAfterSec: Math.ceil(e.remainingMs / 1000) }, { errorCode: 'cooling_down', sideEffectDelivered: 'no' })
     }
     if (e instanceof RateLimitedError) {
-      return { status: 'wait', sourceId, reason: `${recipe.session.facility} 这会儿调得太密，我们自己在限速`, retryAfterSec: Math.ceil(e.retryAfterMs / 1000) }
+      return withFailureReceipt(recipe, { status: 'wait', sourceId, reason: `${recipe.session.facility} 这会儿调得太密，我们自己在限速`, retryAfterSec: Math.ceil(e.retryAfterMs / 1000) }, { errorCode: 'rate_limited', sideEffectDelivered: 'no' })
     }
     throw e
   }
@@ -523,27 +572,27 @@ async function executeBrowserAction(
     case 'needsLogin':
       // 对一条**登录** recipe 来说这一档的意思是"登完还在登录页"，也就是登录失败本身
       // （密码错 / 验证码认错 / 安全控件没 hook 上）。照实报，别翻译成"去登录"。
-      return { status: 'needs-login', sourceId, reason: outcome.reason ?? `"${sourceId}" 跑完仍停在登录墙上` }
+      return withFailureReceipt(recipe, { status: 'needs-login', sourceId, reason: outcome.reason ?? `"${sourceId}" 跑完仍停在登录墙上` }, { errorCode: 'needs_login', sideEffectDelivered: 'no' })
     case 'unavailable':
       // 环境没就绪（浏览器断了），**recipe 一步都没跑**。绝不能并进 blocked——那是"站点拦了
       // 我们"，两者的下一步完全相反（见 RecipeRunOutcome 头注）。
-      return { status: 'no-browser', sourceId, reason: outcome.reason ?? '浏览器不可用，这次一步都没跑' }
+      return withFailureReceipt(recipe, { status: 'no-browser', sourceId, reason: outcome.reason ?? '浏览器不可用，这次一步都没跑' }, { errorCode: 'target_offline', sideEffectDelivered: 'no' })
     case 'challenged':
-      return { status: 'blocked', sourceId, reason: outcome.reason ?? '站方风控挑战——登录态没坏，等冷却过去再试' }
+      return withFailureReceipt(recipe, { status: 'blocked', sourceId, reason: outcome.reason ?? '站方风控挑战——登录态没坏，等冷却过去再试' }, { errorCode: 'challenge_detected' })
     case 'cancelled':
-      return { status: 'blocked', sourceId, reason: outcome.reason ?? '这次运行被取消了' }
+      return withFailureReceipt(recipe, { status: 'blocked', sourceId, reason: outcome.reason ?? '这次运行被取消了' }, { errorCode: 'host_aborted' })
     case 'siteError': {
       const se = outcome.siteError
-      return {
+      return withFailureReceipt(recipe, {
         status: 'site-error',
         sourceId,
         reason: outcome.reason ?? '站点这一趟自己报错了',
         retry: se?.retry ?? 'now',
         ...(se?.retryAfterMs ? { retryAfterSec: Math.ceil(se.retryAfterMs / 1000) } : {}),
-      }
+      }, { errorCode: se?.retry === 'later' ? 'rate_limited' : 'verification_failed' })
     }
     default:
       // blocked / drift：动作没能确认执行成功。带上 recipe 自己的 reason，别吞掉。
-      return { status: 'blocked', sourceId, reason: outcome.reason ?? '动作没能确认执行成功' }
+      return withFailureReceipt(recipe, { status: 'blocked', sourceId, reason: outcome.reason ?? '动作没能确认执行成功' }, { errorCode: 'verification_failed' })
   }
 }

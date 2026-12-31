@@ -27,13 +27,13 @@ import { canonicalJson } from './canonical.ts'
  * 候选把某个参数改成 `required: true`，活体 probe 就会被判成 `skipped-needs-params` 而跳过，
  * 等于 agent 自己关掉了最后一道实测闸。
  */
-export function assertionSnapshot(recipe: unknown): string {
+function assertionSnapshotParts(recipe: unknown): Record<string, unknown> {
   const r = (recipe ?? {}) as Record<string, unknown>
   const arr = (v: unknown): Record<string, unknown>[] => (Array.isArray(v) ? (v as Record<string, unknown>[]) : [])
   const obj = (v: unknown): Record<string, unknown> | undefined =>
     v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined
   const schema = obj(obj(r.meta)?.params_schema) ?? {}
-  return canonicalJson({
+  return {
     loginCheck: r.loginCheck ?? null,
     assert: r.assert ?? null,
     // canonical browser 的 steps[].expect；desktop 的 steps[] 还带一格 `require`——
@@ -47,7 +47,22 @@ export function assertionSnapshot(recipe: unknown): string {
     harvestAssert: obj(r.harvest)?.assert ?? null,
     // 参数契约
     params: Object.fromEntries(Object.entries(schema).map(([k, v]) => [k, obj(v)?.required === true])),
-  })
+  }
+}
+
+export function assertionSnapshot(recipe: unknown): string {
+  return canonicalJson(assertionSnapshotParts(recipe))
+}
+
+/** Return the names of every assertion section that mutated between `original` and `candidate`. */
+export function diffAssertionSnapshots(original: unknown, candidate: unknown): string[] {
+  const a = assertionSnapshotParts(original)
+  const b = assertionSnapshotParts(candidate)
+  const mutated: string[] = []
+  for (const key of Object.keys(a)) {
+    if (canonicalJson(a[key]) !== canonicalJson(b[key])) mutated.push(key)
+  }
+  return mutated
 }
 
 /** `meta.params_schema` 里 `required: true` 的键——有一个就说明这份 recipe 不能空手跑，活体 probe 免谈。 */
@@ -70,6 +85,73 @@ export interface ValidateCandidateInput {
 const NOT_LOOKED = '（schema 没过，没看）'
 const NOT_RUN = '（schema 没过，没跑）'
 
+export interface ValidateCandidateObjectInput {
+  localSourceId: string
+  original: unknown
+  candidateRaw: unknown
+  /** Optional live probe hook. */
+  probe?: (recipe: Recipe) => Promise<{ outcome: string; reason?: string; items: number }>
+  /** Optional caller-reported probe verdict (used when no live probe hook is injected). */
+  probePassed?: boolean
+}
+
+export async function validateCandidateObject(
+  i: ValidateCandidateObjectInput,
+): Promise<{ ok: boolean; validation: RecipeValidation; candidate?: Recipe; mutatedAssertions: string[] }> {
+  const v: RecipeValidation = { schema: 'ok', version: 'ok', assertions: 'ok', probe: 'skipped-no-executor' }
+  let candidate: Recipe
+  try {
+    candidate = validateRecipe(i.localSourceId, i.candidateRaw)
+  } catch (e) {
+    v.schema = e instanceof Error ? e.message : String(e)
+    v.version = NOT_LOOKED
+    v.assertions = NOT_LOOKED
+    v.probe = NOT_RUN
+    return { ok: false, validation: v, mutatedAssertions: [] }
+  }
+  const want = Number((i.original as { version?: unknown })?.version ?? 0) + 1
+  const got = (candidate as { version?: number }).version
+  if (got !== want) v.version = `version 必须是 ${want}（原版 +1），现在是 ${String(got)}`
+  const mutatedAssertions = diffAssertionSnapshots(i.original, candidate)
+  if (mutatedAssertions.length > 0) {
+    v.assertions =
+      '改了断言——只许修定位。锁住的是：步骤的 expect 与 require、loginCheck、' +
+      '各处 assert（顶层 assert、harvest.assert、output.assert、observer 的 input.assert）、' +
+      'meta.params_schema 里每个参数的 required'
+  }
+  if (v.version !== 'ok' || v.assertions !== 'ok') {
+    v.probe = '（前面没过，没跑）'
+    return { ok: false, validation: v, candidate, mutatedAssertions }
+  }
+  if (i.probe) {
+    if (requiredParams(i.original).length) {
+      v.probe = i.probePassed === true ? 'ok' : 'skipped-needs-params'
+      return { ok: true, validation: v, candidate, mutatedAssertions }
+    }
+    try {
+      const r = await i.probe(candidate)
+      if (r.outcome === 'ok' && r.items > 0) {
+        v.probe = 'ok'
+        return { ok: true, validation: v, candidate, mutatedAssertions }
+      }
+      v.probe = `活体 probe ${r.outcome}${r.reason ? `：${r.reason}` : ''}（${r.items} 条）`
+      return { ok: false, validation: v, candidate, mutatedAssertions }
+    } catch (e) {
+      v.probe = `活体 probe 抛错：${e instanceof Error ? e.message : String(e)}`
+      return { ok: false, validation: v, candidate, mutatedAssertions }
+    }
+  }
+  if (i.probePassed === true) {
+    v.probe = 'ok'
+    return { ok: true, validation: v, candidate, mutatedAssertions }
+  }
+  if (i.probePassed === false) {
+    v.probe = 'external probe reported failure'
+    return { ok: false, validation: v, candidate, mutatedAssertions }
+  }
+  return { ok: true, validation: v, candidate, mutatedAssertions }
+}
+
 export async function validateCandidate(i: ValidateCandidateInput): Promise<{ ok: boolean; validation: RecipeValidation; candidate?: Recipe }> {
   const v: RecipeValidation = { schema: 'ok', version: 'ok', assertions: 'ok', probe: 'skipped-no-executor' }
   let raw: unknown
@@ -82,49 +164,11 @@ export async function validateCandidate(i: ValidateCandidateInput): Promise<{ ok
     v.probe = NOT_RUN
     return { ok: false, validation: v }
   }
-  let candidate: Recipe
-  try {
-    candidate = validateRecipe(i.localSourceId, raw)
-  } catch (e) {
-    v.schema = e instanceof Error ? e.message : String(e)
-    v.version = NOT_LOOKED
-    v.assertions = NOT_LOOKED
-    v.probe = NOT_RUN
-    return { ok: false, validation: v }
-  }
-  const want = Number((i.original as { version?: unknown })?.version ?? 0) + 1
-  const got = (candidate as { version?: number }).version
-  if (got !== want) v.version = `version 必须是 ${want}（原版 +1），现在是 ${String(got)}`
-  if (assertionSnapshot(i.original) !== assertionSnapshot(candidate)) {
-    // 这句原样发回 agent（`task-book.ts` buildValidationFeedback），所以**覆盖到的字段要点名**：
-    // 只说「改了断言」，agent 不知道该回去看哪一格，多半会把定位又改一遍再撞一次。
-    v.assertions =
-      '改了断言——只许修定位。锁住的是：步骤的 expect 与 require、loginCheck、' +
-      '各处 assert（顶层 assert、harvest.assert、output.assert、observer 的 input.assert）、' +
-      'meta.params_schema 里每个参数的 required'
-  }
-  if (v.version !== 'ok' || v.assertions !== 'ok') {
-    v.probe = '（前面没过，没跑）'
-    return { ok: false, validation: v, candidate }
-  }
-  if (!i.probe) return { ok: true, validation: v, candidate }
-  // **问原版，不问候选**：候选是 agent 写的，拿它来决定「要不要跑活体 probe」等于让被考的人
-  // 自己出卷子——加一个 `required: true` 就能把最后一道实测闸变成 skipped。参数契约本身也在
-  // 断言快照里锁着（上面那一格），这里是第二道：两条都得漏，才可能绕过去。
-  if (requiredParams(i.original).length) {
-    v.probe = 'skipped-needs-params'
-    return { ok: true, validation: v, candidate }
-  }
-  try {
-    const r = await i.probe(candidate)
-    if (r.outcome === 'ok' && r.items > 0) {
-      v.probe = 'ok'
-      return { ok: true, validation: v, candidate }
-    }
-    v.probe = `活体 probe ${r.outcome}${r.reason ? `：${r.reason}` : ''}（${r.items} 条）`
-    return { ok: false, validation: v, candidate }
-  } catch (e) {
-    v.probe = `活体 probe 抛错：${e instanceof Error ? e.message : String(e)}`
-    return { ok: false, validation: v, candidate }
-  }
+  const { ok, validation, candidate } = await validateCandidateObject({
+    localSourceId: i.localSourceId,
+    original: i.original,
+    candidateRaw: raw,
+    probe: i.probe,
+  })
+  return { ok, validation, ...(candidate ? { candidate } : {}) }
 }

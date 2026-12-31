@@ -1,17 +1,21 @@
 import type { Context, Hono } from 'hono'
+import { createHash } from 'node:crypto'
 import { dirname, join, basename } from 'node:path'
-import { writeFileSync, renameSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync, renameSync } from 'node:fs'
 import type { InterventionRunStore } from '../intervention/run-store.ts'
 import type { RunStatus } from '../intervention/types.ts'
 import type { RepairManager } from '../intervention/repair-manager.ts'
 import type { ExploreManager } from '../intervention/explore-manager.ts'
 import { DEFAULT_EXPLORE_LIMITS } from '../intervention/explore-session.ts'
 import type { ExploreDraft } from '../intervention/explore-graph.ts'
+import { validateCandidateObject } from '../intervention/recipe-validation.ts'
+import { createUnifiedDiff } from '../intervention/unified-diff.ts'
 import type { StateGraphStore } from '../replay/state-graph-store.ts'
 import { localNameOf } from '../registry/source-id.ts'
 import { assertStateIdPrefix, validateStateGraph, type StateGraph, type Transition } from '../replay/state-graph.ts'
 import { validateRecipe } from '../replay/recipe-store.ts'
-import type { Recipe } from '../replay/recipe.ts'
+import { resolveRecipeEffectClass, type Recipe } from '../replay/recipe.ts'
+import type { RecipeAutoHealedPayload } from '../webhooks/envelope.ts'
 import { errText } from '../err-text.ts'
 import { unknownKey, unknownKeyMessage } from './strict-input.ts'
 
@@ -25,6 +29,30 @@ export const MESSAGE_BODY_KEYS = ['text'] as const
 export const EXPLORE_BODY_KEYS = ['facility', 'target', 'goal', 'limits'] as const
 /** `limits` 里只认这两个数（第三闸 `maxWallMinutes` 随 `ai-agent` 行走，不从这儿开口子）。 */
 export const EXPLORE_LIMIT_KEYS = ['maxStates', 'maxDepth'] as const
+/** External proposal submission body keys. */
+export const EXTERNAL_PROPOSAL_BODY_KEYS = [
+  'sourceId',
+  'recipeName',
+  'candidateRecipe',
+  'summary',
+  'author',
+  'probePassed',
+  'autoApplyIfReadOnlyProbed',
+] as const
+
+function sha256Hex(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex')
+}
+
+export interface ResolvedRecipeInfo {
+  sourceId: string
+  localSourceId: string
+  pkgName: string
+  facility: string
+  recipePath: string
+  recipe: Recipe
+  rawContent: string
+}
 
 /**
  * 校验后原子写回 `path` 本身。**别按 `<dir>/<sourceId>.json` 另拼一个文件名**：引擎只装载
@@ -43,7 +71,25 @@ function writeRecipeAtomic(path: string, recipe: Recipe): void {
 }
 
 export interface InterventionRoutesDeps {
-  store: Pick<InterventionRunStore, 'list' | 'get' | 'events' | 'proposals' | 'getProposal' | 'setProposalStatus' | 'setAnswerStatusByProposal'>
+  store: Pick<
+    InterventionRunStore,
+    | 'list'
+    | 'get'
+    | 'create'
+    | 'setStatus'
+    | 'finish'
+    | 'events'
+    | 'appendEvent'
+    | 'proposals'
+    | 'addProposal'
+    | 'getProposal'
+    | 'setProposalStatus'
+    | 'setAnswerStatusByProposal'
+    | 'recordHotfix'
+    | 'getHotfix'
+    | 'listHotfixes'
+    | 'markHotfixSynced'
+  >
   graphs: Pick<StateGraphStore, 'learned' | 'graphFor' | 'addLearnedState' | 'replaceLearnedState' | 'addLearnedTransition'>
   /** 修复会话的动作面（agent 档）。没接 = 这五个端点一律 503 `agent-unavailable`。 */
   repairs?: Pick<RepairManager, 'answerPermission' | 'continue' | 'cancel' | 'say' | 'resume'>
@@ -51,6 +97,18 @@ export interface InterventionRoutesDeps {
   explorations?: Pick<ExploreManager, 'start'>
   /** facility → 该包第一个源的 id（露面挂那一行）；不认识回 undefined。 */
   facilityOf?: (facility: string) => { sourceId: string } | undefined
+  /** Resolve the current on-disk recipe for external proposal validation & hotfix diffing. */
+  resolveRecipe?: (sourceId: string, recipeName?: string) => ResolvedRecipeInfo | undefined
+  /** Resolve package name for hotfix tracking on `proposals/:pid/accept`. */
+  pkgNameFor?: (sourceId: string, recipePath: string) => string
+  /** Optional live probe hook for external proposals. */
+  probeCandidate?: (recipe: Recipe, sourceId: string) => Promise<{ outcome: string; reason?: string; items: number }>
+  /** Synchronous zero-restart hot-reload trigger invoked immediately after `writeRecipeAtomic`. */
+  reloadRecipes?: () => void
+  /** Clear source quarantine/circuit-breaker in `RepairLedger` when a new recipe version lands. */
+  clearQuarantine?: (sourceId: string, newVersion: number) => void
+  /** Emit `recipe.auto_healed` webhook event on read-only auto-apply or accepted hotfix. */
+  onAutoHealed?: (payload: RecipeAutoHealedPayload) => void | Promise<void>
   /** 默认校验后原子写回 `path` 本身（`writeRecipeAtomic`）；测试注入假写盘。 */
   writeRecipe?: (path: string, recipe: Recipe) => void
   now?: () => Date
@@ -82,6 +140,208 @@ export function mountInterventionRoutes(app: Hono, deps: InterventionRoutesDeps)
     // pending 是**全局**计数（不跟着上面的过滤走）：列表页那枚红点问的是「还有多少条等我审」，
     // 按当前筛选算会在切过滤器时变成 0，而实际还有一堆等着。
     return c.json({ runs, pending: deps.store.proposals({ status: 'pending' }).length })
+  })
+
+  // ── Hotfix ledger & Git sync-back export (registered BEFORE `/api/interventions/:id`) ──
+  app.get('/api/interventions/hotfixes', (c) => {
+    const all = c.req.query('all') === '1' || c.req.query('all') === 'true'
+    const sourceId = c.req.query('source') || c.req.query('sourceId') || undefined
+    const pkgName = c.req.query('pkg') || c.req.query('pkgName') || undefined
+    const hotfixes = deps.store.listHotfixes({ all, sourceId, pkgName })
+    return c.json({ ok: true, count: hotfixes.length, hotfixes })
+  })
+
+  app.get('/api/interventions/hotfixes/:id/patch', (c) => {
+    const hf = deps.store.getHotfix(c.req.param('id'))
+    if (!hf) return c.json({ ok: false, error: { code: 'not-found', message: `No hotfix with id ${c.req.param('id')}` } }, 404)
+    return c.json({
+      ok: true,
+      id: hf.id,
+      sourceId: hf.sourceId,
+      pkgName: hf.pkgName,
+      recipePath: hf.recipePath,
+      proposalId: hf.proposalId,
+      previousVersion: hf.previousVersion,
+      newVersion: hf.newVersion,
+      baseSha256: hf.baseSha256,
+      patchedSha256: hf.patchedSha256,
+      status: hf.status,
+      unifiedDiff: hf.unifiedDiff,
+      patchedJson: hf.patchedJson,
+      createdAt: hf.createdAt,
+      syncedAt: hf.syncedAt,
+    })
+  })
+
+  app.post('/api/interventions/hotfixes/:id/mark-synced', (c) => {
+    const hf = deps.store.markHotfixSynced(c.req.param('id'), now().toISOString())
+    if (!hf) return c.json({ ok: false, error: { code: 'not-found', message: `No hotfix with id ${c.req.param('id')}` } }, 404)
+    return c.json({ ok: true, hotfix: hf })
+  })
+
+  // ── External proposal 4-gate validation + dual-track read-only auto-apply ──
+  app.post('/api/interventions/proposals/external', async (c) => {
+    const raw = (await c.req.json().catch(() => null)) as Record<string, unknown> | null
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      return c.json({ ok: false, error: 'validation_error', message: 'JSON object body required' }, 400)
+    }
+    const bad = unknownKey(Object.keys(raw), EXTERNAL_PROPOSAL_BODY_KEYS)
+    if (bad) {
+      return c.json({ ok: false, error: 'unknown_key', message: unknownKeyMessage('字段', bad, EXTERNAL_PROPOSAL_BODY_KEYS) }, 400)
+    }
+    const sourceId = typeof raw.sourceId === 'string' ? raw.sourceId.trim() : ''
+    const recipeName = typeof raw.recipeName === 'string' && raw.recipeName.trim() ? raw.recipeName.trim() : undefined
+    const candidateRecipe = raw.candidateRecipe
+    const summary = typeof raw.summary === 'string' && raw.summary.trim() ? raw.summary.trim() : undefined
+    const author = typeof raw.author === 'string' && raw.author.trim() ? raw.author.trim() : undefined
+    const probePassed = typeof raw.probePassed === 'boolean' ? raw.probePassed : undefined
+    const autoApplyIfReadOnlyProbed = raw.autoApplyIfReadOnlyProbed === true
+
+    if (!sourceId || !candidateRecipe || typeof candidateRecipe !== 'object' || Array.isArray(candidateRecipe)) {
+      return c.json({ ok: false, error: 'validation_error', message: 'sourceId (string) and candidateRecipe (object) are required' }, 400)
+    }
+    if (!deps.resolveRecipe) {
+      return c.json({ ok: false, error: 'unavailable', message: 'recipe resolver not configured' }, 503)
+    }
+    const resolved = deps.resolveRecipe(sourceId, recipeName)
+    if (!resolved) {
+      return c.json({ ok: false, error: 'not_found', message: `Recipe not found for sourceId "${sourceId}"${recipeName ? ` (recipeName="${recipeName}")` : ''}` }, 404)
+    }
+
+    const baseSha256 = sha256Hex(resolved.rawContent)
+    const effectClass = resolveRecipeEffectClass(resolved.recipe)
+    const previousVersion = Number((resolved.recipe as { version?: number }).version ?? 0)
+
+    const check = await validateCandidateObject({
+      localSourceId: resolved.localSourceId,
+      original: resolved.recipe,
+      candidateRaw: candidateRecipe,
+      ...(deps.probeCandidate ? { probe: (r) => deps.probeCandidate!(r, resolved.sourceId) } : {}),
+      ...(probePassed !== undefined ? { probePassed } : {}),
+    })
+
+    if (!check.ok || !check.candidate) {
+      return c.json({
+        ok: false,
+        error: 'validation_failed',
+        gates: check.validation,
+        mutatedAssertions: check.mutatedAssertions,
+      }, 422)
+    }
+
+    const run = deps.store.create({ kind: 'repair', sourceId: resolved.sourceId })
+    deps.store.setStatus(run.id, 'running')
+    const rationale = [summary, author ? `by ${author}` : ''].filter(Boolean).join(' — ') || 'External recipe proposal'
+    const proposal = deps.store.addProposal({
+      runId: run.id,
+      sourceId: resolved.sourceId,
+      facility: resolved.facility,
+      kind: 'recipe',
+      rationale,
+      status: 'pending',
+      recipe: check.candidate,
+      recipePath: resolved.recipePath,
+      validation: check.validation,
+    })
+    deps.store.appendEvent(run.id, {
+      kind: 'proposal',
+      title: `External recipe proposal validated (${effectClass})`,
+      data: { proposalId: proposal.id, effectClass, gates: check.validation },
+    })
+    deps.store.finish(run.id, { produced: 'proposal', reason: 'end_turn' })
+
+    // Dual-track policy: write tracks NEVER auto-apply, even when probed & autoApplyIfReadOnlyProbed=true.
+    if (effectClass !== 'read_only') {
+      return c.json({
+        ok: true,
+        proposalId: proposal.id,
+        runId: run.id,
+        status: 'pending',
+        effectClass,
+        autoApplied: false,
+        requiresApproval: true,
+        gates: check.validation,
+      }, 201)
+    }
+
+    // Read-only track: auto-apply ONLY when explicitly requested AND probe gate is 'ok'.
+    if (!autoApplyIfReadOnlyProbed || check.validation.probe !== 'ok') {
+      return c.json({
+        ok: true,
+        proposalId: proposal.id,
+        runId: run.id,
+        status: 'pending',
+        effectClass: 'read_only',
+        autoApplied: false,
+        requiresApproval: true,
+        gates: check.validation,
+      }, 201)
+    }
+
+    const write = deps.writeRecipe ?? writeRecipeAtomic
+    try {
+      write(resolved.recipePath, check.candidate)
+    } catch (e) {
+      return c.json({ ok: false, error: 'write_failed', message: errText(e) }, 409)
+    }
+    deps.reloadRecipes?.()
+    const newVersion = Number((check.candidate as { version?: number }).version ?? previousVersion + 1)
+    deps.clearQuarantine?.(resolved.sourceId, newVersion)
+    deps.store.setProposalStatus(proposal.id, 'accepted')
+
+    const patchedJson = JSON.stringify(check.candidate, null, 2) + '\n'
+    const patchedSha256 = sha256Hex(patchedJson)
+    const diffName = `${resolved.pkgName}/${basename(resolved.recipePath)}`
+    const unifiedDiff = createUnifiedDiff(diffName, resolved.rawContent, patchedJson)
+    const ts = now().toISOString()
+    const hotfix = deps.store.recordHotfix({
+      sourceId: resolved.sourceId,
+      pkgName: resolved.pkgName,
+      recipePath: resolved.recipePath,
+      proposalId: proposal.id,
+      baseSha256,
+      patchedSha256,
+      previousVersion,
+      newVersion,
+      unifiedDiff,
+      patchedJson,
+      createdAt: ts,
+    })
+
+    if (deps.onAutoHealed) {
+      const healedPayload: RecipeAutoHealedPayload = {
+        sourceId: resolved.sourceId,
+        recipeName: resolved.localSourceId,
+        effectClass: 'read_only',
+        proposalId: proposal.id,
+        previousVersion,
+        newVersion,
+        baseSha256,
+        patchedSha256,
+        hotfixDirty: true,
+        rerunTriggered: true,
+        ...(summary ? { summary } : {}),
+        timestamp: ts,
+      }
+      Promise.resolve(deps.onAutoHealed(healedPayload)).catch(() => { /* best-effort webhook */ })
+    }
+
+    return c.json({
+      ok: true,
+      proposalId: proposal.id,
+      runId: run.id,
+      hotfixId: hotfix.id,
+      status: 'accepted',
+      effectClass: 'read_only',
+      autoApplied: true,
+      hotfixDirty: true,
+      rerunRecommended: true,
+      previousVersion,
+      newVersion,
+      baseSha256,
+      patchedSha256,
+      gates: check.validation,
+    }, 200)
   })
 
   app.get('/api/interventions/:id', (c) => {
@@ -228,14 +488,68 @@ export function mountInterventionRoutes(app: Hono, deps: InterventionRoutesDeps)
       if (!p.recipe || !p.recipePath) return c.json({ error: { code: 'no-recipe-body', message: '这条提议没有候选 recipe 体，接受不了' } }, 409)
       const write = deps.writeRecipe ?? writeRecipeAtomic
       const path = p.recipePath
+      const beforeContent = existsSync(path) ? (() => { try { return readFileSync(path, 'utf8') } catch { return '' } })() : ''
+      let previousVersion = 0
+      if (beforeContent) {
+        try { previousVersion = Number((JSON.parse(beforeContent) as { version?: number }).version ?? 0) } catch { previousVersion = 0 }
+      }
       try {
         write(path, p.recipe as Recipe)
       } catch (e) {
         // 没写成就别标接受：状态与磁盘对不上时，人会以为已经落地、隔离却永远解不开。
         return c.json({ error: { code: 'write-failed', message: `写回 recipe 失败：${errText(e)}` } }, 409)
       }
+      // Synchronous zero-restart hot-reload + clear quarantine immediately after atomic disk write.
+      deps.reloadRecipes?.()
+      const newVersion = Number((p.recipe as { version?: number }).version ?? previousVersion + 1)
+      deps.clearQuarantine?.(p.sourceId, newVersion)
       deps.store.setProposalStatus(p.id, 'accepted')
-      return c.json({ proposal: deps.store.getProposal(p.id), applied: true, path })
+
+      const patchedJson = JSON.stringify(p.recipe, null, 2) + '\n'
+      const baseSha256 = sha256Hex(beforeContent)
+      const patchedSha256 = sha256Hex(patchedJson)
+      const pkgName = deps.pkgNameFor?.(p.sourceId, path) ?? basename(dirname(path))
+      const unifiedDiff = createUnifiedDiff(`${pkgName}/${basename(path)}`, beforeContent, patchedJson)
+      const ts = now().toISOString()
+      const hotfix = deps.store.recordHotfix({
+        sourceId: p.sourceId,
+        pkgName,
+        recipePath: path,
+        proposalId: p.id,
+        baseSha256,
+        patchedSha256,
+        previousVersion,
+        newVersion,
+        unifiedDiff,
+        patchedJson,
+        createdAt: ts,
+      })
+
+      if (deps.onAutoHealed && resolveRecipeEffectClass(p.recipe) === 'read_only') {
+        Promise.resolve(deps.onAutoHealed({
+          sourceId: p.sourceId,
+          recipeName: localNameOf(p.sourceId),
+          effectClass: 'read_only',
+          proposalId: p.id,
+          previousVersion,
+          newVersion,
+          baseSha256,
+          patchedSha256,
+          hotfixDirty: true,
+          rerunTriggered: false,
+          ...(p.rationale ? { summary: p.rationale } : {}),
+          timestamp: ts,
+        })).catch(() => { /* best-effort webhook */ })
+      }
+
+      return c.json({
+        proposal: deps.store.getProposal(p.id),
+        applied: true,
+        path,
+        hotfixId: hotfix.id,
+        hotfixDirty: true,
+        reloaded: true,
+      })
     }
 
     // transition / locator：**尚未落地到 recipe**（要改 steps，今天没有这条路）；只记「人认可了」。

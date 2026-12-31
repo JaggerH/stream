@@ -122,6 +122,15 @@ export type CliCommand =
       dryRun: boolean
       json: boolean
     }
+  | {
+      kind: 'export-hotfix'
+      baseUrl?: string
+      token?: string
+      id?: string
+      outDir?: string
+      markSynced: boolean
+      json: boolean
+    }
   | { kind: 'skills-install'; url?: string; token?: string; hosts?: SkillHost[]; json: boolean }
   | { kind: 'add'; name: string; version?: string; restart?: RestartFlag }
   | { kind: 'remove'; name: string; restart?: RestartFlag }
@@ -152,6 +161,7 @@ const SUBCOMMANDS = [
   'eval-accuracy',
   'collect-api-economics',
   'collect-primary-market',
+  'export-hotfix',
   'skills',
   'add',
   'remove',
@@ -1004,6 +1014,51 @@ export function parseCliArgs(argv: string[]): CliOptions {
           dryRun,
           json,
         }
+      } else if (a === 'export-hotfix') {
+        let baseUrl: string | undefined
+        let token: string | undefined
+        let id: string | undefined
+        let outDir: string | undefined
+        let markSynced = false
+        let json = false
+        let bad = false
+        while (i + 1 < argv.length) {
+          const raw = argv[i + 1]!
+          const [f, inl] = splitFlag(raw)
+          if (f === '--mark-synced') { markSynced = true; i++; continue }
+          if (f === '--json') { json = true; i++; continue }
+          if (
+            f === '--base-url'
+            || f === '--url'
+            || f === '--token'
+            || f === '--id'
+            || f === '--out-dir'
+          ) {
+            const val = inl ?? argv[i + 2]
+            if (!val || (inl === undefined && val.startsWith('-'))) {
+              out.error = `${f} 需要一个值`
+              bad = true
+              break
+            }
+            if (f === '--base-url' || f === '--url') baseUrl = val
+            else if (f === '--token') token = val
+            else if (f === '--id') id = val.trim()
+            else if (f === '--out-dir') outDir = resolve(val)
+            i += inl === undefined ? 2 : 1
+            continue
+          }
+          break
+        }
+        if (bad) continue
+        out.command = {
+          kind: 'export-hotfix',
+          ...(baseUrl ? { baseUrl } : {}),
+          ...(token ? { token } : {}),
+          ...(id ? { id } : {}),
+          ...(outDir ? { outDir } : {}),
+          markSynced,
+          json,
+        }
       } else if (a === 'skills') {
         const verb = argv[i + 1]
         if (verb !== 'install') {
@@ -1254,6 +1309,10 @@ Usage:
                                             filings (Form D / N-PORT / 13F-HR / XBRL), funding rounds &
                                             metrics, idempotently upsert pm_* custom schemas, and
                                             optionally export backflow summary.json
+  stream export-hotfix [--base-url http://127.0.0.1:8900] [--token <tok>] [--id <id>]
+                       [--out-dir <dir>] [--mark-synced] [--json]
+                                            Export runtime hotfix unified diffs & patched recipes
+                                            from /api/interventions/hotfixes for Git sync-back
   stream skills install [--url <baseUrl>] [--token <tok>] [--hosts claude-code,codex] [--json]
                                             Install Stream agent skills (POST /api/skills/install or local fallback)
   stream add <pkg>[@<ver>] [--restart|--no-restart]

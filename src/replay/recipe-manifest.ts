@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import { manifestSchema } from '../manifest/loader.ts'
 import { PICK_SURFACES, type SourceManifest } from '../manifest/types.ts'
-import type { Recipe } from './recipe.ts'
+import { RECIPE_EFFECT_CLASSES, type Recipe } from './recipe.ts'
 import { namespacedSourceId } from '../registry/source-id.ts'
 import { provisionedConfigSlot } from './recipe-provisioner.ts'
 
@@ -30,6 +30,7 @@ const recipeMetaSchema = z.object({
    * 和 `write`（账户会被改）同一个语域。`write` 本来也不对应任何一个叫 write 的步骤。
    */
   effects: z.array(z.enum(['write', 'send'])).optional(),
+  effectClass: z.enum(RECIPE_EFFECT_CLASSES).optional(),
   /** 这一条 recipe 自己的频率闸，叠在 facility 那道之上（见 `RecipeMeta.rateLimit`）。给写腿用：
    *  同一个站点上，上架/发送这类动作的安全速率比读腿低一个数量级。
    *
@@ -172,6 +173,7 @@ export function recipeToManifest(recipe: Recipe, pkgFacility: string, namespace:
     uses: meta.uses?.map((u) => (u.includes('/') ? u : namespacedSourceId(namespace, u))),
     homepage: meta.homepage,
     effects: meta.effects,
+    ...((recipe.effectClass ?? meta.effectClass) ? { effectClass: recipe.effectClass ?? meta.effectClass } : {}),
     // 结构性字段：object 输出的 recipe，其 Source 的结果形状随之是对象（执行器缝上解包）。
     ...(recipe.kind === 'http' && recipe.output === 'object' ? { output: 'object' as const } : {}),
     type: meta.type ?? 'post',
