@@ -104,6 +104,24 @@ export type CliCommand =
       dryRun: boolean
       json: boolean
     }
+  | {
+      kind: 'collect-primary-market'
+      baseUrl?: string
+      token?: string
+      db?: string
+      snapshotsDir?: string
+      dealsDir?: string
+      cnDealsFile?: string
+      cockpitJson?: string
+      outPrimaryMarketDir?: string
+      outSnapshot?: string
+      asOf?: string
+      timeoutMs?: number
+      skipSec: boolean
+      skipCn: boolean
+      dryRun: boolean
+      json: boolean
+    }
   | { kind: 'skills-install'; url?: string; token?: string; hosts?: SkillHost[]; json: boolean }
   | { kind: 'add'; name: string; version?: string; restart?: RestartFlag }
   | { kind: 'remove'; name: string; restart?: RestartFlag }
@@ -133,6 +151,7 @@ const SUBCOMMANDS = [
   'export-pack',
   'eval-accuracy',
   'collect-api-economics',
+  'collect-primary-market',
   'skills',
   'add',
   'remove',
@@ -888,6 +907,103 @@ export function parseCliArgs(argv: string[]): CliOptions {
           dryRun,
           json,
         }
+      } else if (a === 'collect-primary-market') {
+        let baseUrl: string | undefined
+        let token: string | undefined
+        let db: string | undefined
+        let snapshotsDir: string | undefined
+        let dealsDir: string | undefined
+        let cnDealsFile: string | undefined
+        let cockpitJson: string | undefined
+        let outPrimaryMarketDir: string | undefined
+        let outSnapshot: string | undefined
+        let asOf: string | undefined
+        let timeoutMs: number | undefined
+        let skipSec = false
+        let skipCn = false
+        let dryRun = false
+        let json = false
+        let bad = false
+        while (i + 1 < argv.length) {
+          const raw = argv[i + 1]!
+          const [f, inl] = splitFlag(raw)
+          if (f === '--skip-sec') { skipSec = true; i++; continue }
+          if (f === '--skip-cn') { skipCn = true; i++; continue }
+          if (f === '--dry-run') { dryRun = true; i++; continue }
+          if (f === '--json') { json = true; i++; continue }
+          if (
+            f === '--base-url'
+            || f === '--url'
+            || f === '--token'
+            || f === '--db'
+            || f === '--snapshots-dir'
+            || f === '--deals-dir'
+            || f === '--cn-deals-file'
+            || f === '--cockpit-json'
+            || f === '--out-primary-market-dir'
+            || f === '--out-snapshot'
+            || f === '--as-of'
+            || f === '--timeout-ms'
+          ) {
+            const val = inl ?? argv[i + 2]
+            if (!val || (inl === undefined && val.startsWith('-'))) {
+              out.error = `${f} 需要一个值`
+              bad = true
+              break
+            }
+            if (f === '--base-url' || f === '--url') baseUrl = val
+            else if (f === '--token') token = val
+            else if (f === '--db') db = resolve(val)
+            else if (f === '--snapshots-dir') snapshotsDir = resolve(val)
+            else if (f === '--deals-dir') dealsDir = resolve(val)
+            else if (f === '--cn-deals-file') cnDealsFile = resolve(val)
+            else if (f === '--cockpit-json') cockpitJson = resolve(val)
+            else if (f === '--out-primary-market-dir') outPrimaryMarketDir = resolve(val)
+            else if (f === '--out-snapshot') outSnapshot = resolve(val)
+            else if (f === '--as-of') {
+              if (!/^\d{4}-\d{2}-\d{2}$/.test(val)) {
+                out.error = '--as-of 必须是 YYYY-MM-DD 格式'
+                bad = true
+                break
+              }
+              asOf = val
+            } else if (f === '--timeout-ms') {
+              const n = Number(val)
+              if (!Number.isInteger(n) || n < 100) {
+                out.error = '--timeout-ms 必须是 >= 100 的整数'
+                bad = true
+                break
+              }
+              timeoutMs = n
+            }
+            i += inl === undefined ? 2 : 1
+            continue
+          }
+          break
+        }
+        if (bad) continue
+        if (baseUrl && db) {
+          out.error = '--base-url 和 --db 不能同时指定（请二选一：HTTP 服务或直连 SQLite）'
+          continue
+        }
+        out.command = {
+          kind: 'collect-primary-market',
+          ...(baseUrl ? { baseUrl } : {}),
+          ...(token ? { token } : {}),
+          ...(db ? { db } : {}),
+          ...(snapshotsDir ? { snapshotsDir } : {}),
+          ...(dealsDir ? { dealsDir } : {}),
+          ...(cnDealsFile ? { cnDealsFile } : {}),
+          ...(cockpitJson ? { cockpitJson } : {}),
+          ...(outPrimaryMarketDir ? { outPrimaryMarketDir } : {}),
+          ...(outSnapshot ? { outSnapshot } : {}),
+          ...(asOf ? { asOf } : {}),
+          ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+          skipSec,
+          skipCn,
+          dryRun,
+          json,
+        }
       } else if (a === 'skills') {
         const verb = argv[i + 1]
         if (verb !== 'install') {
@@ -1129,6 +1245,15 @@ Usage:
                                             compute 1GW GB300 ROIC weighted indices, and idempotently
                                             upsert api_weighted_index / api_usage_snapshots /
                                             api_model_prices_monthly custom schemas
+  stream collect-primary-market [--base-url <url>] [--token <tok>] [--db <path>]
+                                [--snapshots-dir <dir>] [--deals-dir <dir>] [--cn-deals-file <path>]
+                                [--cockpit-json <path>] [--out-primary-market-dir <dir>]
+                                [--out-snapshot <path>] [--as-of <YYYY-MM-DD>] [--timeout-ms <n>]
+                                [--skip-sec] [--skip-cn] [--dry-run] [--json]
+                                            Collect overseas + China primary-market portfolios, SEC L1
+                                            filings (Form D / N-PORT / 13F-HR / XBRL), funding rounds &
+                                            metrics, idempotently upsert pm_* custom schemas, and
+                                            optionally export backflow summary.json
   stream skills install [--url <baseUrl>] [--token <tok>] [--hosts claude-code,codex] [--json]
                                             Install Stream agent skills (POST /api/skills/install or local fallback)
   stream add <pkg>[@<ver>] [--restart|--no-restart]
