@@ -33,6 +33,11 @@ import {
   type ApiEconomicsSnapshot,
 } from '../middleware/api-economics.ts'
 import {
+  buildPrimaryMarketSnapshot,
+  collectPrimaryMarket,
+  type PrimaryMarketSnapshot,
+} from '../middleware/primary-market.ts'
+import {
   runMiddlewareCycle,
   type MiddlewareCycleReport,
   type MonitorsConfig,
@@ -1201,6 +1206,135 @@ export async function runCollectApiEconomicsCommand(
     return result.ok ? 0 : 1
   } catch (err) {
     io.stderr(`stream collect-api-economics: ${(err as Error).message}`)
+    return 1
+  } finally {
+    db?.close()
+  }
+}
+
+// ── 11. stream collect-primary-market ────────────────────────────────────────────
+
+export interface CollectPrimaryMarketCommand {
+  kind: 'collect-primary-market'
+  baseUrl?: string
+  token?: string
+  db?: string
+  snapshotsDir?: string
+  dealsDir?: string
+  cnDealsFile?: string
+  cockpitJson?: string
+  outPrimaryMarketDir?: string
+  outSnapshot?: string
+  asOf?: string
+  timeoutMs?: number
+  skipSec: boolean
+  skipCn: boolean
+  dryRun: boolean
+  json: boolean
+}
+
+export interface CollectPrimaryMarketCommandDeps extends SharedMiddlewareDeps {
+  streamFetch?: typeof globalThis.fetch
+  now?: Date | string
+  maxRetries?: number
+  retryDelayMs?: number
+  secDelayMs?: number
+  skipOverseasLive?: boolean
+}
+
+function formatPrimaryMarketSummary(snapshot: PrimaryMarketSnapshot): string {
+  const c = snapshot.counts
+  const lines = [
+    `[stream collect-primary-market] status=${snapshot.status} asOf=${snapshot.asOfDate}`,
+    `  holdings=${c.portfolioHoldings} (shared_companies=${c.coInvestmentCompanies}) rounds=${c.fundingRounds} metrics=${c.companyMetrics}`,
+    `  sec_filings=${c.secFilings} (form_d=${c.secFormD} n_port=${c.secNport} 13f=${c.sec13f} xbrl=${c.secXbrl}) china(hkex=${c.hkexAnnouncements} rss_events=${c.cnExtractedEvents})`,
+  ]
+  if (snapshot.sources.length > 0) {
+    lines.push(
+      `  sources: ${snapshot.sources.map((s) => `${s.source}=${s.ok ? s.count : 'ERR'}`).join(', ')}`,
+    )
+  }
+  if (snapshot.sync) {
+    const counts = Object.entries(snapshot.sync.ingested)
+      .map(([id, s]) => `${id}=${s.count}(+${s.inserted}/~${s.updated}/=${s.unchanged})`)
+      .join(', ')
+    lines.push(`  sync(${snapshot.sync.target} -> ${snapshot.sync.location}): ok=${snapshot.sync.ok} ${counts}`)
+  } else {
+    lines.push('  sync: skipped (dry-run)')
+  }
+  if (snapshot.exportedSummaryPath) {
+    lines.push(`  exported_summary: ${snapshot.exportedSummaryPath}`)
+  }
+  for (const w of snapshot.warnings.slice(0, 10)) {
+    lines.push(`  warn: ${w}`)
+  }
+  for (const e of snapshot.errors.slice(0, 10)) {
+    lines.push(`  error: ${e}`)
+  }
+  return lines.join('\n')
+}
+
+export async function runCollectPrimaryMarketCommand(
+  cmd: CollectPrimaryMarketCommand,
+  deps: CollectPrimaryMarketCommandDeps = {},
+): Promise<number> {
+  const io = deps.io ?? defaultIo
+  const env = deps.env ?? process.env
+
+  let db: Database.Database | null = null
+  try {
+    let store: KnowledgeMiddlewareStore['schemas'] | undefined
+    let storeLocation: string | undefined
+    let baseUrl: string | undefined
+    let token: string | undefined
+
+    if (cmd.db) {
+      const dbPath = resolve(cmd.db)
+      if (!cmd.dryRun || existsSync(dbPath)) {
+        mkdirSync(dirname(dbPath), { recursive: true })
+        db = new Database(dbPath)
+        const knowledge = new KnowledgeMiddlewareStore(db)
+        store = knowledge.schemas
+        storeLocation = dbPath
+      }
+    } else if (!cmd.dryRun || cmd.baseUrl) {
+      baseUrl = resolveBackendBaseUrl(cmd.baseUrl, deps)
+      token = resolveApiToken(cmd.token, env)
+    }
+
+    const result = await collectPrimaryMarket({
+      ...(deps.now !== undefined ? { now: deps.now } : {}),
+      ...(cmd.asOf ? { asOfDate: cmd.asOf } : {}),
+      ...(cmd.snapshotsDir ? { snapshotsDir: resolve(cmd.snapshotsDir) } : {}),
+      ...(cmd.dealsDir ? { dealsDir: resolve(cmd.dealsDir) } : {}),
+      ...(cmd.cnDealsFile ? { cnDealsFile: resolve(cmd.cnDealsFile) } : {}),
+      ...(cmd.cockpitJson ? { cockpitJsonPath: resolve(cmd.cockpitJson) } : {}),
+      ...(cmd.outPrimaryMarketDir ? { outPrimaryMarketDir: resolve(cmd.outPrimaryMarketDir) } : {}),
+      ...(cmd.outSnapshot ? { outSnapshotPath: resolve(cmd.outSnapshot) } : {}),
+      ...(deps.fetch ? { fetchImpl: deps.fetch } : {}),
+      ...(deps.streamFetch ? { streamFetchImpl: deps.streamFetch } : {}),
+      ...(cmd.timeoutMs !== undefined ? { timeoutMs: cmd.timeoutMs } : {}),
+      ...(deps.maxRetries !== undefined ? { maxRetries: deps.maxRetries } : {}),
+      ...(deps.retryDelayMs !== undefined ? { retryDelayMs: deps.retryDelayMs } : {}),
+      ...(deps.secDelayMs !== undefined ? { secDelayMs: deps.secDelayMs } : {}),
+      ...(deps.skipOverseasLive !== undefined ? { skipOverseasLive: deps.skipOverseasLive } : {}),
+      skipSec: cmd.skipSec,
+      skipCn: cmd.skipCn,
+      ...(store ? { store, storeLocation } : {}),
+      ...(baseUrl ? { baseUrl } : {}),
+      ...(token ? { token } : {}),
+      dryRun: cmd.dryRun,
+    })
+
+    const snapshot = buildPrimaryMarketSnapshot(result)
+    if (cmd.json) {
+      io.stdout(JSON.stringify(snapshot, null, 2))
+    } else {
+      io.stdout(formatPrimaryMarketSummary(snapshot))
+    }
+    return result.ok ? 0 : 1
+  } catch (err) {
+    io.stderr(`stream collect-primary-market: ${(err as Error).message}`)
     return 1
   } finally {
     db?.close()

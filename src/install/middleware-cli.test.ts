@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path'
 import { HELP } from './cli.ts'
 import {
   runCollectApiEconomicsCommand,
+  runCollectPrimaryMarketCommand,
   runCycleCommand,
   runDoctorCommand,
   runImportCommand,
@@ -727,6 +728,92 @@ describe('stream collect-api-economics', () => {
     )
     expect(dryCode).toBe(0)
     expect(capDry.stdout.join('\n')).toContain('[stream collect-api-economics] status=partial')
+  })
+})
+
+describe('stream collect-primary-market', () => {
+  let dir: string
+  beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'stream-collect-pm-')) })
+  afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
+
+  it('collects offline fixtures into --db, writes --out-snapshot & --out-primary-market-dir, and supports --dry-run', async () => {
+    const dealsDir = join(dir, 'deals')
+    const outPmDir = join(dir, 'pm-export')
+    const dbPath = join(dir, 'knowledge.db')
+    const snapOut = join(dir, 'pm-latest.json')
+    mkdirSync(dealsDir, { recursive: true })
+    writeFileSync(
+      join(dealsDir, 'nvidia.jsonl'),
+      JSON.stringify({
+        deal_id: 'nvidia-embo-2026-11',
+        investor: 'nvidia',
+        vehicle: 'NVentures',
+        company: 'Embo',
+        round_date: '2026-11',
+        round_stage: 'Seed',
+        amount_total_usd_m: 110,
+        investor_amount_usd_m: null,
+        role: 'Participant',
+        business_at_invest_time: '机器人世界模型实验室',
+        sector_tags: ['robotics-physical-ai'],
+        status: 'active',
+        sources: [{ url: 'https://embo.com/introducing-embo', type: 'L1_company_pr', title: 'Embo Seed' }],
+        confidence: 'L2',
+      }) + '\n',
+      'utf8',
+    )
+
+    const cap = captureIo()
+    const code = await runCollectPrimaryMarketCommand(
+      {
+        kind: 'collect-primary-market',
+        db: dbPath,
+        dealsDir,
+        outPrimaryMarketDir: outPmDir,
+        outSnapshot: snapOut,
+        asOf: '2026-12-31',
+        skipSec: true,
+        skipCn: true,
+        dryRun: false,
+        json: true,
+      },
+      {
+        io: cap.io,
+        env: {},
+        now: '2026-12-31T06:00:00Z',
+        skipOverseasLive: true,
+      },
+    )
+
+    expect(code).toBe(0)
+    const parsed = JSON.parse(cap.stdout.join('\n'))
+    expect(parsed.ok).toBe(true)
+    expect(parsed.counts.portfolioHoldings).toBe(1)
+    expect(parsed.counts.fundingRounds).toBe(1)
+    expect(parsed.sync.ok).toBe(true)
+    expect(JSON.parse(readFileSync(snapOut, 'utf8')).counts.fundingRounds).toBe(1)
+    expect(JSON.parse(readFileSync(join(outPmDir, 'snapshots', 'summary.json'), 'utf8')).investor_count).toBe(24)
+
+    const capDry = captureIo()
+    const dryCode = await runCollectPrimaryMarketCommand(
+      {
+        kind: 'collect-primary-market',
+        dealsDir,
+        asOf: '2026-12-31',
+        skipSec: true,
+        skipCn: true,
+        dryRun: true,
+        json: false,
+      },
+      {
+        io: capDry.io,
+        env: {},
+        now: '2026-12-31T06:00:00Z',
+        skipOverseasLive: true,
+      },
+    )
+    expect(dryCode).toBe(0)
+    expect(capDry.stdout.join('\n')).toContain('[stream collect-primary-market] status=ok')
   })
 })
 

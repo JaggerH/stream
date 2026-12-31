@@ -630,4 +630,68 @@ describe('统一中台子命令解析（init / serve / mcp --profile / import / 
     )
     expect(HELP).toContain('stream collect-api-economics')
   })
+
+  it('collect-primary-market parses all flags and rejects conflicting --base-url + --db', () => {
+    const parsed = parseCliArgs([
+      'collect-primary-market',
+      '--base-url',
+      'http://127.0.0.1:8900',
+      '--token',
+      'tok-pm',
+      '--snapshots-dir',
+      './snaps',
+      '--deals-dir',
+      './deals',
+      '--cn-deals-file',
+      './china.jsonl',
+      '--cockpit-json',
+      './cockpit.json',
+      '--out-primary-market-dir',
+      './pm-out',
+      '--out-snapshot',
+      './pm-latest.json',
+      '--as-of',
+      '2026-12-31',
+      '--timeout-ms',
+      '12000',
+      '--skip-sec',
+      '--skip-cn',
+      '--dry-run',
+      '--json',
+    ])
+    expect(parsed.error).toBeUndefined()
+    expect(parsed.unknown).toEqual([])
+    expect(parsed.command).toEqual({
+      kind: 'collect-primary-market',
+      baseUrl: 'http://127.0.0.1:8900',
+      token: 'tok-pm',
+      snapshotsDir: resolve('./snaps'),
+      dealsDir: resolve('./deals'),
+      cnDealsFile: resolve('./china.jsonl'),
+      cockpitJson: resolve('./cockpit.json'),
+      outPrimaryMarketDir: resolve('./pm-out'),
+      outSnapshot: resolve('./pm-latest.json'),
+      asOf: '2026-12-31',
+      timeoutMs: 12000,
+      skipSec: true,
+      skipCn: true,
+      dryRun: true,
+      json: true,
+    })
+
+    expect(parseCliArgs(['collect-primary-market', '--help']).help).toBe(true)
+    expect(
+      parseCliArgs([
+        'collect-primary-market',
+        '--base-url',
+        'http://127.0.0.1:8900',
+        '--db',
+        './knowledge.db',
+      ]).error,
+    ).toMatch(/不能同时指定/)
+    expect(parseCliArgs(['collect-primary-market', '--as-of', '2026/12/31']).error).toMatch(
+      /YYYY-MM-DD/,
+    )
+    expect(HELP).toContain('stream collect-primary-market')
+  })
 })
