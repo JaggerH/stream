@@ -8,9 +8,45 @@ export const WEBHOOK_EVENT_TYPES = [
   'beliefs.updated',
   'blindspot.detected',
   'signals.batch',
+  'recipe.drift_alert',
+  'recipe.auto_healed',
 ] as const
 
 export type WebhookEventType = (typeof WEBHOOK_EVENT_TYPES)[number]
+
+export interface RecipeDriftAlertPayload {
+  sourceId: string
+  recipeName?: string
+  effectClass: 'read_only' | 'write_draft' | 'write_external'
+  triage:
+    | 'auth_or_challenge'
+    | 'environment_blocker'
+    | 'transient_network'
+    | 'locator_drift'
+    | 'flow_or_contract_drift'
+  failedStep?: string
+  sideEffectDelivered: 'no' | 'maybe' | 'yes'
+  autoRepairAllowed: boolean
+  autoRerunAllowed: boolean
+  driftContextUrl?: string
+  proposalId?: string
+  timestamp: string
+}
+
+export interface RecipeAutoHealedPayload {
+  sourceId: string
+  recipeName?: string
+  effectClass: 'read_only'
+  proposalId: string
+  previousVersion: number
+  newVersion: number
+  baseSha256: string
+  patchedSha256: string
+  hotfixDirty: true
+  rerunTriggered: boolean
+  summary?: string
+  timestamp: string
+}
 
 export interface WebhookDeliveryMeta {
   schemaId?: string

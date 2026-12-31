@@ -8,6 +8,7 @@ import { RepairManager } from '../../intervention/repair-manager.ts'
 import { ExploreManager } from '../../intervention/explore-manager.ts'
 import { browserSurface, type CdpVerbs } from '../../intervention/explore-surface.ts'
 import type { ProbeRunner, RepairSessionDeps } from '../../intervention/repair-session.ts'
+import type { RecipeDriftAlertPayload } from '../../webhooks/envelope.ts'
 import type { RepairRunner } from '../../replay/repair-runner.ts'
 import type { StateGraph } from '../../replay/state-graph.ts'
 import { ObservationLedger } from '../../replay/observation-ledger.ts'
@@ -94,6 +95,8 @@ export interface InterventionConfig {
    * 护不住比测试活得久的子进程（AGENTS.md 那条 20 个孤儿 npm 的事故）。
    */
   openAgent?: RepairSessionDeps['openAgent']
+  /** Optional webhook callback dispatched whenever pre-repair triage evaluates a recipe failure. */
+  onDriftAlert?: (payload: RecipeDriftAlertPayload) => void | Promise<void>
 }
 
 /** 任务书默认点名的工具：看一眼活着的页面那四个动词（`drive-live-ui`）。 */
@@ -151,6 +154,7 @@ export const interventionPlugin = {
       llm: () => ctx.llm?.forTask,
       notify: lazyNotify(() => ctx.streamEvents),
       log: config.log,
+      ...(config.onDriftAlert ? { onDriftAlert: config.onDriftAlert } : {}),
       repairs,
     })
     const explorations = new ExploreManager({

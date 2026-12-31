@@ -165,6 +165,7 @@ export const manifestSchema = z.object({
    * 加一个新取值就得同时改两处——真踩过一次。
    */
   effects: z.array(z.enum(['write', 'send'])).optional(),
+  effectClass: z.enum(['read_only', 'write_draft', 'write_external']).optional(),
   priority: z.number().int().optional(),
   key_param: z.string().optional(),
   fixed_params: z.record(z.string(), z.unknown()).optional(),

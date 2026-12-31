@@ -169,3 +169,22 @@ export interface RunRecord {
   lastSeq: number
   agentSession?: AgentSession
 }
+
+export type HotfixStatus = 'dirty' | 'synced'
+
+export interface HotfixRecord {
+  id: string
+  sourceId: string
+  pkgName: string
+  recipePath: string
+  proposalId: string
+  baseSha256: string
+  patchedSha256: string
+  previousVersion: number
+  newVersion: number
+  unifiedDiff: string
+  patchedJson: string
+  status: HotfixStatus
+  createdAt: string
+  syncedAt: string | null
+}

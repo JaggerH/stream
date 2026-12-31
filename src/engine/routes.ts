@@ -11,7 +11,7 @@ import '../load-env.ts' // make .env the backend secret source (RSSHub telegram 
 // 别把它挪到其他 facility import 之后。
 import '../http/owned-outbound.ts'
 import { serve } from '@hono/node-server'
-import { existsSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, writeFileSync, unlinkSync } from 'node:fs'
 import { tmpdir, homedir } from 'node:os'
 import { join, dirname } from 'node:path'
 import { resolveDataDir } from '../bootstrap.ts'
@@ -52,7 +52,7 @@ import { LiveStreamService } from '../live/service.ts'
 import { mountResearchRoutes } from '../http/research-routes.ts'
 import { localRecipesDir, mountLocalRecipeRoutes } from '../http/local-recipes-routes.ts'
 import { mountImageGenerationRoutes, PRODUCES_IMAGES } from '../http/image-generation-routes.ts'
-import { isCanonicalBrowserRecipe } from '../replay/recipe.ts'
+import { isCanonicalBrowserRecipe, type Recipe } from '../replay/recipe.ts'
 import { mountSkillRoutes } from '../http/skills-routes.ts'
 import { SKILLS_ROOT_REL } from '../skills/shipped.ts'
 import { artifactsDirOf } from '../board/run-source.ts'
@@ -278,6 +278,7 @@ export async function routes(io: RouteIo): Promise<Hono> {
     setPluginEnabled: pkgs.setPluginEnabled,
     packageInventory: pkgs.packageInventory,
     packagePending: pkgs.pending,
+    hotfixDirtyPackages: () => kernel.intervention?.store.dirtyPackages() ?? new Set<string>(),
     containerOps: pkgs.containerOps,
     alist: { status: pkgs.alist.status, test: pkgs.alist.test, permanentToken: pkgs.alist.permanentToken },
     extSyncConfig: () => boot.kernel.credentials.extSyncConfig(),
@@ -393,6 +394,33 @@ export async function routes(io: RouteIo): Promise<Hono> {
   mountLocalRecipeRoutes(app, {
     recipesDir: localRecipesDir(resolveDataDir(config)),
     mounted: (id) => sources.registry.get(id) !== undefined,
+    reloadRecipes: () => sources.reloadRecipePackages(),
+    listPackages: () => {
+      const userRoot = localRecipesDir(resolveDataDir(config))
+      return sources.recipePackages().list.map((d) => {
+        const layer = d.dir.startsWith(userRoot) ? 'user' as const : 'builtin' as const
+        let recipeNames: string[] = []
+        try {
+          recipeNames = readdirSync(d.dir)
+            .filter((f) => f.endsWith('.recipe.json'))
+            .map((f) => f.slice(0, -'.recipe.json'.length))
+            .sort()
+        } catch {
+          recipeNames = []
+        }
+        return {
+          pkgName: d.name ?? d.facility,
+          ...(d.version ? { version: d.version } : {}),
+          layer,
+          recipeNames,
+          dir: d.dir,
+        }
+      })
+    },
+    reconcileHotfixes: (readFile) =>
+      kernel.intervention?.store.reconcileHotfixes(readFile) ?? { reconciled: [], remainingDirty: 0 },
+    dirtyPackages: () => kernel.intervention?.store.dirtyPackages() ?? new Set<string>(),
+    dirtyRecipePaths: () => kernel.intervention?.store.dirtyRecipePaths() ?? new Set<string>(),
   })
   // 动作 recipe → OpenAI images 形状的适配器（spec 2026-09-14-doubao-image-openai-bridge-design）。
   // 宿主不点名任何包：哪些 recipe 是"模型"由它们自己申报 `meta.produces:"images"`，这里只现算一张表。
@@ -518,6 +546,46 @@ export async function routes(io: RouteIo): Promise<Hono> {
       facilityOf: (f) => {
         const id = sources.recipePackages().byFacility.get(f)?.sources[0]?.id
         return id ? { sourceId: id } : undefined
+      },
+      resolveRecipe: (sourceId, recipeName) => {
+        const list = sources.recipePackages().list
+        const pkg = list.find((p) => p.sources.some((m) => m.id === sourceId))
+          ?? (recipeName ? list.find((p) => existsSync(join(p.dir, `${recipeName}.recipe.json`))) : undefined)
+        if (!pkg) return undefined
+        const local = recipeName ?? localNameOf(sourceId)
+        const recipePath = join(pkg.dir, `${local}.recipe.json`)
+        if (!existsSync(recipePath)) return undefined
+        try {
+          const rawContent = readFileSync(recipePath, 'utf8')
+          const recipe = JSON.parse(rawContent) as Recipe
+          return {
+            sourceId,
+            localSourceId: local,
+            pkgName: pkg.name ?? pkg.facility,
+            facility: pkg.facility,
+            recipePath,
+            recipe,
+            rawContent,
+          }
+        } catch {
+          return undefined
+        }
+      },
+      pkgNameFor: (sourceId, recipePath) => {
+        const pkg = sources.recipePackages().list.find((p) => p.sources.some((m) => m.id === sourceId))
+        return pkg?.name ?? pkg?.facility ?? dirname(recipePath).split(/[\\/]/).pop() ?? 'unknown'
+      },
+      reloadRecipes: () => sources.reloadRecipePackages(),
+      clearQuarantine: (sourceId, newVersion) => {
+        kernel.repairLedger.shouldRun(sourceId, newVersion)
+        kernel.repairLedger.recordSuccess(sourceId)
+      },
+      onAutoHealed: async (payload) => {
+        await kernel.knowledge?.webhooks.dispatcher.dispatchEvent({
+          eventType: 'recipe.auto_healed',
+          items: [payload as unknown as Record<string, unknown>],
+          sourceId: payload.sourceId,
+        })
       },
     })
   }

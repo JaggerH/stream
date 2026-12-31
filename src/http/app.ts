@@ -378,6 +378,8 @@ export interface HttpDeps {
    *  三处露面：`GET /api/packages/pending`、`/api/packages` 每项的 `pending`、`/api/health.pending_restart`。
    *  absent = 这台后端没开包目录 → 端点 503、health 不出那一格。 */
   packagePending?: () => import('../packages/pending.ts').PendingChange[]
+  /** Active packages with unsynced runtime recipe hotfixes (`hotfixDirty` boolean on `/api/packages`). */
+  hotfixDirtyPackages?: () => Set<string>
   /** 「包」页对一个容器能做的两件事：看日志 / 重启。absent → 那两个端点 503。
    *  三种失败（没容器 / docker 够不着 / 没授权替你建）由这一层分开，路由只做状态码映射。 */
   containerOps?: import('../packages/container-ops.ts').ContainerOps
@@ -4251,8 +4253,17 @@ export function createHttpApp(deps: HttpDeps): Hono {
     // 没有 pkgName 的行（内置层）永远挂不上——待生效清单只算用户层。
     const pending = deps.packagePending?.() ?? []
     const byName = new Map(pending.map((p) => [p.name, p]))
+    const dirtyPackages = deps.hotfixDirtyPackages?.()
     const merged = mergePackageRuntime(withTools, statusRows as PluginStatus[])
-      .map((p) => (p.pkgName && byName.has(p.pkgName) ? { ...p, pending: byName.get(p.pkgName)! } : p))
+      .map((p) => {
+        const withPending = p.pkgName && byName.has(p.pkgName) ? { ...p, pending: byName.get(p.pkgName)! } : p
+        if (!dirtyPackages) return withPending
+        const hotfixDirty = Boolean(
+          (p.pkgName && dirtyPackages.has(p.pkgName))
+          || dirtyPackages.has(p.id),
+        )
+        return { ...withPending, hotfixDirty }
+      })
     return c.json({ packages: merged })
   })
 

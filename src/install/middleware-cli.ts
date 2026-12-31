@@ -1340,3 +1340,144 @@ export async function runCollectPrimaryMarketCommand(
     db?.close()
   }
 }
+
+// ── 12. stream export-hotfix ─────────────────────────────────────────────────────
+
+export interface ExportHotfixCommand {
+  kind: 'export-hotfix'
+  baseUrl?: string
+  token?: string
+  id?: string
+  outDir?: string
+  markSynced: boolean
+  json: boolean
+}
+
+interface HotfixPatchPayload {
+  ok?: boolean
+  id: string
+  sourceId: string
+  pkgName: string
+  recipePath: string
+  proposalId?: string
+  previousVersion?: number
+  newVersion?: number
+  baseSha256: string
+  patchedSha256: string
+  status: string
+  unifiedDiff: string
+  patchedJson: string
+  createdAt?: string
+  syncedAt?: string | null
+  error?: { code?: string; message?: string } | string
+}
+
+export async function runExportHotfixCommand(
+  cmd: ExportHotfixCommand,
+  deps: SharedMiddlewareDeps = {},
+): Promise<number> {
+  const io = deps.io ?? defaultIo
+  const env = deps.env ?? process.env
+  const fetchImpl = deps.fetch ?? globalThis.fetch
+  const base = resolveBackendBaseUrl(cmd.baseUrl, deps)
+  const token = resolveApiToken(cmd.token, env)
+
+  try {
+    let targetIds: string[] = []
+    if (cmd.id) {
+      targetIds = [cmd.id]
+    } else {
+      const listRes = await fetchImpl(`${base}/api/interventions/hotfixes`, {
+        headers: authHeaders(token),
+      })
+      const listBody = (await listRes.json().catch(() => ({}))) as {
+        ok?: boolean
+        hotfixes?: Array<{ id: string }>
+        error?: { message?: string } | string
+      }
+      if (!listRes.ok || listBody.ok === false) {
+        const msg = typeof listBody.error === 'string' ? listBody.error : listBody.error?.message ?? listRes.statusText
+        io.stderr(`stream export-hotfix failed (HTTP ${listRes.status}): ${msg}`)
+        return 1
+      }
+      targetIds = (listBody.hotfixes ?? []).map((h) => h.id)
+    }
+
+    const exported: Array<HotfixPatchPayload & { patchFile?: string; recipeFile?: string; markedSynced?: boolean }> = []
+    if (cmd.outDir && targetIds.length > 0) {
+      mkdirSync(resolve(cmd.outDir), { recursive: true })
+    }
+
+    for (const id of targetIds) {
+      const patchRes = await fetchImpl(`${base}/api/interventions/hotfixes/${encodeURIComponent(id)}/patch`, {
+        headers: authHeaders(token),
+      })
+      const patchBody = (await patchRes.json().catch(() => ({}))) as HotfixPatchPayload
+      if (!patchRes.ok || patchBody.ok === false) {
+        const msg = typeof patchBody.error === 'string' ? patchBody.error : patchBody.error?.message ?? patchRes.statusText
+        io.stderr(`stream export-hotfix failed for ${id} (HTTP ${patchRes.status}): ${msg}`)
+        return 1
+      }
+
+      const entry: HotfixPatchPayload & { patchFile?: string; recipeFile?: string; markedSynced?: boolean } = {
+        ...patchBody,
+      }
+
+      if (cmd.outDir) {
+        const safeId = id.replace(/[^a-zA-Z0-9._-]/g, '_')
+        const patchFile = join(resolve(cmd.outDir), `${safeId}.patch`)
+        const recipeFile = join(resolve(cmd.outDir), `${safeId}.recipe.json`)
+        writeFileSync(patchFile, patchBody.unifiedDiff, 'utf8')
+        writeFileSync(recipeFile, patchBody.patchedJson, 'utf8')
+        entry.patchFile = patchFile
+        entry.recipeFile = recipeFile
+      }
+
+      if (cmd.markSynced) {
+        const syncRes = await fetchImpl(`${base}/api/interventions/hotfixes/${encodeURIComponent(id)}/mark-synced`, {
+          method: 'POST',
+          headers: authHeaders(token, true),
+          body: JSON.stringify({}),
+        })
+        if (!syncRes.ok) {
+          io.stderr(`stream export-hotfix: exported ${id} but mark-synced failed (HTTP ${syncRes.status})`)
+          return 1
+        }
+        entry.status = 'synced'
+        entry.markedSynced = true
+      }
+
+      exported.push(entry)
+    }
+
+    if (cmd.outDir && exported.length > 0) {
+      writeFileSync(
+        join(resolve(cmd.outDir), 'manifest.json'),
+        JSON.stringify({ exportedAt: new Date().toISOString(), baseUrl: base, count: exported.length, hotfixes: exported }, null, 2) + '\n',
+        'utf8',
+      )
+    }
+
+    if (cmd.json) {
+      io.stdout(JSON.stringify({ ok: true, count: exported.length, hotfixes: exported }, null, 2))
+      return 0
+    }
+
+    if (exported.length === 0) {
+      io.stdout(`No dirty runtime hotfixes found at ${base}.`)
+      return 0
+    }
+
+    io.stdout(`Exported ${exported.length} runtime hotfix${exported.length === 1 ? '' : 'es'} from ${base}:`)
+    for (const h of exported) {
+      io.stdout(`  - ${h.id}  ${h.sourceId} (${h.pkgName})  v${h.previousVersion ?? '?'}→v${h.newVersion ?? '?'}  [${h.status}]`)
+      if (h.patchFile) io.stdout(`    patch:  ${h.patchFile}`)
+      if (h.recipeFile) io.stdout(`    recipe: ${h.recipeFile}`)
+      if (!cmd.outDir && h.unifiedDiff) io.stdout(h.unifiedDiff.trimEnd())
+    }
+    return 0
+  } catch (err) {
+    io.stderr(`stream export-hotfix: cannot reach ${base} (${(err as Error).message})`)
+    return 5
+  }
+}

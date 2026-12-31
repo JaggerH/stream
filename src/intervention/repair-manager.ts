@@ -7,6 +7,7 @@ import { spawnAcpAgent } from './acp-client.ts'
 import type { AgentConfig } from './agent-config.ts'
 import { RepairSession, type ProbeRunner, type RepairSessionDeps } from './repair-session.ts'
 import type { InterventionRunStore } from './run-store.ts'
+import { classifyRecipeFailure } from './triage.ts'
 import { TERMINAL_RUN_STATUSES } from './types.ts'
 
 export interface RepairManagerDeps {
@@ -132,8 +133,21 @@ export class RepairManager {
    * 第四档不能和正常那档共用 `{runId}`：调用方看到 `{runId}` 会说「开了修复会话」，
    * 而实际上那条 run 一建就是红的、没有任何 agent 在跑——**一条说反了的日志比没有日志更坏**。
    */
-  start(job: RepairJob): 'unconfigured' | 'busy' | { runId: string; failed?: true } {
+  start(job: RepairJob): 'unconfigured' | 'busy' | 'blocked-by-triage' | { runId: string; failed?: true } {
     this.sweep()
+    const triage = classifyRecipeFailure({
+      errorCode: job.errorCode,
+      message: job.reason,
+      effectClass: job.effectClass,
+      sideEffectDelivered: job.sideEffectDelivered,
+      failedStep: job.failedStep,
+    })
+    if (!triage.autoRepairAllowed) {
+      this.deps.log(
+        `[intervention] repair blocked by pre-repair triage (${triage.triage}) for ${job.sourceId}: ${job.reason}`,
+      )
+      return 'blocked-by-triage'
+    }
     const config = this.deps.agentConfig()
     if (!config) return 'unconfigured'
     if (this.bySource.has(job.sourceId)) return 'busy'

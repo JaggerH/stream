@@ -694,4 +694,33 @@ describe('统一中台子命令解析（init / serve / mcp --profile / import / 
     )
     expect(HELP).toContain('stream collect-primary-market')
   })
+
+  it('parses stream export-hotfix with --base-url, --token, --id, --out-dir, --mark-synced, --json', () => {
+    const parsed = parseCliArgs([
+      'export-hotfix',
+      '--base-url',
+      'http://127.0.0.1:8900',
+      '--token',
+      'tok-hf',
+      '--id',
+      'hf_123',
+      '--out-dir',
+      './patches',
+      '--mark-synced',
+      '--json',
+    ])
+    expect(parsed.error).toBeUndefined()
+    expect(parsed.unknown).toEqual([])
+    expect(parsed.command).toEqual({
+      kind: 'export-hotfix',
+      baseUrl: 'http://127.0.0.1:8900',
+      token: 'tok-hf',
+      id: 'hf_123',
+      outDir: resolve('./patches'),
+      markSynced: true,
+      json: true,
+    })
+    expect(parseCliArgs(['export-hotfix', '--help']).help).toBe(true)
+    expect(HELP).toContain('stream export-hotfix')
+  })
 })
